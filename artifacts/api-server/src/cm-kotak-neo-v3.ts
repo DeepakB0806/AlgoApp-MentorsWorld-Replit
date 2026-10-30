@@ -27,6 +27,11 @@ import {
 } from "./option-symbol-builder";
 import { tradingCache } from "./cache";
 import { broadcast } from "./sse-hub";
+import {
+  getAnyConfiguredExchangeSessionStatus,
+  getISTDatetimeNow,
+  onMarketCalendarChange,
+} from "./market-calendar";
 
 const LOG = "[CAPITAL-MGR]";
 const BATCH_SIZE = 10;
@@ -203,7 +208,7 @@ async function doRefreshCapitalForBrokerConfig(
 
 // ─── Scheduler ───────────────────────────────────────────────────────────────
 let capitalRefreshTimer: ReturnType<typeof setTimeout> | null = null;
-let intradayRefreshTimer: ReturnType<typeof setInterval> | null = null;
+let intradayRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 let intradayLastRunMs = 0;
 
 function scheduleNextCapitalRefresh(storage: IStorage): void {
@@ -227,17 +232,37 @@ function scheduleNextCapitalRefresh(storage: IStorage): void {
 // Intraday refresh — fires every N minutes during market hours (09:15-15:30 IST).
 // N is read from settings on every tick, so admin can change without restart.
 function startIntradayCapitalRefresh(storage: IStorage): void {
-  if (intradayRefreshTimer !== null) { clearInterval(intradayRefreshTimer); intradayRefreshTimer = null; }
-  intradayRefreshTimer = setInterval(async () => {
+  if (intradayRefreshTimer !== null) clearTimeout(intradayRefreshTimer);
+  let running = false;
+  let runAgain = false;
+
+  const schedule = (delayMs: number) => {
+    if (intradayRefreshTimer !== null) clearTimeout(intradayRefreshTimer);
+    intradayRefreshTimer = setTimeout(() => { void tick(); }, delayMs);
+  };
+
+  const tick = async () => {
+    if (running) {
+      runAgain = true;
+      return;
+    }
+    running = true;
+    let nextDelay = 60_000;
     try {
+      const { time: istTime, date: istDate } = getISTDatetimeNow();
+      const session = await getAnyConfiguredExchangeSessionStatus(storage, istTime, istDate);
+      // No exchange session is open: do not wake the database every minute just
+      // to read the capital-refresh setting. Unknown calendars keep the old cadence.
+      if (!session.isOpen && session.known) {
+        nextDelay = 10 * 60_000;
+        return;
+      }
+
       const setting = await storage.getSetting("cm_intraday_refresh_mins");
       const intervalMins = Math.max(1, parseInt(setting?.value || "5", 10) || 5);
       const intervalMs = intervalMins * 60 * 1000;
 
-      // 09:15-15:30 IST = 03:45-10:00 UTC
-      const now = new Date();
-      const utcMinutes = now.getUTCHours() * 60 + now.getUTCMinutes();
-      if (utcMinutes < 225 /* 03:45 */ || utcMinutes > 600 /* 10:00 */) return;
+      if (!session.isOpen) return;
 
       if (Date.now() - intradayLastRunMs < intervalMs) return;
       intradayLastRunMs = Date.now();
@@ -246,8 +271,22 @@ function startIntradayCapitalRefresh(storage: IStorage): void {
       await refreshAllCapital(storage);
     } catch (err) {
       console.warn(`${LOG} Intraday tick error: ${err}`);
+    } finally {
+      running = false;
+      if (runAgain) {
+        runAgain = false;
+        schedule(0);
+      } else {
+        schedule(nextDelay);
+      }
     }
-  }, 60_000); // poll every minute, gate inside
+  };
+
+  onMarketCalendarChange(() => {
+    if (running) runAgain = true;
+    else schedule(0);
+  });
+  schedule(60_000);
 }
 
 export async function startCapitalManager(storage: IStorage): Promise<void> {

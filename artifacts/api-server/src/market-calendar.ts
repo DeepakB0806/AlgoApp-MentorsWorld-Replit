@@ -1,6 +1,104 @@
 import type { IStorage } from "./storage";
+import type { ExchangeSetting } from "@workspace/db";
 
 const LOG_PREFIX = "[MARKET-CAL]";
+const CALENDAR_RETRY_MS = 60_000;
+
+interface CalendarSnapshot {
+  year: number;
+  settings: Map<string, ExchangeSetting>;
+  holidays: Map<string, Set<string>>;
+}
+
+export interface ExchangeSessionStatus {
+  isOpen: boolean;
+  known: boolean;
+}
+
+const snapshots = new WeakMap<IStorage, CalendarSnapshot>();
+const pendingLoads = new WeakMap<IStorage, Promise<CalendarSnapshot | null>>();
+const failedLoads = new WeakMap<IStorage, { year: number; retryAt: number }>();
+const calendarChangeListeners = new Set<() => void>();
+
+function currentISTYear(): number {
+  return Number(new Intl.DateTimeFormat("en-US", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+  }).format(new Date()));
+}
+
+async function loadCalendarSnapshot(
+  storage: IStorage,
+  force = false,
+): Promise<CalendarSnapshot | null> {
+  const year = currentISTYear();
+  const cached = snapshots.get(storage);
+  if (!force && cached?.year === year) return cached;
+
+  const failed = failedLoads.get(storage);
+  if (!force && failed?.year === year && failed.retryAt > Date.now()) return null;
+
+  const pending = pendingLoads.get(storage);
+  if (!force && pending) return pending;
+
+  if (force) {
+    snapshots.delete(storage);
+    failedLoads.delete(storage);
+  }
+
+  const load = (async () => {
+    try {
+      const [settings, holidays] = await Promise.all([
+        storage.getExchangeSettings(),
+        storage.getMarketHolidays(year),
+      ]);
+      const snapshot: CalendarSnapshot = {
+        year,
+        settings: new Map(settings.map((row) => [row.exchange.toUpperCase(), row])),
+        holidays: new Map(),
+      };
+      for (const holiday of holidays) {
+        if (!holiday.isTradingHoliday) continue;
+        const key = holiday.exchange.toUpperCase();
+        if (!snapshot.holidays.has(key)) snapshot.holidays.set(key, new Set());
+        snapshot.holidays.get(key)!.add(holiday.date);
+      }
+      snapshots.set(storage, snapshot);
+      failedLoads.delete(storage);
+      return snapshot;
+    } catch (err: any) {
+      failedLoads.set(storage, { year, retryAt: Date.now() + CALENDAR_RETRY_MS });
+      console.warn(`${LOG_PREFIX} Calendar cache unavailable — preserving fail-open monitoring for 60s:`, err?.message || err);
+      return null;
+    } finally {
+      pendingLoads.delete(storage);
+    }
+  })();
+  pendingLoads.set(storage, load);
+  return load;
+}
+
+/**
+ * Reloads exchange hours and holiday rows after an admin change. Polling code
+ * reads the snapshot in memory and therefore does not query the database on
+ * every monitor tick.
+ */
+export async function refreshMarketCalendarCache(storage: IStorage): Promise<boolean> {
+  const snapshot = await loadCalendarSnapshot(storage, true);
+  for (const listener of calendarChangeListeners) {
+    try {
+      listener();
+    } catch (err) {
+      console.warn(`${LOG_PREFIX} Scheduler refresh notification failed:`, err);
+    }
+  }
+  return snapshot !== null;
+}
+
+export function onMarketCalendarChange(listener: () => void): () => void {
+  calendarChangeListeners.add(listener);
+  return () => calendarChangeListeners.delete(listener);
+}
 
 function getISTDatetime(): { date: string; time: string } {
   const istDate = new Date(new Date().toLocaleString("en-US", { timeZone: "Asia/Kolkata" }));
@@ -31,6 +129,92 @@ function holidayExchange(exchange: string): string {
   }
 }
 
+function resolveConfiguredSetting(
+  snapshot: CalendarSnapshot,
+  exchange: string,
+): ExchangeSetting | undefined {
+  const normalized = exchange.toUpperCase();
+  return snapshot.settings.get(normalized) ?? snapshot.settings.get(holidayExchange(normalized));
+}
+
+function statusForSetting(
+  snapshot: CalendarSnapshot,
+  setting: ExchangeSetting,
+  exchange: string,
+  istTime: string,
+  istDateStr: string,
+): ExchangeSessionStatus {
+  // Preserve the existing market-calendar fail-open behavior for disabled
+  // settings: they must not cause protective polling to be reduced.
+  if (!setting.isActive) return { isOpen: true, known: true };
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(setting.marketOpenTime) ||
+      !/^([01]\d|2[0-3]):[0-5]\d$/.test(setting.marketCloseTime)) {
+    return { isOpen: true, known: false };
+  }
+  if (istTime < setting.marketOpenTime || istTime > setting.marketCloseTime) {
+    return { isOpen: false, known: true };
+  }
+  const calendar = holidayExchange(exchange);
+  const isHoliday = snapshot.holidays.get(calendar)?.has(istDateStr) ?? false;
+  return { isOpen: !isHoliday, known: true };
+}
+
+export async function getExchangeSessionStatus(
+  storage: IStorage,
+  exchange: string,
+  istTime: string,
+  istDateStr: string,
+): Promise<ExchangeSessionStatus> {
+  const snapshot = await loadCalendarSnapshot(storage);
+  if (!snapshot) return { isOpen: true, known: false };
+  const setting = resolveConfiguredSetting(snapshot, exchange);
+  if (!setting) return { isOpen: true, known: false };
+  return statusForSetting(snapshot, setting, exchange, istTime, istDateStr);
+}
+
+/**
+ * Returns the combined state of configured exchange sessions. Unknown or
+ * missing configuration is deliberately treated as open for polling purposes.
+ */
+export async function getAnyConfiguredExchangeSessionStatus(
+  storage: IStorage,
+  istTime: string,
+  istDateStr: string,
+): Promise<ExchangeSessionStatus> {
+  const snapshot = await loadCalendarSnapshot(storage);
+  if (!snapshot || snapshot.settings.size === 0) return { isOpen: true, known: false };
+
+  let hasUnknown = false;
+  for (const setting of snapshot.settings.values()) {
+    const status = statusForSetting(snapshot, setting, setting.exchange, istTime, istDateStr);
+    if (status.isOpen) return { isOpen: true, known: status.known };
+    if (!status.known) hasUnknown = true;
+  }
+  return hasUnknown
+    ? { isOpen: true, known: false }
+    : { isOpen: false, known: true };
+}
+
+/**
+ * Reduce polling only when all relevant schedules are known closed and there
+ * are no open positions. An empty status list is treated conservatively.
+ */
+export function getAdaptivePollInterval(
+  statuses: ExchangeSessionStatus[],
+  hasOpenPositions: boolean,
+  activeIntervalMs: number,
+  idleIntervalMs = 10 * 60_000,
+): number {
+  if (
+    hasOpenPositions ||
+    statuses.length === 0 ||
+    statuses.some((status) => !status.known || status.isOpen)
+  ) {
+    return activeIntervalMs;
+  }
+  return idleIntervalMs;
+}
+
 /**
  * Returns true if the given IST time and date fall within the trading window
  * for the given exchange, and it is not a market holiday.
@@ -46,28 +230,17 @@ export async function isWithinMarketHours(
   istTime: string,
   istDateStr: string,
 ): Promise<boolean> {
-  try {
-    const settings =
-      await storage.getExchangeSetting(exchange) ??
-      await storage.getExchangeSetting(holidayExchange(exchange));
-    if (!settings || !settings.isActive) {
-      return true;
+  const status = await getExchangeSessionStatus(storage, exchange, istTime, istDateStr);
+  if (!status.isOpen && status.known) {
+    const snapshot = await loadCalendarSnapshot(storage);
+    const setting = snapshot ? resolveConfiguredSetting(snapshot, exchange) : undefined;
+    const calendar = holidayExchange(exchange);
+    if (setting && istTime >= setting.marketOpenTime && istTime <= setting.marketCloseTime &&
+        snapshot?.holidays.get(calendar)?.has(istDateStr)) {
+      console.log(`${LOG_PREFIX} ${exchange} (holiday calendar: ${calendar}) market holiday on ${istDateStr} — skipping`);
     }
-    if (istTime < settings.marketOpenTime || istTime > settings.marketCloseTime) {
-      return false;
-    }
-    // Holiday lookup: use normalized cash exchange so uploads for NSE cover NFO/CDS plans
-    const calExchange = holidayExchange(exchange);
-    const isHoliday = !(await storage.isTradingDay(istDateStr, calExchange));
-    if (isHoliday) {
-      console.log(`${LOG_PREFIX} ${exchange} (holiday calendar: ${calExchange}) market holiday on ${istDateStr} — skipping`);
-      return false;
-    }
-    return true;
-  } catch (err: any) {
-    console.warn(`${LOG_PREFIX} isWithinMarketHours error for ${exchange} — failing open:`, err?.message || err);
-    return true;
   }
+  return status.isOpen;
 }
 
 /**
@@ -101,6 +274,7 @@ export async function seedMarketCalendarDefaults(storage: IStorage): Promise<voi
         await storage.upsertExchangeSetting(row.exchange, row);
       }
     }
+    await refreshMarketCalendarCache(storage);
 
     const existingExpiry = await storage.getIndexExpirySettings();
     const existingIndices = new Set(existingExpiry.map((e) => e.indexName));

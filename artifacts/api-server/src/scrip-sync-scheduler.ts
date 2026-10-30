@@ -1,9 +1,14 @@
 import type { IStorage } from "./storage";
 import { runScripMasterSync, runScripMasterSyncPhaseB } from "./smc-kotak-neo-v3";
 import type { BrokerConfig } from "@workspace/db";
+import {
+  getAnyConfiguredExchangeSessionStatus,
+  getISTDatetimeNow,
+  onMarketCalendarChange,
+} from "./market-calendar";
 
 // ── Intraday periodic refresh ───────────────────────────────────────────────
-let intradayHandle: ReturnType<typeof setInterval> | null = null;
+let intradayHandle: ReturnType<typeof setTimeout> | null = null;
 let lastIntradaySyncAt: number | null = null;
 
 /**
@@ -15,8 +20,31 @@ let lastIntradaySyncAt: number | null = null;
 export function startIntradayScripRefresh(storage: IStorage): void {
   if (intradayHandle !== null) return;
 
-  intradayHandle = setInterval(async () => {
+  let running = false;
+  let runAgain = false;
+
+  const schedule = (delayMs: number) => {
+    if (intradayHandle !== null) clearTimeout(intradayHandle);
+    intradayHandle = setTimeout(() => { void tick(); }, delayMs);
+  };
+
+  const tick = async () => {
+    if (running) {
+      runAgain = true;
+      return;
+    }
+    running = true;
+    let nextDelay = 60_000;
     try {
+      const { time, date } = getISTDatetimeNow();
+      const session = await getAnyConfiguredExchangeSessionStatus(storage, time, date);
+      // Keep the existing scrip-sync window and interval semantics. Outside all
+      // configured exchange sessions, settings discovery can safely be slower.
+      if (!session.isOpen && session.known) {
+        nextDelay = 10 * 60_000;
+        return;
+      }
+
       const setting = await storage.getSetting("scrip_master_intraday_interval_mins");
       const intervalMins = parseInt(setting?.value || "0", 10);
       if (!intervalMins || intervalMins <= 0) return;
@@ -63,8 +91,22 @@ export function startIntradayScripRefresh(storage: IStorage): void {
       }
     } catch (err) {
       console.warn(`[SCRIP-MASTER] Intraday refresh loop error: ${err}`);
+    } finally {
+      running = false;
+      if (runAgain) {
+        runAgain = false;
+        schedule(0);
+      } else {
+        schedule(nextDelay);
+      }
     }
-  }, 60_000);
+  };
+
+  onMarketCalendarChange(() => {
+    if (running) runAgain = true;
+    else schedule(0);
+  });
+  schedule(60_000);
 }
 
 // Module-level handles so any call to rescheduleScripMasterSync cancels the

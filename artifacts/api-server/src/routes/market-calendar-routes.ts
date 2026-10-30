@@ -1,5 +1,6 @@
 import type { Express } from "express";
 import type { IStorage } from "../storage";
+import { refreshMarketCalendarCache } from "../market-calendar";
 import { z } from "zod/v4";
 
 // ── NSE / BSE holiday fetch helpers ──────────────────────────────────────────
@@ -162,6 +163,7 @@ export function registerMarketCalendarRoutes(app: Express, storage: IStorage) {
         return;
       }
       const updated = await storage.upsertExchangeSetting(exchange, parsed.data);
+      await refreshMarketCalendarCache(storage);
       res.json(updated);
     } catch (err: any) {
       res.status(500).json({ error: err.message });
@@ -235,6 +237,7 @@ export function registerMarketCalendarRoutes(app: Express, storage: IStorage) {
       }));
       const count = await storage.bulkReplaceMarketHolidays(year, exchange, holidayRows);
       await storage.setSetting(`holiday_last_sync_${exchange}_${year}`, new Date().toISOString());
+      await refreshMarketCalendarCache(storage);
       res.json({ inserted: count, year, exchange });
     } catch (err: any) {
       res.status(500).json({ error: err.message });
@@ -311,6 +314,7 @@ export function registerMarketCalendarRoutes(app: Express, storage: IStorage) {
       // No-partial-write: only save after full successful fetch + parse
       const inserted = await storage.bulkReplaceMarketHolidays(year, exchange, rows);
       await storage.setSetting(`holiday_last_sync_${exchange}_${year}`, new Date().toISOString());
+      await refreshMarketCalendarCache(storage);
       res.json({ inserted, year, exchange });
     } catch (err: any) {
       const msg = err?.message ?? String(err);

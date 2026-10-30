@@ -5,7 +5,14 @@ import { startPersistentSquareOff, persistentSquareOffActive, parseTradeParams }
 import { brokerSymbolToTokenMap } from "./smc-kotak-neo-v3";
 import { addProcessFlowLog } from "./process-flow-log";
 import EL from "./kotak-api-adapter";
-import { isWithinMarketHours, getISTDatetimeNow } from "./market-calendar";
+import {
+  getAdaptivePollInterval,
+  getAnyConfiguredExchangeSessionStatus,
+  getExchangeSessionStatus,
+  getISTDatetimeNow,
+  onMarketCalendarChange,
+  type ExchangeSessionStatus,
+} from "./market-calendar";
 
 const LOG_PREFIX = "[MTM-MONITOR]";
 const TICK_INTERVAL_MS = 5_000;
@@ -65,8 +72,10 @@ async function computePlanMTM(
   return { mtm, capital };
 }
 
-async function runMtmCycle(storage: IStorage): Promise<void> {
+async function runMtmCycle(storage: IStorage): Promise<number> {
   const { time: istTime, date: istDate } = getISTDatetimeNow();
+  const scheduleStatuses = new Map<string, ExchangeSessionStatus>();
+  let hasOpenPositions = false;
 
   // ── Part B: Plan-level MTM stoploss + profit target check ─────────────────
   try {
@@ -75,16 +84,37 @@ async function runMtmCycle(storage: IStorage): Promise<void> {
       (p) => (p.deploymentStatus === "active" || p.deploymentStatus === "deployed") && p.brokerConfigId
     );
 
-    const mtmMarketHoursCache = new Map<string, boolean>();
+    for (const plan of deployedPlans) {
+      const exchange = plan.exchange || "NFO";
+      if (!scheduleStatuses.has(exchange)) {
+        scheduleStatuses.set(
+          exchange,
+          await getExchangeSessionStatus(storage, exchange, istTime, istDate),
+        );
+      }
+    }
+    if (scheduleStatuses.size === 0) {
+      scheduleStatuses.set(
+        "__configured_exchanges__",
+        await getAnyConfiguredExchangeSessionStatus(storage, istTime, istDate),
+      );
+    }
+
     for (const plan of deployedPlans) {
       try {
-        if (persistentSquareOffActive.has(plan.id)) continue;
-
         const planExchange = plan.exchange || "NFO";
-        if (!mtmMarketHoursCache.has(planExchange)) {
-          mtmMarketHoursCache.set(planExchange, await isWithinMarketHours(storage, planExchange, istTime, istDate));
+        const session = scheduleStatuses.get(planExchange)!;
+        if (persistentSquareOffActive.has(plan.id)) {
+          hasOpenPositions = true;
+          continue;
         }
-        if (!mtmMarketHoursCache.get(planExchange)) continue;
+        if (!session.isOpen) {
+          // Keep the normal monitoring cadence while an exchange has an open
+          // position, even though MTM actions remain gated outside market hours.
+          const unclosedTrades = await storage.getUnclosedTradesByPlan(plan.id);
+          if (unclosedTrades.length > 0) hasOpenPositions = true;
+          continue;
+        }
 
         // #264: read SL/PT from schema columns; fall back to trade_params JSON for unmigrated plans
         const slEnabled = plan.stoplossEnabled === true && (plan.stoplossValue ?? 0) > 0;
@@ -170,16 +200,51 @@ async function runMtmCycle(storage: IStorage): Promise<void> {
     }
   } catch (err: any) {
     console.error(`${LOG_PREFIX} MTM cycle error:`, err?.message || err);
+    return TICK_INTERVAL_MS;
   }
+  return getAdaptivePollInterval(
+    Array.from(scheduleStatuses.values()),
+    hasOpenPositions,
+    TICK_INTERVAL_MS,
+  );
 }
 
 export function startMtmMonitor(storage: IStorage): void {
   console.log(`${LOG_PREFIX} MTM Monitor started — ticking every 5 seconds`);
-  setInterval(async () => {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let running = false;
+  let runAgain = false;
+
+  const schedule = (delayMs: number) => {
+    if (timer !== null) clearTimeout(timer);
+    timer = setTimeout(() => { void tick(); }, delayMs);
+  };
+
+  const tick = async () => {
+    if (running) {
+      runAgain = true;
+      return;
+    }
+    running = true;
+    let nextDelay = TICK_INTERVAL_MS;
     try {
-      await runMtmCycle(storage);
+      nextDelay = await runMtmCycle(storage);
     } catch (err: any) {
       console.error(`${LOG_PREFIX} Tick error:`, err?.message || err);
+    } finally {
+      running = false;
+      if (runAgain) {
+        runAgain = false;
+        schedule(0);
+      } else {
+        schedule(nextDelay);
+      }
     }
-  }, TICK_INTERVAL_MS);
+  };
+
+  onMarketCalendarChange(() => {
+    if (running) runAgain = true;
+    else schedule(0);
+  });
+  schedule(TICK_INTERVAL_MS);
 }

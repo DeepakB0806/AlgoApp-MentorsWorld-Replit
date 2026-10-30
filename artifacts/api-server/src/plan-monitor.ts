@@ -2,7 +2,13 @@ import type { IStorage } from "./storage";
 import type { TimeLogicConfig, TradeParams, IndexMarginSetting } from "@workspace/db";
 import { startPersistentSquareOff, persistentSquareOffActive } from "./te-kotak-neo-v3";
 import { addProcessFlowLog } from "./process-flow-log";
-import { isWithinMarketHours } from "./market-calendar";
+import {
+  getAdaptivePollInterval,
+  getAnyConfiguredExchangeSessionStatus,
+  getExchangeSessionStatus,
+  onMarketCalendarChange,
+  type ExchangeSessionStatus,
+} from "./market-calendar";
 
 const LOG_PREFIX = "[PLAN-MONITOR]";
 const CHECK_INTERVAL_MS = 60 * 1000;
@@ -35,16 +41,45 @@ function parseTimeLogic(tradeParamsJson: string | null | undefined): TimeLogicCo
 
 export function startPlanMonitor(storage: IStorage): void {
   console.log(`${LOG_PREFIX} Plan monitor started — checking every 60 seconds`);
-  setInterval(async () => {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let running = false;
+  let runAgain = false;
+
+  const schedule = (delayMs: number) => {
+    if (timer !== null) clearTimeout(timer);
+    timer = setTimeout(() => { void tick(); }, delayMs);
+  };
+
+  const tick = async () => {
+    if (running) {
+      runAgain = true;
+      return;
+    }
+    running = true;
+    let nextDelay = CHECK_INTERVAL_MS;
     try {
-      await checkPlans(storage);
+      nextDelay = await checkPlans(storage);
     } catch (err: any) {
       console.error(`${LOG_PREFIX} Tick error:`, err?.message || err);
+    } finally {
+      running = false;
+      if (runAgain) {
+        runAgain = false;
+        schedule(0);
+      } else {
+        schedule(nextDelay);
+      }
     }
-  }, CHECK_INTERVAL_MS);
+  };
+
+  onMarketCalendarChange(() => {
+    if (running) runAgain = true;
+    else schedule(0);
+  });
+  schedule(CHECK_INTERVAL_MS);
 }
 
-async function checkPlans(storage: IStorage): Promise<void> {
+async function checkPlans(storage: IStorage): Promise<number> {
   const { date: istDate, time: istTime, dayName: istDayName } = getISTDatetime();
 
   const allPlans = await storage.getStrategyPlans();
@@ -52,23 +87,55 @@ async function checkPlans(storage: IStorage): Promise<void> {
     (p) => (p.deploymentStatus === "active" || p.deploymentStatus === "deployed") && p.brokerConfigId
   );
 
-  // Load index_margin_settings once for the whole tick — single source of truth for expiryDay (Task #220)
-  let indexMarginMap: Map<string, IndexMarginSetting> = new Map();
-  try {
-    const rows = await storage.getAllIndexMarginSettings();
-    for (const row of rows) indexMarginMap.set(row.indexName.toUpperCase(), row);
-  } catch (err: any) {
-    console.warn(`${LOG_PREFIX} Could not load indexMarginSettings — expiryDay will default to Thursday:`, err?.message);
+  const scheduleStatuses = new Map<string, ExchangeSessionStatus>();
+  for (const plan of deployedPlans) {
+    const exchange = plan.exchange || "NFO";
+    if (!scheduleStatuses.has(exchange)) {
+      scheduleStatuses.set(
+        exchange,
+        await getExchangeSessionStatus(storage, exchange, istTime, istDate),
+      );
+    }
+  }
+  if (scheduleStatuses.size === 0) {
+    scheduleStatuses.set(
+      "__configured_exchanges__",
+      await getAnyConfiguredExchangeSessionStatus(storage, istTime, istDate),
+    );
   }
 
-  // Loop is a no-op when empty; TSL poll still runs regardless of deployed plan count
+  const anySessionMayBeOpen = Array.from(scheduleStatuses.values()).some(
+    (status) => !status.known || status.isOpen,
+  );
+  let hasOpenPositions = false;
+
+  // Load index_margin_settings only when this tick can evaluate expiry actions.
+  let indexMarginMap: Map<string, IndexMarginSetting> = new Map();
+  if (anySessionMayBeOpen) {
+    try {
+      const rows = await storage.getAllIndexMarginSettings();
+      for (const row of rows) indexMarginMap.set(row.indexName.toUpperCase(), row);
+    } catch (err: any) {
+      console.warn(`${LOG_PREFIX} Could not load indexMarginSettings — expiryDay will default to Thursday:`, err?.message);
+    }
+  }
+
   for (const plan of deployedPlans) {
     try {
-      if (persistentSquareOffActive.has(plan.id)) continue;
+      if (persistentSquareOffActive.has(plan.id)) {
+        hasOpenPositions = true;
+        continue;
+      }
 
       const planExchange = plan.exchange || "NFO";
-      const withinHours = await isWithinMarketHours(storage, planExchange, istTime, istDate);
-      if (!withinHours) continue;
+      const session = scheduleStatuses.get(planExchange)!;
+      if (!session.isOpen) {
+        // Open trades and persistent exits keep the regular protective-monitor
+        // cadence even when the exchange is currently closed.
+        const unclosedTrades = await storage.getUnclosedTradesByPlan(plan.id);
+        if (unclosedTrades.length > 0) hasOpenPositions = true;
+        continue;
+      }
 
       const timeLogic = parseTimeLogic(plan.tradeParams);
       if (!timeLogic) continue;
@@ -157,5 +224,9 @@ async function checkPlans(storage: IStorage): Promise<void> {
       );
     }
   }
-
+  return getAdaptivePollInterval(
+    Array.from(scheduleStatuses.values()),
+    hasOpenPositions,
+    CHECK_INTERVAL_MS,
+  );
 }
