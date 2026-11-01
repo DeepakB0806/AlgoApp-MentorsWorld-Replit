@@ -766,3 +766,27 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 2. Production checks must remain read-only and must not retrieve historical TOTP, token, or SID values.
 3. `/api/broker-configs` and `/api/kotak-native-feed/status` should reject anonymous requests; the checks returned HTTP 401.
 4. Authenticated browser verification remains outstanding for the production archive/Restore UI and the credential-edit/login flows. Development HSI auth rejections do not establish SFeed status or Production health.
+
+### [MILESTONE] Exchange-aware background scheduling — verified 2026-11-01
+
+**Task:** #347 — Exchange-Aware Database Scheduling
+
+**What changed:** Exchange hours and holiday settings are cached in memory and refreshed after General Settings changes. MTM, plan, capital, and Scrip Master polling retain their active cadence when an exchange is open, its schedule is unknown, or open positions require monitoring, and back off to ten minutes only when applicable exchanges are known closed and no open position requires the faster cadence. The user explicitly chose to leave the locked 10-second settlement sweep unchanged.
+
+**Key files:**
+- `artifacts/api-server/src/market-calendar.ts` — caches database-backed exchange schedules and computes fail-open session and adaptive polling status.
+- `artifacts/api-server/src/routes/market-calendar-routes.ts` — refreshes the cache immediately after hours or holiday settings are changed.
+- `artifacts/api-server/src/mtm-monitor.ts` — preserves five-second monitoring when required and backs off safely when markets are closed.
+- `artifacts/api-server/src/plan-monitor.ts` — preserves exit checks when needed and defers closed-session checks.
+- `artifacts/api-server/src/cm-kotak-neo-v3.ts` — slows eligible intraday capital refresh polling outside configured sessions.
+- `artifacts/api-server/src/scrip-sync-scheduler.ts` — slows eligible intraday Scrip Master scheduling outside configured sessions.
+- `artifacts/api-server/tests/market-calendar.test.ts` — covers open/closed sessions, holidays, overlapping schedules, cache refresh, active positions, and fail-open behavior.
+
+**How it works:** Polling decisions read an in-memory snapshot loaded from the existing database settings rather than querying the calendar on every monitor tick. Schedule changes refresh that snapshot and wake affected schedulers. Unknown or missing schedule data keeps the faster cadence. The settlement engine still queries every ten seconds, so database idle suspension is not established by this change.
+
+**Diagnostic — if this breaks, check:**
+1. Run `pnpm --filter @workspace/api-server exec tsx --test tests/market-calendar.test.ts` and `pnpm run test:regression-gates`.
+2. Confirm `refreshMarketCalendarCache` succeeds after editing exchange hours or holidays; a failed or missing schedule must keep fast polling.
+3. The API server builds and starts, but current Development logs show Kotak HSI auth rejection after reconnect; this is separate from scheduling and should be resolved before relying on Development market data.
+4. API-server typecheck still reports 114 existing errors across 13 files; no errors were reported in the new calendar logic or the monitor/scheduler changes.
+5. Production was not deployed or measured. Compare a post-rollout Usage interval with the previously reported baseline before claiming compute savings; the unchanged settlement sweep may continue to prevent idle suspension.
