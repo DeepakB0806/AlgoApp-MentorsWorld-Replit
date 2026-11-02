@@ -2214,9 +2214,17 @@ interface HsmStatusData {
 type GatewayApiVersion = "v2_legacy" | "v3_current";
 type GatewayLifecycle = "running" | "not_running" | "not_configured";
 
+interface LegacyV2ArchiveState {
+  archived: boolean;
+  profileCount: number;
+  profiles: { name: string; environment: string | null; profileArchived: boolean }[];
+  history: { hsi: ConnectionEvent[]; hsm: ConnectionEvent[] };
+}
+
 interface VersionedGatewayStatus {
   apiVersion: GatewayApiVersion;
   apiVersionLabel: string;
+  archived?: boolean;
   lifecycle: GatewayLifecycle;
   configuredCount: number;
   runningInstanceCount: number;
@@ -2245,6 +2253,7 @@ function gatewayVersionLabel(apiVersion: GatewayApiVersion): string {
 
 function gatewayStatusLabel(status: VersionedGatewayStatus | undefined, isLoading: boolean): string {
   if (isLoading) return "Checking…";
+  if (status?.archived) return "Archived";
   if (!status || status.lifecycle === "not_configured") return "Not configured";
   if (status.lifecycle === "not_running") return "Not running";
   if (status.connected && status.authOk) return "Auth OK";
@@ -2255,6 +2264,7 @@ function gatewayStatusLabel(status: VersionedGatewayStatus | undefined, isLoadin
 
 function gatewayStatusColor(status: VersionedGatewayStatus | undefined, isLoading: boolean): string {
   if (isLoading) return "bg-muted text-muted-foreground";
+  if (status?.archived) return "bg-muted text-muted-foreground border-border";
   if (!status || status.lifecycle === "not_configured" || status.lifecycle === "not_running") {
     return "bg-muted text-muted-foreground border-border";
   }
@@ -3313,7 +3323,7 @@ function HsmStatusCard() {
   );
 }
 
-function BrokerConfigCard({ config, onDeleted }: { config: BrokerConfigView | null; onDeleted?: () => void }) {
+function BrokerConfigCard({ config, onDeleted, legacyV2Archived = false }: { config: BrokerConfigView | null; onDeleted?: () => void; legacyV2Archived?: boolean }) {
   const { toast } = useToast();
   const { user } = useAuth();
   const isSuperAdmin = (user as any)?.role === "super_admin" || (user as any)?.isSuperAdmin === true;
@@ -3989,22 +3999,24 @@ function BrokerConfigCard({ config, onDeleted }: { config: BrokerConfigView | nu
                   </div>
                 </CardHeader>
                 <CardContent className="space-y-3">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setFormData({ ...formData, apiVersion: "v2_legacy" })}
-                      className={`rounded-md border p-3 text-left transition-colors ${
-                        (formData.apiVersion || "v3_current") === "v2_legacy"
-                          ? "border-amber-500 bg-amber-500/10"
-                          : "border-border hover:bg-muted/40"
-                      }`}
-                      data-testid={`button-kotak-api-v2-${config?.id || "new"}`}
-                    >
-                      <div className="font-medium">Legacy v2</div>
-                      <div className="text-xs text-muted-foreground mt-1">
-                        Compatibility profile for the previous Kotak behavior.
-                      </div>
-                    </button>
+                  <div className={`grid grid-cols-1 ${legacyV2Archived ? "sm:grid-cols-1" : "sm:grid-cols-2"} gap-2`}>
+                    {!legacyV2Archived && (
+                      <button
+                        type="button"
+                        onClick={() => setFormData({ ...formData, apiVersion: "v2_legacy" })}
+                        className={`rounded-md border p-3 text-left transition-colors ${
+                          (formData.apiVersion || "v3_current") === "v2_legacy"
+                            ? "border-amber-500 bg-amber-500/10"
+                            : "border-border hover:bg-muted/40"
+                        }`}
+                        data-testid={`button-kotak-api-v2-${config?.id || "new"}`}
+                      >
+                        <div className="font-medium">Legacy v2</div>
+                        <div className="text-xs text-muted-foreground mt-1">
+                          Compatibility profile for the previous Kotak behavior.
+                        </div>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => setFormData({ ...formData, apiVersion: "v3_current" })}
@@ -4673,6 +4685,191 @@ function ArchivedBrokerConfigCard({ config }: { config: BrokerConfig }) {
   );
 }
 
+function LegacyV2ArchiveCard({
+  state,
+  isLoading,
+  isError,
+}: {
+  state: LegacyV2ArchiveState | undefined;
+  isLoading: boolean;
+  isError: boolean;
+}) {
+  const { toast } = useToast();
+  const [checkingArchive, setCheckingArchive] = useState(false);
+  const archiveMutation = useMutation({
+    mutationFn: () => apiRequest("POST", "/api/broker-configs/legacy-v2/archive"),
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["/api/broker-configs"] }),
+        queryClient.invalidateQueries({ queryKey: ["/api/broker-configs/legacy-v2/archive-state"] }),
+        queryClient.invalidateQueries({ queryKey: ["/api/admin/hsi/status-by-version"] }),
+        queryClient.invalidateQueries({ queryKey: ["/api/admin/hsi/history-by-version"] }),
+        queryClient.invalidateQueries({ queryKey: ["/api/admin/hsm/status-by-version"] }),
+        queryClient.invalidateQueries({ queryKey: ["/api/admin/hsm/history-by-version"] }),
+      ]);
+      toast({
+        title: "Legacy v2 archived",
+        description: "Saved profiles and captured HSI/HSM history are retained. Current v3 is unchanged.",
+      });
+    },
+    onError: (error: Error) => {
+      toast({
+        title: "Legacy v2 was not archived",
+        description: error.message,
+        variant: "destructive",
+      });
+    },
+  });
+  const restoreMutation = useMutation({
+    mutationFn: () => apiRequest("POST", "/api/broker-configs/legacy-v2/restore"),
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["/api/broker-configs"] }),
+        queryClient.invalidateQueries({ queryKey: ["/api/broker-configs/legacy-v2/archive-state"] }),
+        queryClient.invalidateQueries({ queryKey: ["/api/admin/hsi/status-by-version"] }),
+      ]);
+      toast({
+        title: "Legacy v2 restored",
+        description: "It is available for selection again. Kotak login is required; restore did not validate a session.",
+      });
+    },
+    onError: (error: Error) => {
+      toast({ title: "Could not restore Legacy v2", description: error.message, variant: "destructive" });
+    },
+  });
+
+  const events = [
+    ...((state?.history.hsi ?? []).map(event => ({ ...event, source: "HSI" }))),
+    ...((state?.history.hsm ?? []).map(event => ({ ...event, source: "HSM" }))),
+  ].sort((a, b) => b.timestamp.localeCompare(a.timestamp)).slice(0, 6);
+  const pending = archiveMutation.isPending || restoreMutation.isPending;
+  const archived = state?.archived ?? false;
+
+  function archiveWithConfirmation() {
+    if (checkingArchive || archiveMutation.isPending) return;
+    setCheckingArchive(true);
+    apiRequest("POST", "/api/broker-configs/legacy-v2/archive-preflight")
+      .then(response => response.json())
+      .then(preflight => {
+        if (preflight.blockers?.length) {
+          toast({
+            title: "Legacy v2 still has active dependencies",
+            description: preflight.blockers.join("; "),
+            variant: "destructive",
+          });
+          return;
+        }
+        const noBrokerOrdersConfirmed = window.confirm(
+          `App preflight found ${preflight.legacyProfileCount} Legacy v2 profile(s), no connected session, running gateway, active/deployed plan, or unresolved trade. Separately confirm Kotak Neo shows no open Legacy v2 positions or orders. Archive now?`,
+        );
+        if (noBrokerOrdersConfirmed) archiveMutation.mutate();
+      })
+      .catch((error: Error) => {
+        toast({
+          title: "Could not check Legacy v2 dependencies",
+          description: error.message,
+          variant: "destructive",
+        });
+      })
+      .finally(() => setCheckingArchive(false));
+  }
+
+  return (
+    <Card data-testid="card-kotak-legacy-v2-archive">
+      <CardHeader className="pb-3">
+        <div className="flex items-center justify-between gap-3 flex-wrap">
+          <div>
+            <CardTitle className="text-base flex items-center gap-2">
+              Legacy v2
+              <Badge variant={archived ? "secondary" : "outline"}>
+                {isLoading ? "Checking…" : isError ? "Status unavailable" : archived ? "Archived" : "Available"}
+              </Badge>
+            </CardTitle>
+            <CardDescription>
+              {archived
+                ? `Unavailable for selection and login. ${state?.profileCount ?? 0} saved profile(s) and their records are retained.`
+                : "Reversibly disable Legacy v2 selection and login while leaving Current v3 unchanged."}
+            </CardDescription>
+          </div>
+          {archived ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => restoreMutation.mutate()}
+              disabled={pending || checkingArchive || isLoading || isError}
+              data-testid="button-restore-kotak-legacy-v2"
+            >
+              {restoreMutation.isPending && <Loader2 className="mr-1 h-3 w-3 animate-spin" />}
+              Restore Legacy v2
+            </Button>
+          ) : (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={archiveWithConfirmation}
+              disabled={pending || isLoading || isError}
+              data-testid="button-archive-kotak-legacy-v2"
+            >
+              {(archiveMutation.isPending || checkingArchive) && <Loader2 className="mr-1 h-3 w-3 animate-spin" />}
+              {checkingArchive ? "Checking…" : "Archive Legacy v2"}
+            </Button>
+          )}
+        </div>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        {!archived && (
+          <p className="text-xs text-muted-foreground">
+            The app can check its saved plans and trades, but cannot confirm Kotak’s server-side positions or orders. Verify those directly with Kotak before archiving.
+          </p>
+        )}
+        {archived && (state?.profiles.length ?? 0) > 0 && (
+          <div className="space-y-1 rounded-md border border-border/50 bg-muted/20 px-3 py-2">
+            {state!.profiles.map((profile, index) => (
+              <div key={`${profile.name}-${index}`} className="flex items-center justify-between gap-2 text-xs">
+                <span>{profile.name}</span>
+                <span className="text-muted-foreground">
+                  {profile.profileArchived ? "Profile archived" : profile.environment === "uat" ? "Sandbox" : "Production"}
+                </span>
+              </div>
+            ))}
+          </div>
+        )}
+        {archived && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            {(["HSI", "HSM"] as const).map(source => {
+              const sourceEvents = events.filter(event => event.source === source);
+              return (
+                <div key={source} className="rounded-md border border-border/50 bg-muted/20 px-3 py-2">
+                  <div className="flex justify-between text-xs font-medium">
+                    <span>{source} archived history</span>
+                    <span className="text-muted-foreground">{state?.history[source.toLowerCase() as "hsi" | "hsm"].length ?? 0} events</span>
+                  </div>
+                  {sourceEvents.length === 0 ? (
+                    <p className="mt-1 text-[11px] text-muted-foreground">No captured connection events.</p>
+                  ) : (
+                    <div className="mt-1 space-y-1">
+                      {sourceEvents.map((event, index) => (
+                        <div key={`${event.timestamp}-${index}`} className="flex justify-between gap-2 text-[11px]">
+                          <span className={event.type === "connected" ? "text-green-600 dark:text-green-400" : "text-muted-foreground"}>
+                            {event.type === "connected" ? "Connected" : "Disconnected"}
+                          </span>
+                          <span className="font-mono text-muted-foreground">{formatGatewayExact(event.timestamp)}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
 export default function BrokerApi() {
   const [showSetupGuide, setShowSetupGuide] = useState(false);
   const [isPflSheetOpen, setIsPflSheetOpen] = useState(false);
@@ -4686,7 +4883,19 @@ export default function BrokerApi() {
       return response.json();
     },
   });
-  const activeBrokerConfigs = brokerConfigs.filter((config) => !config.isArchived);
+  const legacyArchiveQuery = useQuery<LegacyV2ArchiveState>({
+    queryKey: ["/api/broker-configs/legacy-v2/archive-state"],
+    queryFn: async () => {
+      const response = await fetch("/api/broker-configs/legacy-v2/archive-state", { credentials: "include" });
+      if (!response.ok) throw new Error("Failed to check Legacy v2 archive status");
+      return response.json();
+    },
+  });
+  const legacyV2Archived = legacyArchiveQuery.data?.archived ?? false;
+  const legacyV2Unavailable = legacyArchiveQuery.isLoading || legacyArchiveQuery.isError || legacyV2Archived;
+  const activeBrokerConfigs = brokerConfigs.filter((config) =>
+    !config.isArchived && !(legacyV2Unavailable && config.brokerName === "kotak_neo" && config.apiVersion !== "v3_current"),
+  );
   const archivedBrokerConfigs = brokerConfigs.filter((config) => config.isArchived);
 
   const { data: pflTotal = 0 } = useQuery({
@@ -4820,6 +5029,13 @@ export default function BrokerApi() {
       </header>
 
       <div className="container mx-auto px-4 py-6 max-w-3xl">
+        <div className="mb-6">
+          <LegacyV2ArchiveCard
+            state={legacyArchiveQuery.data}
+            isLoading={legacyArchiveQuery.isLoading}
+            isError={legacyArchiveQuery.isError}
+          />
+        </div>
         {isLoading ? (
           <div className="flex items-center justify-center py-12">
             <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary"></div>
@@ -4843,7 +5059,7 @@ export default function BrokerApi() {
         ) : (
           <div className="space-y-6">
             {activeBrokerConfigs.map((config) => (
-              <BrokerConfigCard key={config.id} config={config} />
+              <BrokerConfigCard key={config.id} config={config} legacyV2Archived={legacyV2Unavailable} />
             ))}
             {archivedBrokerConfigs.length > 0 && (
               <Card data-testid="section-archived-broker-profiles">

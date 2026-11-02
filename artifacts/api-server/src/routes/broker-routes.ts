@@ -37,6 +37,13 @@ import {
   requireBrokerWriteAccess,
   toPublicBrokerConfig,
 } from "./broker-config-security";
+import {
+  archiveLegacyV2,
+  getLegacyV2ArchivePreflight,
+  getLegacyV2ArchiveStatus,
+  isLegacyV2Archived,
+  restoreLegacyV2,
+} from "../kotak-legacy-v2-archive";
 
 function getBinanceSessionFromConfig(config: { consumerKey: string | null; consumerSecret: string | null; environment: string | null }): BinanceSession | null {
   if (!config.consumerKey || !config.consumerSecret) return null;
@@ -101,6 +108,57 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
     }
   });
 
+  app.get("/api/broker-configs/legacy-v2/archive-state", async (_req, res) => {
+    try {
+      res.json(await getLegacyV2ArchiveStatus(storage));
+    } catch {
+      res.status(500).json({ error: "Failed to fetch Legacy v2 archive status" });
+    }
+  });
+
+  app.post("/api/broker-configs/legacy-v2/archive-preflight", async (_req, res) => {
+    try {
+      res.json(await getLegacyV2ArchivePreflight(storage));
+    } catch {
+      res.status(500).json({ error: "Failed to check Legacy v2 dependencies" });
+    }
+  });
+
+  app.post("/api/broker-configs/legacy-v2/archive", async (_req, res) => {
+    try {
+      const result = await archiveLegacyV2(storage);
+      if (!result.archived) {
+        res.status(409).json({
+          error: "Legacy v2 was not archived because active or unresolved dependencies remain. Resolve them and check again.",
+          blockers: result.preflight.blockers,
+          preflight: result.preflight,
+        });
+        return;
+      }
+      res.json({
+        archived: true,
+        sessionState: "login_required_after_restore",
+        message: "Legacy v2 is archived. Saved broker data and captured HSI/HSM history are retained.",
+        preflight: result.preflight,
+      });
+    } catch {
+      res.status(500).json({ error: "Failed to archive Legacy v2. No broker records were changed." });
+    }
+  });
+
+  app.post("/api/broker-configs/legacy-v2/restore", async (_req, res) => {
+    try {
+      await restoreLegacyV2(storage);
+      res.json({
+        archived: false,
+        sessionState: "login_required",
+        message: "Legacy v2 is available again. Broker login is required; restore does not validate or start a Kotak session.",
+      });
+    } catch {
+      res.status(500).json({ error: "Failed to restore Legacy v2. The previous archive state remains in effect." });
+    }
+  });
+
   app.get("/api/broker-configs/:id", async (req, res) => {
     try {
       const config = await storage.getBrokerConfigIncludingArchived(req.params.id);
@@ -121,6 +179,13 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
       }
       if (parsed.data.brokerName === "kotak_neo" && !isKotakApiVersion(parsed.data.apiVersion ?? "v3_current")) {
         return res.status(400).json({ error: "Invalid Kotak API version" });
+      }
+      if (
+        parsed.data.brokerName === "kotak_neo" &&
+        normalizeKotakApiVersion(parsed.data.apiVersion ?? "v3_current") === "v2_legacy" &&
+        await isLegacyV2Archived(storage)
+      ) {
+        return res.status(409).json({ error: "Legacy v2 is archived. Restore it before creating a Legacy v2 broker profile." });
       }
       const config = await storage.createBrokerConfig(parsed.data);
       res.status(201).json(toPublicBrokerConfig(config));
@@ -144,6 +209,13 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
       }
       if (existing.brokerName === "kotak_neo" && parsed.data.apiVersion !== undefined && !isKotakApiVersion(parsed.data.apiVersion)) {
         return res.status(400).json({ error: "Invalid Kotak API version" });
+      }
+      if (
+        existing.brokerName === "kotak_neo" &&
+        normalizeKotakApiVersion(existing.apiVersion) === "v2_legacy" &&
+        await isLegacyV2Archived(storage)
+      ) {
+        return res.status(409).json({ error: "Legacy v2 is archived. Restore it before changing a Legacy v2 broker profile or API version." });
       }
 
       const safeUpdates = preserveConfiguredCredentials(parsed.data);
@@ -195,6 +267,10 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
       res.status(409).json({ error: "Only a non-primary Kotak Neo Sandbox profile can be archived" });
       return;
     }
+    if (normalizeKotakApiVersion(existing.apiVersion) === "v2_legacy") {
+      res.status(409).json({ error: "Legacy v2 must use its version-level archive action, which checks live dependencies first." });
+      return;
+    }
     const archived = await storage.archiveBrokerConfig(existing.id);
     if (!archived) {
       res.status(404).json({ error: "Broker config not found" });
@@ -231,6 +307,9 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
       if (!config) {
         return res.status(404).json({ error: "Broker config not found" });
       }
+      if (config.brokerName === "kotak_neo" && normalizeKotakApiVersion(config.apiVersion) === "v2_legacy") {
+        return res.status(409).json({ error: "Legacy v2 broker profiles are retained for reversible restore and cannot be deleted." });
+      }
       if (config.brokerName === "kotak_neo" && config.environment === "uat") {
         return res.status(409).json({ error: "Kotak Neo Sandbox profiles must be archived so they can be restored" });
       }
@@ -249,6 +328,13 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
       const config = await storage.getBrokerConfig(req.params.id);
       if (!config) return res.status(404).json({ error: "Broker config not found" });
       if (config.isArchived) return res.status(409).json({ error: "Archived broker profiles cannot be made primary" });
+      if (
+        config.brokerName === "kotak_neo" &&
+        normalizeKotakApiVersion(config.apiVersion) === "v2_legacy" &&
+        await isLegacyV2Archived(storage)
+      ) {
+        return res.status(409).json({ error: "Legacy v2 is archived and cannot be selected as the primary profile." });
+      }
       if (config.brokerName === "kotak_neo" && config.environment === "uat") {
         return res.status(409).json({ error: "Kotak Neo Sandbox cannot be the primary production broker" });
       }
@@ -491,6 +577,9 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
       if (config.brokerName !== "kotak_neo") {
         return res.status(400).json({ error: "Authentication not yet supported for this broker" });
       }
+      if (normalizeKotakApiVersion(config.apiVersion) === "v2_legacy" && await isLegacyV2Archived(storage)) {
+        return res.status(409).json({ error: "Legacy v2 is archived. Restore Legacy v2 before attempting a Kotak login." });
+      }
 
       if (!config.consumerKey || !config.mobileNumber || !config.ucc || !config.mpin) {
         return res.status(400).json({ 
@@ -504,6 +593,9 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
 
       const profile = getKotakApiProfileInfo(config.apiVersion);
       const result = await EL.authenticate(config, totp);
+      if (normalizeKotakApiVersion(config.apiVersion) === "v2_legacy" && await isLegacyV2Archived(storage)) {
+        return res.status(409).json({ error: "Legacy v2 was archived during login. Restore it before saving or using this Kotak session." });
+      }
 
       let sessionExpiry: string | null = null;
       if (result.success && result.data?.sessionToken) {

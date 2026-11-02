@@ -7,6 +7,11 @@ import {
 } from "../src/kotak-api-adapter";
 import { getHsiStatuses } from "../src/hsi-kotak-neo-v3";
 import { getHsmStatuses } from "../src/hsm-kotak-neo-v3";
+import {
+  getLegacyV2ArchiveBlockers,
+  isLegacyV2ArchivedValue,
+  mergeLegacyV2ArchiveHistory,
+} from "../src/kotak-legacy-v2-archive";
 import type { BrokerConfig } from "@workspace/db";
 
 function connectedKotakConfig(apiVersion: "v2_legacy" | "v3_current", id: string): BrokerConfig {
@@ -22,6 +27,43 @@ test("unknown broker profiles fail safe to the legacy contract", () => {
   assert.equal(normalizeKotakApiVersion(undefined), "v2_legacy");
   assert.equal(normalizeKotakApiVersion("removed_profile"), "v2_legacy");
   assert.equal(getKotakApiProfileInfo(undefined).value, "v2_legacy");
+});
+
+test("Legacy v2 archive is persistent-state driven and refuses live dependencies", () => {
+  assert.equal(isLegacyV2ArchivedValue("true"), true);
+  assert.equal(isLegacyV2ArchivedValue("false"), false);
+  assert.equal(isLegacyV2ArchivedValue(undefined), false);
+
+  const clearPreflight = {
+    legacyProfileCount: 1,
+    connectedProfileCount: 0,
+    runningHsiInstances: 0,
+    runningHsmInstances: 0,
+    activePlanCount: 0,
+    unresolvedTradeCount: 0,
+  };
+  assert.deepEqual(getLegacyV2ArchiveBlockers(clearPreflight), []);
+  assert.equal(
+    getLegacyV2ArchiveBlockers({ ...clearPreflight, connectedProfileCount: 1 }).length,
+    1,
+  );
+  assert.equal(
+    getLegacyV2ArchiveBlockers({ ...clearPreflight, activePlanCount: 1, unresolvedTradeCount: 1 }).length,
+    2,
+  );
+});
+
+test("Legacy v2 archive history merge keeps both feeds and removes duplicate events", () => {
+  const merged = mergeLegacyV2ArchiveHistory(
+    { hsi: [{ type: "connected", timestamp: "2026-11-02T08:00:00.000Z" }], hsm: [] },
+    {
+      hsi: [{ type: "connected", timestamp: "2026-11-02T08:00:00.000Z" }],
+      hsm: [{ type: "disconnected", timestamp: "2026-11-02T08:05:00.000Z" }],
+    },
+  );
+  assert.equal(merged.hsi.length, 1);
+  assert.equal(merged.hsm.length, 1);
+  assert.equal(merged.hsm[0]?.type, "disconnected");
 });
 
 test("v3 accepts canonical option order values", () => {

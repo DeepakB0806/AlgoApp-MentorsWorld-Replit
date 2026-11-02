@@ -20,6 +20,13 @@ import {
 } from "../hsm-kotak-neo-v3";
 import { isKotakApiVersion } from "../kotak-api-adapter";
 import { runProbe, runProbeForBoth, getLastProbeResults } from "../kotak-probe";
+import {
+  isLegacyV2Archived,
+  LEGACY_V2_ARCHIVED_SETTING,
+  LEGACY_V2_HISTORY_SETTING,
+  mergeLegacyV2ArchiveHistory,
+  readLegacyV2ArchiveHistory,
+} from "../kotak-legacy-v2-archive";
 
 export function registerAdminRoutes(app: Express, storage: IStorage) {
   app.get("/api/settings/mail", async (req, res) => {
@@ -90,6 +97,9 @@ export function registerAdminRoutes(app: Express, storage: IStorage) {
 
   app.post("/api/settings/:key", async (req, res) => {
     try {
+      if (req.params.key === LEGACY_V2_ARCHIVED_SETTING || req.params.key === LEGACY_V2_HISTORY_SETTING) {
+        return res.status(409).json({ error: "Legacy v2 archive state is managed only by the archive and restore actions." });
+      }
       const { value } = req.body;
       if (typeof value !== "string") {
         return res.status(400).json({ error: "Value must be a string" });
@@ -259,9 +269,12 @@ export function registerAdminRoutes(app: Express, storage: IStorage) {
     }
   });
 
-  app.post("/api/admin/hsi/reconnect", (_req, res) => {
+  app.post("/api/admin/hsi/reconnect", async (_req, res) => {
     try {
       const apiVersion = isKotakApiVersion(_req.body?.apiVersion) ? _req.body.apiVersion : undefined;
+      if (apiVersion === "v2_legacy" && await isLegacyV2Archived(storage)) {
+        return res.status(409).json({ ok: false, message: "Legacy v2 is archived. Restore it before reconnecting HSI." });
+      }
       const result = forceHsiReconnect(apiVersion);
       res.status(result.ok ? 200 : 400).json(result);
     } catch (error: any) {
@@ -295,15 +308,25 @@ export function registerAdminRoutes(app: Express, storage: IStorage) {
 
   app.get("/api/admin/hsm/status-by-version", async (_req, res) => {
     try {
-      res.json(getHsmStatuses(await storage.getBrokerConfigs()));
+      const [configs, archived] = await Promise.all([
+        storage.getBrokerConfigs(),
+        isLegacyV2Archived(storage),
+      ]);
+      res.json(getHsmStatuses(configs).map(status => ({
+        ...status,
+        archived: archived && status.apiVersion === "v2_legacy",
+      })));
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
   });
 
-  app.post("/api/admin/hsm/reconnect", (_req, res) => {
+  app.post("/api/admin/hsm/reconnect", async (_req, res) => {
     try {
       const apiVersion = isKotakApiVersion(_req.body?.apiVersion) ? _req.body.apiVersion : undefined;
+      if (apiVersion === "v2_legacy" && await isLegacyV2Archived(storage)) {
+        return res.status(409).json({ ok: false, message: "Legacy v2 is archived. Restore it before reconnecting HSM." });
+      }
       const result = forceHsmReconnect(apiVersion);
       res.status(result.ok ? 200 : 400).json(result);
     } catch (error: any) {
@@ -311,17 +334,22 @@ export function registerAdminRoutes(app: Express, storage: IStorage) {
     }
   });
 
-  app.get("/api/admin/hsm/history", (_req, res) => {
+  app.get("/api/admin/hsm/history", async (_req, res) => {
     try {
-      res.json(getHsmHistory());
+      const saved = await readLegacyV2ArchiveHistory(storage);
+      const history = mergeLegacyV2ArchiveHistory(saved, { hsi: [], hsm: getHsmHistory() }).hsm;
+      res.json(history);
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }
   });
 
-  app.get("/api/admin/hsm/history-by-version", (_req, res) => {
+  app.get("/api/admin/hsm/history-by-version", async (_req, res) => {
     try {
-      res.json(getHsmHistories());
+      const histories = getHsmHistories();
+      const saved = await readLegacyV2ArchiveHistory(storage);
+      const legacy = mergeLegacyV2ArchiveHistory(saved, { hsi: [], hsm: histories.v2_legacy }).hsm;
+      res.json({ ...histories, v2_legacy: legacy });
     } catch (error: any) {
       res.status(500).json({ error: error.message });
     }

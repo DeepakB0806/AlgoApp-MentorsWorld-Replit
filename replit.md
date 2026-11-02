@@ -806,3 +806,26 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 1. The `Starting HSI instance for UCC=` log expression should use `config.ucc ?? config.id`, not `config.clientId`.
 2. The Current v3 HSI gateway should retain the same schema-backed UCC behavior.
 3. Run `pnpm --filter @workspace/api-server run build` after changes.
+
+### [MILESTONE] Reversible Legacy v2 archive — verified 2026-11-02
+
+**Task:** #354 — Archive Kotak Legacy v2
+
+**What changed:** Added a database-backed, version-level Legacy v2 archive and one-click restore flow. The archive refuses while Legacy v2 profiles are connected, HSI/HSM instances are running, linked plans are active/deployed, or related trades are unresolved. It preserves the broker rows and captures HSI/HSM connection history. Restore only makes Legacy v2 available again; it does not claim or start a Kotak session. Current v3 routes and gateways remain separate.
+
+**Key files:**
+- `artifacts/api-server/src/kotak-legacy-v2-archive.ts` — persistence, dependency preflight, archival, and restore operations using existing app settings.
+- `artifacts/api-server/src/kotak-legacy-v2-archive-state.ts` — in-process archive state and retained history.
+- `artifacts/api-server/src/hsi-kotak-neo.ts` — prevents Legacy v2 HSI startup/reconnect while archived and preserves Current v3 behavior.
+- `artifacts/api-server/src/routes/broker-routes.ts` — archive/restore/preflight endpoints and API-level Legacy v2 guards.
+- `artifacts/api-server/src/routes/admin-routes.ts` — HSI/HSM reconnect guards, archived status, and retained history.
+- `artifacts/api-server/tests/kotak-compatibility.test.ts` — archive-state, blocker, and history-merge checks.
+- `artifacts/mentors-world/src/pages/broker-api.tsx` — archive status, dependency check, explicit Kotak positions/orders confirmation, and restore control.
+
+**How it works:** The archive flag and HSI/HSM history snapshot use the existing `app_settings` table; no columns or migration were added. Restore does not change profiles, credentials, selected broker, or orders. The user must authenticate through the existing Kotak login flow to establish a valid session. The service workflows remained running; a manual API restart was avoided because Development currently has a connected Current v3 profile. No Production data was changed, and Production metadata could not be queried from this session due to the platform requiring authenticated Production database access. Do not archive Production until the in-app preflight passes and Kotak’s server-side open orders/positions are checked.
+
+**Diagnostic — if this breaks, check:**
+1. Run `pnpm --filter @workspace/api-server run build`, `pnpm --filter @workspace/api-server run test:kotak`, `pnpm --filter @workspace/mentors-world run typecheck`, and `pnpm run test:regression-gates`.
+2. Confirm `/api/health` returns HTTP 200 and the Legacy v2 archive status endpoint is available.
+3. The API-wide TypeScript check still reports 116 diagnostics across 13 files; the new archive service and state modules do not appear in that diagnostic list.
+4. Production was not archived or visually verified. The screenshot browser remains signed out, so the authenticated Broker API page was not visually checked.
