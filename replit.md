@@ -790,3 +790,19 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 3. The API server builds and starts, but current Development logs show Kotak HSI auth rejection after reconnect; this is separate from scheduling and should be resolved before relying on Development market data.
 4. API-server typecheck still reports 114 existing errors across 13 files; no errors were reported in the new calendar logic or the monitor/scheduler changes.
 5. Production was not deployed or measured. Compare a post-rollout Usage interval with the previously reported baseline before claiming compute savings; the unchanged settlement sweep may continue to prevent idle suspension.
+
+### [MILESTONE] Verify HSI startup UCC label — verified 2026-11-02
+
+**Task:** #275 — Fix HSI startup log to use correct UCC field from schema
+
+**What changed:** No application-source edit was needed: the HSI startup log already prefers `config.ucc` and falls back to `config.id`. Confirmed the database-derived `BrokerConfig` uses the nullable `ucc` column and the API server build passes.
+
+**Key files:**
+- `replit.md` — records the verification and diagnostic checks; the requested source expression was already present.
+
+**How it works:** `BrokerConfig.ucc` is inferred from the nullable text column in the broker configuration schema. HSI startup logs use `config.ucc ?? config.id`, so the login client identifier is not mislabeled as the broker UCC.
+
+**Diagnostic — if this breaks, check:**
+1. The `Starting HSI instance for UCC=` log expression should use `config.ucc ?? config.id`, not `config.clientId`.
+2. The Current v3 HSI gateway should retain the same schema-backed UCC behavior.
+3. Run `pnpm --filter @workspace/api-server run build` after changes.
