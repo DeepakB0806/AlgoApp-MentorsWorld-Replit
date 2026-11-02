@@ -1,6 +1,6 @@
 import type { IStorage } from "./storage";
 import type { StrategyPlan, StrategyTrade } from "@workspace/db";
-import { getPrice } from "./md-kotak-neo-v3";
+import { getPrice, subscribe } from "./md-kotak-neo-v3";
 import { startPersistentSquareOff, persistentSquareOffActive, parseTradeParams } from "./te-kotak-neo-v3";
 import { brokerSymbolToTokenMap } from "./smc-kotak-neo-v3";
 import { addProcessFlowLog } from "./process-flow-log";
@@ -57,6 +57,9 @@ async function computePlanMTM(
     capital += entryPrice * qty;
 
     const token = brokerSymbolToTokenMap.get(trade.tradingSymbol);
+    if (token && bc?.brokerName === "kotak_neo" && bc.feedUrl && bc.sessionId && bc.ucc) {
+      subscribe(trade.tradingSymbol, trade.exchange ?? "NFO", bc.id);
+    }
     const ltp = bc
       ? await getPrice(trade.tradingSymbol, bc, EL.mapExchange(trade.exchange ?? "NFO"), token)
       : null;

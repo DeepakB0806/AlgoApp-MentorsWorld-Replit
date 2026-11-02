@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  buildNativeFeedSubscriptionFrame,
   buildNativeFeedAuthFrame,
+  clearSFeedConnectionTimers,
   clearSFeedHeartbeatTimers,
   decodeNativeBatch,
   getNativeFeedStatus,
@@ -15,6 +17,14 @@ test("native feed auth uses the session ID rather than the REST access token", (
   assert.equal(frame.auth, "sid-value");
   assert.equal("accessToken" in frame, false);
   assert.equal(frame.format, "native_batch");
+});
+
+test("native feed subscriptions request Kotak's documented acknowledgement", () => {
+  assert.deepEqual(buildNativeFeedSubscriptionFrame("nse_fo", "12345"), {
+    event: "subscribeScripsLite",
+    inputtoken: "nse_fo|12345",
+    ack_symbol: true,
+  });
 });
 
 test("SFeed heartbeat status is independent from market tick activity", () => {
@@ -131,6 +141,20 @@ test("SFeed heartbeat timers are cleared when the socket closes", async () => {
   assert.equal(timers.heartbeatInterval, undefined);
   assert.equal(timers.heartbeatTimeout, undefined);
   assert.equal(timers.pendingPingAt, null);
+  await new Promise(resolve => setTimeout(resolve, 15));
+  assert.equal(fired, false);
+});
+
+test("SFeed connection and auth watchdog timers are cleared on cleanup", async () => {
+  let fired = false;
+  const timers = {
+    connectTimeout: setTimeout(() => { fired = true; }, 5),
+    authTimeout: setTimeout(() => { fired = true; }, 5),
+  };
+
+  clearSFeedConnectionTimers(timers);
+  assert.equal(timers.connectTimeout, undefined);
+  assert.equal(timers.authTimeout, undefined);
   await new Promise(resolve => setTimeout(resolve, 15));
   assert.equal(fired, false);
 });

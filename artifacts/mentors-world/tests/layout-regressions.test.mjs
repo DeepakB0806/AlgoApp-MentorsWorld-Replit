@@ -108,6 +108,10 @@ test("Broker API shows HSI-parity SFeed diagnostics without exposing feed creden
   assert.match(source, /Reconnect SFeed/);
   assert.match(source, /Kotak SFeed \(URL hidden\)/);
   assert.match(source, /auto-refreshes every 10s/);
+  assert.match(source, /Market data healthy/);
+  assert.match(source, /Heartbeat healthy; no fresh tick/);
+  assert.match(source, /Subscription Requests/);
+  assert.match(source, /Subscriptions Confirmed/);
   assert.match(source, /<SFeedHealthCard \/>/);
   assert.doesNotMatch(source, /<VersionedGatewayStatusCard gateway="hsm" \/>/);
 });

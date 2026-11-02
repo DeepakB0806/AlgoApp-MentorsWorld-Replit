@@ -4,11 +4,14 @@ import { brokerSymbolToTokenMap } from "./smc-kotak-neo-v3";
 import { updatePrice } from "./md-kotak-neo-v3";
 import { processTick, updateLastWsTick } from "./tsl-kotak-neo-v3";
 import type { IStorage } from "./storage";
+import { logger } from "./lib/logger";
 
 type FeedState = {
   config: BrokerConfig;
   ws: WebSocket | null;
   subscriptions: Map<string, { exchange: string; token: string }>;
+  confirmedSubscriptions: Set<string>;
+  connectionAttempt: number;
   dividers: Map<string, number>;
   lastTickAt: number | null;
   lastMessageAt: number | null;
@@ -31,6 +34,9 @@ type FeedState = {
   retryTimer?: NodeJS.Timeout;
   heartbeatInterval?: NodeJS.Timeout;
   heartbeatTimeout?: NodeJS.Timeout;
+  connectTimeout?: NodeJS.Timeout;
+  authTimeout?: NodeJS.Timeout;
+  lastHealthLogAt?: number;
 };
 
 const states = new Map<string, FeedState>();
@@ -38,6 +44,9 @@ const exchangeNames = ["none", "nse_cm", "nse_fo", "cde_fo", "nse_com", "bse_cm"
 const SFEED_PING_INTERVAL_MS = 20_000;
 const SFEED_PONG_TIMEOUT_MS = 10_000;
 const SFEED_HEARTBEAT_STALE_MS = 45_000;
+const SFEED_CONNECT_TIMEOUT_MS = 15_000;
+const SFEED_AUTH_TIMEOUT_MS = 15_000;
+const SFEED_STATUS_LOG_INTERVAL_MS = 60_000;
 const SFEED_HISTORY_LIMIT = 25;
 
 function recordConnectionEvent(state: FeedState, type: "connected" | "disconnected", at = Date.now()) {
@@ -65,6 +74,15 @@ export function clearSFeedHeartbeatTimers(
   state.heartbeatInterval = undefined;
   state.heartbeatTimeout = undefined;
   state.pendingPingAt = null;
+}
+
+export function clearSFeedConnectionTimers(
+  state: Pick<FeedState, "connectTimeout" | "authTimeout">,
+) {
+  if (state.connectTimeout) clearTimeout(state.connectTimeout);
+  if (state.authTimeout) clearTimeout(state.authTimeout);
+  state.connectTimeout = undefined;
+  state.authTimeout = undefined;
 }
 
 function sanitizeFeedError(message: string, config: BrokerConfig): string {
@@ -138,15 +156,29 @@ function symbolIndex(): Map<string, string> {
   return result;
 }
 
+export function buildNativeFeedSubscriptionFrame(exchange: string, token: string) {
+  return {
+    event: "subscribeScripsLite",
+    inputtoken: `${exchange}|${token}`,
+    ack_symbol: true,
+  };
+}
+
 function send(state: FeedState, event: string, inputtoken: string) {
   if (state.ws?.readyState === WebSocket.OPEN) state.ws.send(JSON.stringify({ event, inputtoken }));
+}
+
+function sendNativeSubscription(state: FeedState, exchange: string, token: string) {
+  if (state.ws?.readyState === WebSocket.OPEN) {
+    state.ws.send(JSON.stringify(buildNativeFeedSubscriptionFrame(exchange, token)));
+  }
 }
 
 function subscribeToken(state: FeedState, exchange: string, token: string) {
   const key = `${exchange}|${token}`;
   if (state.subscriptions.has(key) || state.subscriptions.size >= 3000) return;
   state.subscriptions.set(key, { exchange, token });
-  send(state, "subscribeScripsLite", key);
+  sendNativeSubscription(state, exchange, token);
 }
 
 function connect(state: FeedState) {
@@ -173,7 +205,26 @@ function connect(state: FeedState) {
   }
   state.ws = ws;
   state.reconnecting = false;
+  const connectionAttempt = ++state.connectionAttempt;
+  state.connectTimeout = setTimeout(() => {
+    if (state.ws !== ws || ws.readyState !== WebSocket.CONNECTING) return;
+    state.lastError = "Kotak SFeed connection timed out before opening";
+    state.failures++;
+    logger.warn({
+      profileName: state.config.name || "Unnamed Kotak profile",
+      connectionAttempt,
+      failures: state.failures,
+    }, "Kotak SFeed connection timed out");
+    ws.terminate();
+  }, SFEED_CONNECT_TIMEOUT_MS);
   ws.on("open", () => {
+    if (state.ws !== ws) {
+      ws.close();
+      return;
+    }
+    if (state.connectTimeout) clearTimeout(state.connectTimeout);
+    state.connectTimeout = undefined;
+    state.confirmedSubscriptions.clear();
     state.lastConnectedAt = Date.now();
     recordConnectionEvent(state, "connected", state.lastConnectedAt);
     state.reconnecting = false;
@@ -183,11 +234,39 @@ function connect(state: FeedState) {
     state.lastHeartbeatAt = null;
     state.heartbeatLatencyMs = null;
     state.lastMessageAt = Date.now();
+    logger.info({
+      profileName: state.config.name || "Unnamed Kotak profile",
+      connectionAttempt,
+    }, "Kotak SFeed socket opened; awaiting authentication");
     ws.send(JSON.stringify(buildNativeFeedAuthFrame(ucc, sessionId)));
+    state.authTimeout = setTimeout(() => {
+      if (state.ws !== ws || state.authenticatedAt !== null) return;
+      state.lastError = "Kotak SFeed authentication acknowledgement timed out";
+      state.failures++;
+      logger.warn({
+        profileName: state.config.name || "Unnamed Kotak profile",
+        connectionAttempt,
+        failures: state.failures,
+      }, "Kotak SFeed authentication acknowledgement timed out");
+      ws.terminate();
+    }, SFEED_AUTH_TIMEOUT_MS);
     clearSFeedHeartbeatTimers(state);
     state.heartbeatInterval = setInterval(() => {
       if (state.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
-      const pingAt = Date.now();
+      const now = Date.now();
+      const pingAt = now;
+      if (now - (state.lastHealthLogAt ?? 0) >= SFEED_STATUS_LOG_INTERVAL_MS) {
+        state.lastHealthLogAt = now;
+        logger.info({
+          profileName: state.config.name || "Unnamed Kotak profile",
+          connected: true,
+          authenticated: state.authenticatedAt !== null,
+          heartbeatAgeMs: state.lastHeartbeatAt === null ? null : now - state.lastHeartbeatAt,
+          lastTickAgeMs: state.lastTickAt === null ? null : now - state.lastTickAt,
+          subscriptionRequests: state.subscriptions.size,
+          reconnects: state.reconnects,
+        }, "Kotak SFeed status snapshot");
+      }
       state.pendingPingAt = pingAt;
       try {
         ws.ping();
@@ -215,6 +294,7 @@ function connect(state: FeedState) {
     state.heartbeatTimeout = undefined;
   });
   ws.on("message", (data, isBinary) => {
+    if (state.ws !== ws) return;
     state.lastMessageAt = Date.now();
     try {
       if (isBinary) {
@@ -253,21 +333,52 @@ function connect(state: FeedState) {
           state.dividers.set(exchange, Number(item?.divider) || 100);
         }
         if (msg.message_code === 1117) {
+          if (state.authTimeout) clearTimeout(state.authTimeout);
+          state.authTimeout = undefined;
           state.authenticatedAt = Date.now();
           state.lastError = null;
           state.failures = 0;
+          logger.info({
+            profileName: state.config.name || "Unnamed Kotak profile",
+            connectionAttempt,
+            subscriptionRequests: state.subscriptions.size,
+          }, "Kotak SFeed authentication confirmed");
           for (const sub of state.subscriptions.values()) {
-            send(state, "subscribeScripsLite", `${sub.exchange}|${sub.token}`);
+            sendNativeSubscription(state, sub.exchange, sub.token);
           }
         }
       } else if (msg.message_code === 1120) {
         state.authenticatedAt = null;
-        state.lastError = `Kotak market-feed authentication failed: ${msg.message || "unknown reason"}`;
+        state.lastError = "Kotak market-feed authentication was rejected by the server";
         state.failures++;
+        logger.warn({
+          profileName: state.config.name || "Unnamed Kotak profile",
+          connectionAttempt,
+          failures: state.failures,
+        }, "Kotak SFeed authentication rejected");
         ws.close();
-      } else if (msg.message_code === 1109 && msg.status && !/ok|success/i.test(String(msg.status))) {
-        state.lastError = `Kotak subscription rejected: ${msg.message || msg.status}`;
-        state.failures++;
+      } else if (msg.message_code === 1109) {
+        const errorCode = Number(msg.error_code);
+        const description = typeof msg.description === "string" ? msg.description : "";
+        if (errorCode === 0 && /subscribed/i.test(description)) {
+          const acknowledged = Object.keys(msg.data ?? {});
+          for (const key of acknowledged) state.confirmedSubscriptions.add(key);
+          logger.info({
+            profileName: state.config.name || "Unnamed Kotak profile",
+            connectionAttempt,
+            acknowledgementCount: acknowledged.length,
+            confirmedSubscriptions: state.confirmedSubscriptions.size,
+          }, "Kotak SFeed subscription acknowledgement received");
+        } else if (msg.error_code !== undefined && errorCode !== 0) {
+          state.lastError = "Kotak SFeed rejected a subscription request";
+          state.failures++;
+          logger.warn({
+            profileName: state.config.name || "Unnamed Kotak profile",
+            connectionAttempt,
+            failures: state.failures,
+            subscriptionRequests: state.subscriptions.size,
+          }, "Kotak SFeed subscription request rejected");
+        }
       }
     } catch {
       state.lastError = "Kotak feed sent an invalid control frame";
@@ -275,10 +386,26 @@ function connect(state: FeedState) {
     }
   });
   ws.on("error", (error) => {
+    if (state.ws !== ws) return;
     state.lastError = sanitizeFeedError(error.message, state.config);
     state.failures++;
+    logger.warn({
+      profileName: state.config.name || "Unnamed Kotak profile",
+      connectionAttempt,
+      failures: state.failures,
+    }, "Kotak SFeed socket error");
   });
-  ws.on("close", () => {
+  ws.on("close", (code) => {
+    const isCurrentSocket = state.ws === ws;
+    logger.warn({
+      profileName: state.config.name || "Unnamed Kotak profile",
+      connectionAttempt,
+      closeCode: code,
+      currentSocket: isCurrentSocket,
+      reconnects: isCurrentSocket ? state.reconnects + 1 : state.reconnects,
+    }, "Kotak SFeed socket closed");
+    if (!isCurrentSocket) return;
+    clearSFeedConnectionTimers(state);
     clearSFeedHeartbeatTimers(state);
     const disconnectedAt = Date.now();
     state.lastDisconnectedAt = disconnectedAt;
@@ -336,6 +463,8 @@ export function configureNativeFeed(config: BrokerConfig, initialSymbols: string
     config,
     ws: null,
     subscriptions: new Map(),
+    confirmedSubscriptions: new Set(),
+    connectionAttempt: 0,
     dividers: new Map(),
     lastTickAt: null,
     lastMessageAt: null,
@@ -368,6 +497,7 @@ export function stopNativeFeed(brokerConfigId: string) {
   state.config = { ...state.config, isConnected: false };
   if (state.retryTimer) clearTimeout(state.retryTimer);
   state.retryTimer = undefined;
+  clearSFeedConnectionTimers(state);
   clearSFeedHeartbeatTimers(state);
   state.ws?.close();
   states.delete(brokerConfigId);
@@ -402,10 +532,14 @@ export function requestNativeFeedReconnect(config: BrokerConfig, initialSymbols:
   return true;
 }
 
-export function subscribeNativeSymbol(symbol: string) {
+export function subscribeNativeSymbol(symbol: string, exchange = "NFO", brokerConfigId?: string) {
   const token = brokerSymbolToTokenMap.get(symbol);
   if (!token) return;
-  for (const state of states.values()) subscribeToken(state, "nse_fo", token);
+  const nativeExchange = ["BFO", "BSE_FO", "BSEFO"].includes(exchange.toUpperCase()) ? "bse_fo" : "nse_fo";
+  const targets = brokerConfigId
+    ? [states.get(brokerConfigId)].filter((state): state is FeedState => Boolean(state))
+    : [...states.values()];
+  for (const state of targets) subscribeToken(state, nativeExchange, token);
 }
 
 export function snapshotNativeSymbol(symbol: string) {
@@ -469,6 +603,7 @@ export function getNativeFeedStatus(configs?: BrokerConfig[]) {
       reconnects: s?.reconnects ?? 0,
       recentReconnects: s?.recentReconnects.length ?? 0,
       subscriptions: s?.subscriptions.size ?? 0,
+      confirmedSubscriptions: s?.confirmedSubscriptions.size ?? 0,
       marketStatus: s?.marketStatus ?? null,
       lastCasAt: s?.lastCasAt ? new Date(s.lastCasAt).toISOString() : null,
       endpointConfigured,

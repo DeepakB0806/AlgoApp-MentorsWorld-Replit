@@ -2580,6 +2580,7 @@ interface SFeedStatus {
   reconnects: number;
   recentReconnects: number;
   subscriptions: number;
+  confirmedSubscriptions: number;
   marketStatus: string | null;
   lastCasAt: string | null;
   status: "healthy" | "degraded" | "critical";
@@ -2613,16 +2614,32 @@ function SFeedHealthCard() {
       toast({ title: "SFeed reconnect failed", description: error.message, variant: "destructive" });
     },
   });
-  const allHealthy = feeds.length > 0 && feeds.every(feed =>
+  const allTransportHealthy = feeds.length > 0 && feeds.every(feed =>
     feed.lifecycle === "running" && feed.connected && feed.authenticated && feed.heartbeatStatus === "healthy",
   );
+  const allHealthy = allTransportHealthy && feeds.every(feed =>
+    feed.status === "healthy" && feed.subscriptions > 0,
+  );
   const anyConnected = feeds.some(feed => feed.connected);
+  const anyWithoutSubscriptions = feeds.some(feed => feed.subscriptions === 0);
+  const anyUnconfirmedSubscriptions = feeds.some(feed =>
+    feed.subscriptions > 0 && (feed.confirmedSubscriptions ?? 0) === 0,
+  );
+  const anyTickRisk = feeds.some(feed =>
+    feed.riskReasons.some(reason => /market tick/i.test(reason)),
+  );
   const summary = isLoading
     ? "Checking…"
     : isError
     ? "Status unavailable"
     : allHealthy
-    ? "Heartbeat healthy"
+    ? "Market data healthy"
+    : allTransportHealthy && anyWithoutSubscriptions
+    ? "Authenticated; no subscriptions"
+    : allTransportHealthy && anyUnconfirmedSubscriptions
+    ? "Authenticated; subscription pending"
+    : allTransportHealthy && anyTickRisk
+    ? "Heartbeat healthy; no fresh tick"
     : anyConnected
     ? "Connection needs attention"
     : feeds.length > 0
@@ -2653,7 +2670,15 @@ function SFeedHealthCard() {
   function connectionLabel(feed: SFeedStatus): string {
     if (feed.lifecycle === "not_configured") return "Not configured";
     if (feed.lifecycle === "not_running") return "Not running";
-    if (feed.connected && feed.authenticated) return "Auth OK";
+    if (feed.connected && feed.authenticated) {
+      if (feed.status === "healthy" && feed.subscriptions > 0 && feed.heartbeatStatus === "healthy") {
+        return "Market data OK";
+      }
+      if (feed.subscriptions === 0) return "Auth OK · no subscriptions";
+      if ((feed.confirmedSubscriptions ?? 0) === 0) return "Auth OK · subscription pending";
+      if (feed.riskReasons.some(reason => /market tick/i.test(reason))) return "Auth OK · no fresh tick";
+      return "Auth OK · feed needs attention";
+    }
     if (feed.connected) return "No Auth";
     if (feed.reconnecting) return "Reconnecting";
     if (feed.connecting) return "Connecting";
@@ -2662,7 +2687,9 @@ function SFeedHealthCard() {
 
   function connectionClass(feed: SFeedStatus): string {
     if (feed.lifecycle !== "running") return "bg-muted text-muted-foreground border-border";
-    if (feed.connected && feed.authenticated) return "bg-green-500/15 text-green-700 dark:text-green-400 border-green-500/30";
+    if (feed.connected && feed.authenticated && feed.status === "healthy" && feed.subscriptions > 0 && feed.heartbeatStatus === "healthy") {
+      return "bg-green-500/15 text-green-700 dark:text-green-400 border-green-500/30";
+    }
     if (feed.connected || feed.reconnecting || feed.connecting) return "bg-amber-500/15 text-amber-700 dark:text-amber-400 border-amber-500/30";
     return "bg-red-500/15 text-red-700 dark:text-red-400 border-red-500/30";
   }
@@ -2698,7 +2725,7 @@ function SFeedHealthCard() {
                 {feeds.map((feed, index) => (
                   <span key={feed.brokerConfigId}>
                     {index > 0 && <span className="text-muted-foreground"> · </span>}
-                    <span className={feed.connected && feed.authenticated ? "text-green-600 dark:text-green-400" : "text-muted-foreground"}>
+                    <span className={connectionClass(feed).includes("green-500") ? "text-green-600 dark:text-green-400" : "text-muted-foreground"}>
                       {feed.brokerProfileName || "Unnamed Kotak profile"} {connectionLabel(feed)}
                     </span>
                   </span>
@@ -2811,8 +2838,12 @@ function SFeedHealthCard() {
                     </span>
                   </div>
                   <div className="flex items-center justify-between px-3 py-2">
-                    <span className="text-muted-foreground">Active Subscriptions</span>
+                    <span className="text-muted-foreground">Subscription Requests</span>
                     <span>{feed.subscriptions}</span>
+                  </div>
+                  <div className="flex items-center justify-between px-3 py-2">
+                    <span className="text-muted-foreground">Subscriptions Confirmed</span>
+                    <span>{feed.confirmedSubscriptions ?? 0}</span>
                   </div>
                   <div className="flex items-center justify-between px-3 py-2">
                     <span className="text-muted-foreground">Market Status</span>
