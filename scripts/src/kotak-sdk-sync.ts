@@ -1,5 +1,3 @@
-import { Storage } from "@google-cloud/storage";
-
 const REPOSITORY = "Kotak-Neo/kotak-neo-python";
 const BASELINE_COMMIT = "6e1bfb5b460b49c1023f841c1e3a906c7a41ed53";
 const PRIVATE_DIR = process.env.PRIVATE_OBJECT_DIR;
@@ -52,21 +50,70 @@ function getPrivatePrefix(): { bucketName: string; prefix: string } {
   };
 }
 
-function createStorageClient(): Storage {
-  return new Storage({
-    credentials: {
-      audience: "replit",
-      subject_token_type: "access_token",
-      token_url: `${SIDECAR_ENDPOINT}/token`,
-      type: "external_account",
-      credential_source: {
-        url: `${SIDECAR_ENDPOINT}/credential`,
-        format: { type: "json", subject_token_field_name: "access_token" },
-      },
-      universe_domain: "googleapis.com",
-    },
-    projectId: "",
+async function getSignedObjectUrl(
+  bucketName: string,
+  objectName: string,
+  method: "GET" | "PUT",
+): Promise<string> {
+  const response = await fetch(`${SIDECAR_ENDPOINT}/object-storage/signed-object-url`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      bucket_name: bucketName,
+      object_name: objectName,
+      method,
+      expires_at: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
+    }),
+    signal: AbortSignal.timeout(30_000),
   });
+  if (!response.ok) {
+    throw new Error(`App Storage could not authorize a ${method} request (HTTP ${response.status}).`);
+  }
+  const body = (await response.json()) as { signed_url?: string };
+  if (!body.signed_url) throw new Error("App Storage returned no signed request URL.");
+  return body.signed_url;
+}
+
+async function readObject(bucketName: string, objectName: string): Promise<Buffer | null> {
+  const signedUrl = await getSignedObjectUrl(bucketName, objectName, "GET");
+  const response = await fetch(signedUrl, { signal: AbortSignal.timeout(30_000) });
+  if (response.status === 404) return null;
+  if (!response.ok) {
+    throw new Error(`App Storage read failed with HTTP ${response.status}.`);
+  }
+  return Buffer.from(await response.arrayBuffer());
+}
+
+async function saveObject(
+  bucketName: string,
+  objectName: string,
+  data: Buffer | string,
+  contentType: string,
+): Promise<void> {
+  const signedUrl = await getSignedObjectUrl(bucketName, objectName, "PUT");
+  const response = await fetch(signedUrl, {
+    method: "PUT",
+    headers: { "Content-Type": contentType, "Cache-Control": "private, no-store" },
+    body: typeof data === "string" ? Buffer.from(data, "utf8") : data,
+    signal: AbortSignal.timeout(120_000),
+  });
+  if (!response.ok) {
+    throw new Error(`App Storage write failed with HTTP ${response.status}.`);
+  }
+}
+
+async function readState(
+  bucketName: string,
+  stateObject: string,
+): Promise<StoredState | null> {
+  const contents = await readObject(bucketName, stateObject);
+  if (!contents) return null;
+
+  const parsed = JSON.parse(contents.toString("utf8")) as StoredState;
+  if (parsed.schemaVersion !== 1 || !/^[0-9a-f]{40}$/i.test(parsed.lastKnownCommitSha)) {
+    throw new Error("Stored Kotak SDK reference state is invalid; refusing to overwrite it.");
+  }
+  return parsed;
 }
 
 async function fetchJson<T>(url: string): Promise<T> {
@@ -82,23 +129,6 @@ async function fetchJson<T>(url: string): Promise<T> {
     throw new Error(`GitHub request failed with HTTP ${response.status}.`);
   }
   return (await response.json()) as T;
-}
-
-async function readState(
-  storage: Storage,
-  bucketName: string,
-  stateObject: string,
-): Promise<StoredState | null> {
-  const file = storage.bucket(bucketName).file(stateObject);
-  const [exists] = await file.exists();
-  if (!exists) return null;
-
-  const [contents] = await file.download();
-  const parsed = JSON.parse(contents.toString("utf8")) as StoredState;
-  if (parsed.schemaVersion !== 1 || !/^[0-9a-f]{40}$/i.test(parsed.lastKnownCommitSha)) {
-    throw new Error("Stored Kotak SDK reference state is invalid; refusing to overwrite it.");
-  }
-  return parsed;
 }
 
 function formatReport(
@@ -144,24 +174,25 @@ function formatReport(
   return lines.join("\n");
 }
 
-async function saveObject(
-  storage: Storage,
-  bucketName: string,
-  objectName: string,
-  data: Buffer | string,
-  contentType: string,
-): Promise<void> {
-  await storage.bucket(bucketName).file(objectName).save(data, {
-    resumable: false,
-    metadata: { contentType, cacheControl: "private, no-store" },
-  });
-}
-
 async function main(): Promise<void> {
   const { bucketName, prefix } = getPrivatePrefix();
-  const storage = createStorageClient();
   const stateObject = `${prefix}/state.json`;
-  const previousState = await readState(storage, bucketName, stateObject);
+  const previousState = await readState(bucketName, stateObject);
+
+  if (process.argv.includes("--report")) {
+    if (!previousState) {
+      throw new Error("No Kotak SDK reference has been saved yet; run the sync command first.");
+    }
+    const reportContents = await readObject(bucketName, previousState.reportObject);
+    if (!reportContents) {
+      throw new Error("The saved Kotak SDK change report is missing from App Storage.");
+    }
+    console.log(`Last checked: ${previousState.checkedAt}`);
+    console.log(`Saved upstream commit: ${previousState.lastKnownCommitSha}`);
+    console.log(reportContents.toString("utf8"));
+    return;
+  }
+
   const baseSha = previousState?.lastKnownCommitSha ?? BASELINE_COMMIT;
 
   const head = await fetchJson<GithubCommit>(
@@ -180,7 +211,7 @@ async function main(): Promise<void> {
       reportObject: previousState?.reportObject ?? `${prefix}/latest-report.md`,
       sourceArchiveObject: previousState?.sourceArchiveObject ?? `${prefix}/latest-source.tar.gz`,
     };
-    await saveObject(storage, bucketName, stateObject, JSON.stringify(unchangedState, null, 2), "application/json");
+    await saveObject(bucketName, stateObject, JSON.stringify(unchangedState, null, 2), "application/json");
     console.log(`Kotak SDK reference is current at ${head.sha}. No source files changed.`);
     return;
   }
@@ -201,8 +232,8 @@ async function main(): Promise<void> {
 
   const reportObject = `${prefix}/latest-report.md`;
   const sourceArchiveObject = `${prefix}/latest-source.tar.gz`;
-  await saveObject(storage, bucketName, sourceArchiveObject, archive, "application/gzip");
-  await saveObject(storage, bucketName, reportObject, report, "text/markdown; charset=utf-8");
+  await saveObject(bucketName, sourceArchiveObject, archive, "application/gzip");
+  await saveObject(bucketName, reportObject, report, "text/markdown; charset=utf-8");
 
   const nextState: StoredState = {
     schemaVersion: 1,
@@ -211,11 +242,12 @@ async function main(): Promise<void> {
     reportObject,
     sourceArchiveObject,
   };
-  await saveObject(storage, bucketName, stateObject, JSON.stringify(nextState, null, 2), "application/json");
+  await saveObject(bucketName, stateObject, JSON.stringify(nextState, null, 2), "application/json");
 
   console.log(`Kotak SDK reference advanced to ${head.sha}.`);
   console.log(`Compared ${comparison.total_commits} commit(s); ${comparison.files?.length ?? 0} file(s) changed.`);
   console.log(`Saved the pinned source archive and change report to private App Storage.`);
+  console.log(report);
 }
 
 main().catch((error: unknown) => {
