@@ -74,7 +74,8 @@ The platform is designed to scale to multiple brokers without changing the core 
 - Whenever framing or implementing a Kotak Broker API task, check the current public upstream repository `https://github.com/Kotak-Neo/kotak-neo-python`, the user's imported mirror `https://github.com/DeepakB0806/kotak_neo_api_v3`, and the relevant official Kotak API documentation without waiting for the user to remind you.
 - Compare the official repository head with the saved reference report; compare the user's mirror head with the official head and note any divergence and task-relevant changes.
 - Treat the Python SDK as reference material only. Do not copy SDK code into the TypeScript trading runtime or change live trading behavior automatically; validate wire-protocol changes against Kotak's official documentation and the existing TypeScript architecture.
-- Refresh the saved SDK reference with `pnpm --filter @workspace/scripts run kotak-sdk:sync` when a newer upstream commit is found.
+- Keep the SDK archive and reference reports private; never publish or deploy the SDK or its checker as an application or scheduled service.
+- Refresh the saved SDK reference on demand while framing or completing a Kotak task with `pnpm --filter @workspace/scripts run kotak-sdk:sync` when a newer upstream commit is found. Update AlgoApp only through task-specific, reviewed changes.
 
 ## Pointers
 
