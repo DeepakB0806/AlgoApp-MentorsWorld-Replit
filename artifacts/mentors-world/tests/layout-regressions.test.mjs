@@ -88,6 +88,23 @@ test("Broker API archived profiles start collapsed and remain expandable without
   assert.match(source, /archivedBrokerConfigs\.length > 0[\s\S]*?<ArchivedBrokerConfigCard/);
 });
 
+test("Legacy v2 archive details start collapsed while archive and restore actions stay visible", async () => {
+  const source = await readSource("pages/broker-api.tsx");
+  const cardStart = source.indexOf("function LegacyV2ArchiveCard(");
+  const cardEnd = source.indexOf("\nexport default function BrokerApi", cardStart);
+  assert.notEqual(cardStart, -1, "LegacyV2ArchiveCard must exist");
+  assert.notEqual(cardEnd, -1, "LegacyV2ArchiveCard boundary must exist");
+  const card = source.slice(cardStart, cardEnd);
+
+  assert.match(card, /const \[detailsExpanded, setDetailsExpanded\] = useState\(false\)/);
+  assert.match(card, /data-testid="button-toggle-legacy-v2-details"/);
+  assert.match(card, /aria-expanded=\{detailsExpanded\}/);
+  assert.match(card, /aria-controls="legacy-v2-archive-details"/);
+  assert.match(card, /<CardContent id="legacy-v2-archive-details" hidden=\{!detailsExpanded\}/);
+  assert.match(card, /data-testid="button-archive-kotak-legacy-v2"/);
+  assert.match(card, /data-testid="button-restore-kotak-legacy-v2"/);
+});
+
 test("Broker API health cards keep separate Kotak API version visibility", async () => {
   const source = await readSource("pages/broker-api.tsx");
   assert.match(source, /status-by-version/);

@@ -4697,6 +4697,7 @@ function LegacyV2ArchiveCard({
   isError: boolean;
 }) {
   const { toast } = useToast();
+  const [detailsExpanded, setDetailsExpanded] = useState(false);
   const [checkingArchive, setCheckingArchive] = useState(false);
   const archiveMutation = useMutation({
     mutationFn: () => apiRequest("POST", "/api/broker-configs/legacy-v2/archive"),
@@ -4793,34 +4794,48 @@ function LegacyV2ArchiveCard({
                 : "Reversibly disable Legacy v2 selection and login while leaving Current v3 unchanged."}
             </CardDescription>
           </div>
-          {archived ? (
+          <div className="flex items-center gap-2 flex-wrap">
+            {archived ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => restoreMutation.mutate()}
+                disabled={pending || checkingArchive || isLoading || isError}
+                data-testid="button-restore-kotak-legacy-v2"
+              >
+                {restoreMutation.isPending && <Loader2 className="mr-1 h-3 w-3 animate-spin" />}
+                Restore Legacy v2
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={archiveWithConfirmation}
+                disabled={pending || isLoading || isError}
+                data-testid="button-archive-kotak-legacy-v2"
+              >
+                {(archiveMutation.isPending || checkingArchive) && <Loader2 className="mr-1 h-3 w-3 animate-spin" />}
+                {checkingArchive ? "Checking…" : "Archive Legacy v2"}
+              </Button>
+            )}
             <Button
               type="button"
-              variant="outline"
+              variant="ghost"
               size="sm"
-              onClick={() => restoreMutation.mutate()}
-              disabled={pending || checkingArchive || isLoading || isError}
-              data-testid="button-restore-kotak-legacy-v2"
+              onClick={() => setDetailsExpanded(expanded => !expanded)}
+              aria-expanded={detailsExpanded}
+              aria-controls="legacy-v2-archive-details"
+              data-testid="button-toggle-legacy-v2-details"
             >
-              {restoreMutation.isPending && <Loader2 className="mr-1 h-3 w-3 animate-spin" />}
-              Restore Legacy v2
+              {detailsExpanded ? <ChevronDown className="mr-1 h-4 w-4" /> : <ChevronRight className="mr-1 h-4 w-4" />}
+              {detailsExpanded ? "Hide details" : "Show details"}
             </Button>
-          ) : (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={archiveWithConfirmation}
-              disabled={pending || isLoading || isError}
-              data-testid="button-archive-kotak-legacy-v2"
-            >
-              {(archiveMutation.isPending || checkingArchive) && <Loader2 className="mr-1 h-3 w-3 animate-spin" />}
-              {checkingArchive ? "Checking…" : "Archive Legacy v2"}
-            </Button>
-          )}
+          </div>
         </div>
       </CardHeader>
-      <CardContent className="space-y-3">
+      <CardContent id="legacy-v2-archive-details" hidden={!detailsExpanded} className="space-y-3">
         {!archived && (
           <p className="text-xs text-muted-foreground">
             The app can check its saved plans and trades, but cannot confirm Kotak’s server-side positions or orders. Verify those directly with Kotak before archiving.
