@@ -2475,7 +2475,13 @@ function VersionedGatewayPanel({
   );
 }
 
-function VersionedGatewayStatusCard({ gateway }: { gateway: "hsi" | "hsm" }) {
+function VersionedGatewayStatusCard({
+  gateway,
+  legacyV2Unavailable,
+}: {
+  gateway: "hsi" | "hsm";
+  legacyV2Unavailable: boolean;
+}) {
   const isHsi = gateway === "hsi";
   const statusPath = `/api/admin/${gateway}/status-by-version`;
   const historyPath = `/api/admin/${gateway}/history-by-version`;
@@ -2494,7 +2500,10 @@ function VersionedGatewayStatusCard({ gateway }: { gateway: "hsi" | "hsm" }) {
       setTimeout(() => refetch(), 2000);
     },
   });
-  const statusByVersion = gatewayVersions.map(apiVersion =>
+  const visibleGatewayVersions = legacyV2Unavailable
+    ? gatewayVersions.filter(apiVersion => apiVersion === "v3_current")
+    : gatewayVersions;
+  const statusByVersion = visibleGatewayVersions.map(apiVersion =>
     statuses.find(status => status.apiVersion === apiVersion) ?? emptyVersionedGatewayStatus(apiVersion),
   );
   const title = isHsi ? "HSI Connection Health" : "HSM Connection Health";
@@ -2537,7 +2546,7 @@ function VersionedGatewayStatusCard({ gateway }: { gateway: "hsi" | "hsm" }) {
         </div>
       </CardHeader>
       {expanded && <CardContent className="pt-0">
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+        <div className={`grid grid-cols-1 ${statusByVersion.length > 1 ? "lg:grid-cols-2" : ""} gap-3`}>
           {statusByVersion.map(status => (
             <VersionedGatewayPanel
               key={status.apiVersion}
@@ -5101,7 +5110,7 @@ export default function BrokerApi() {
 
         {activeBrokerConfigs.some(c => c.brokerName === "kotak_neo") && (
           <div className="mt-6">
-            <VersionedGatewayStatusCard gateway="hsi" />
+            <VersionedGatewayStatusCard gateway="hsi" legacyV2Unavailable={legacyV2Unavailable} />
           </div>
         )}
 

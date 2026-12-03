@@ -97,6 +97,20 @@ test("Broker API health cards keep separate Kotak API version visibility", async
   assert.match(source, /data-testid=\{`panel-\$\{prefix\}`\}/);
 });
 
+test("Broker API hides archived Legacy v2 from health cards but keeps restore available", async () => {
+  const source = await readSource("pages/broker-api.tsx");
+  assert.match(source, /legacyV2Unavailable:\s*boolean/);
+  assert.match(
+    source,
+    /const visibleGatewayVersions = legacyV2Unavailable\s*\?\s*gatewayVersions\.filter\(apiVersion => apiVersion === "v3_current"\)\s*:\s*gatewayVersions/,
+  );
+  assert.match(source, /const statusByVersion = visibleGatewayVersions\.map/);
+  assert.match(source, /statusByVersion\.length > 1 \? "lg:grid-cols-2" : ""/);
+  assert.match(source, /<VersionedGatewayStatusCard gateway="hsi" legacyV2Unavailable=\{legacyV2Unavailable\} \/>/);
+  assert.match(source, /!legacyV2Archived && \(/);
+  assert.match(source, /Restore Legacy v2/);
+});
+
 test("Broker API shows HSI-parity SFeed diagnostics without exposing feed credentials", async () => {
   const source = await readSource("pages/broker-api.tsx");
   assert.match(source, /function SFeedHealthCard\(\)/);

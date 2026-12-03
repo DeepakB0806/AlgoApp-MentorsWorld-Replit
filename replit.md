@@ -837,3 +837,21 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 2. Confirm `/api/health` returns HTTP 200 and the Legacy v2 archive status endpoint is available.
 3. The API-wide TypeScript check still reports 116 diagnostics across 13 files; the new archive service and state modules do not appear in that diagnostic list.
 4. Production was not archived or visually verified. The screenshot browser remains signed out, so the authenticated Broker API page was not visually checked.
+
+### [MILESTONE] Hide archived Legacy v2 from Broker API cards — verified 2026-12-03
+
+**Task:** #358 — Hide Archived Legacy v2 UI
+
+**What changed:** The versioned HSI/HSM health card now uses the existing archive-state query to omit Legacy v2 from both its collapsed summary and expanded panels while Legacy v2 is unavailable. The Kotak API Version card already hid the Legacy v2 selector in that state; its existing one-step restore card remains unchanged.
+
+**Key files:**
+- `artifacts/mentors-world/src/pages/broker-api.tsx` — passes the archive/unavailable state into the versioned health card and renders only Current v3 while archived.
+- `artifacts/mentors-world/tests/layout-regressions.test.mjs` — checks that archived Legacy v2 is hidden and the restore path remains present.
+
+**How it works:** The existing `legacyV2Unavailable` value is true while archive status is loading, unavailable, or archived. The health card filters its version list to Current v3 in those states and uses a single-column layout. Once the existing restore mutation refreshes archive status, Legacy v2 becomes visible again. No profile, login, gateway, or trading behavior changed.
+
+**Diagnostic — if this breaks, check:**
+1. Run `pnpm --filter @workspace/mentors-world run test:layout` and `pnpm --filter @workspace/mentors-world run typecheck`.
+2. Build with the required environment: `PORT=5173 BASE_PATH=/ pnpm --filter @workspace/mentors-world run build`.
+3. The UI source tests and regression gates passed; authenticated browser checks were skipped because no valid super-admin browser state was available, so the signed-in page was not visually verified.
+4. Kotak’s official SDK advanced to commit `8300ad219f829666580cfa8f9b7f8fcba865c38f`; the user mirror remains at `346e4c64c17a49fce6f927a2dab2bcba2d0f5e93`. The single upstream commit changed Python SDK feed-client/docs files only and did not affect this UI task or the TypeScript trading runtime.
