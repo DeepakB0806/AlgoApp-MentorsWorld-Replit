@@ -12,9 +12,10 @@ import { useAuth } from "@/hooks/use-auth";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { queryClient, apiRequest } from "@/lib/queryClient";
 import { 
-  ArrowLeft, Mail, Key, CheckCircle, XCircle, 
+  ArrowLeft, Mail, Key, CheckCircle, XCircle,
   Eye, EyeOff, AlertTriangle, FileText, Settings as SettingsIcon, Database,
-  ShieldAlert, Trash2, Plus, ToggleLeft, ToggleRight, CalendarDays, Upload, Save, RefreshCw, Loader2, CalendarCheck, BarChart2
+  ShieldAlert, Trash2, Plus, ToggleLeft, ToggleRight, CalendarDays, Upload, Save, RefreshCw, Loader2, CalendarCheck, BarChart2,
+  Archive, ChevronDown, ChevronRight,
 } from "lucide-react";
 import { Link } from "wouter";
 import { PageBreadcrumbs } from "@/components/page-breadcrumbs";
@@ -23,6 +24,7 @@ import type { BrokerConfig, ErrorRouting, ExchangeSetting, IndexMarginSetting, M
 import { PageFooter } from "@/components/page-footer";
 import { AuthenticatedPageShell } from "@/components/authenticated-page-shell";
 import { BrokerErrorEvents } from "@/components/broker-error-events";
+import { LegacyV2ArchiveCard } from "@/components/legacy-v2-archive-card";
 
 function getBrokerInitial(brokerName?: string | null): string {
   const map: Record<string, string> = { kotak_neo: "KN", binance: "B", zerodha: "Z", angel: "A", paper_trade: "PT" };
@@ -39,7 +41,7 @@ interface MailSettings {
   fromName: string;
 }
 
-type SettingsSection = "general" | "mail" | "templates" | "retention" | "error-routing" | "market-calendar" | "indices-settings";
+type SettingsSection = "general" | "mail" | "templates" | "retention" | "error-routing" | "market-calendar" | "indices-settings" | "archived-broker-api-kotak";
 
 function MailApiSettings() {
   const [showApiKey, setShowApiKey] = useState(false);
@@ -2299,6 +2301,9 @@ function IndicesSettings() {
 
 export default function Settings() {
   const [activeSection, setActiveSection] = useState<SettingsSection>("general");
+  const [otherSettingsExpanded, setOtherSettingsExpanded] = useState(false);
+  const [archivedBrokerApiExpanded, setArchivedBrokerApiExpanded] = useState(false);
+  const isArchivedKotakSection = activeSection === "archived-broker-api-kotak";
 
   const navItems = [
     {
@@ -2337,6 +2342,14 @@ export default function Settings() {
       icon: BarChart2,
     },
   ];
+  const breadcrumbItems = isArchivedKotakSection
+    ? [
+        { label: "Settings" },
+        { label: "Other Settings" },
+        { label: "Archived Broker API" },
+        { label: "Kotak" },
+      ]
+    : [{ label: "Settings" }];
 
   return (
     <AuthenticatedPageShell>
@@ -2356,7 +2369,7 @@ export default function Settings() {
             </div>
           </div>
           <div className="mt-2">
-            <PageBreadcrumbs items={[{ label: "Settings" }]} />
+            <PageBreadcrumbs items={breadcrumbItems} />
           </div>
         </div>
       </header>
@@ -2379,6 +2392,73 @@ export default function Settings() {
                 <span>{item.label}</span>
               </button>
             ))}
+            <div className="w-full">
+              <button
+                type="button"
+                onClick={() => setOtherSettingsExpanded((expanded) => !expanded)}
+                className={`flex items-center justify-between gap-3 px-3 py-2 text-sm rounded-md transition-colors w-full ${
+                  isArchivedKotakSection
+                    ? "bg-primary/10 text-primary font-medium"
+                    : "text-muted-foreground hover:text-foreground hover-elevate"
+                }`}
+                aria-expanded={otherSettingsExpanded}
+                aria-controls="other-settings-nav"
+                data-testid="nav-other-settings"
+              >
+                <span className="flex items-center gap-3">
+                  <SettingsIcon className="w-4 h-4" />
+                  <span>Other Settings</span>
+                </span>
+                {otherSettingsExpanded ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+              </button>
+              <div
+                id="other-settings-nav"
+                hidden={!otherSettingsExpanded}
+                className="ml-3 mt-1 border-l border-border pl-2 space-y-1"
+              >
+                <button
+                  type="button"
+                  onClick={() => setArchivedBrokerApiExpanded((expanded) => !expanded)}
+                  className={`flex items-center justify-between gap-2 px-3 py-2 text-sm rounded-md transition-colors w-full ${
+                    isArchivedKotakSection
+                      ? "bg-primary/10 text-primary font-medium"
+                      : "text-muted-foreground hover:text-foreground hover-elevate"
+                  }`}
+                  aria-expanded={archivedBrokerApiExpanded}
+                  aria-controls="archived-broker-api-nav"
+                  data-testid="nav-archived-broker-api"
+                >
+                  <span className="flex items-center gap-2">
+                    <Archive className="w-4 h-4" />
+                    <span>Archived Broker API</span>
+                  </span>
+                  {archivedBrokerApiExpanded ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+                </button>
+                <div
+                  id="archived-broker-api-nav"
+                  hidden={!archivedBrokerApiExpanded}
+                  className="ml-3 border-l border-border pl-2"
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveSection("archived-broker-api-kotak");
+                      setOtherSettingsExpanded(true);
+                      setArchivedBrokerApiExpanded(true);
+                    }}
+                    className={`flex items-center gap-2 px-3 py-2 text-sm rounded-md transition-colors w-full ${
+                      isArchivedKotakSection
+                        ? "bg-primary/10 text-primary font-medium"
+                        : "text-muted-foreground hover:text-foreground hover-elevate"
+                    }`}
+                    aria-current={isArchivedKotakSection ? "page" : undefined}
+                    data-testid="nav-archived-broker-api-kotak"
+                  >
+                    Kotak
+                  </button>
+                </div>
+              </div>
+            </div>
           </div>
         </nav>
 
@@ -2396,6 +2476,15 @@ export default function Settings() {
             {activeSection === "error-routing" && <ErrorRoutingSettings />}
             {activeSection === "market-calendar" && <MarketCalendarSettings />}
             {activeSection === "indices-settings" && <IndicesSettings />}
+            {activeSection === "archived-broker-api-kotak" && (
+              <section data-testid="panel-archived-broker-api-kotak">
+                <div className="mb-4">
+                  <h2 className="text-lg font-semibold">Kotak</h2>
+                  <p className="text-sm text-muted-foreground">Archived Kotak API version and restore controls.</p>
+                </div>
+                <LegacyV2ArchiveCard />
+              </section>
+            )}
           </div>
         </main>
       </div>

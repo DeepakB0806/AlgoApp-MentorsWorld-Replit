@@ -89,12 +89,10 @@ test("Broker API archived profiles start collapsed and remain expandable without
 });
 
 test("Legacy v2 archive details start collapsed while archive and restore actions stay visible", async () => {
-  const source = await readSource("pages/broker-api.tsx");
-  const cardStart = source.indexOf("function LegacyV2ArchiveCard(");
-  const cardEnd = source.indexOf("\nexport default function BrokerApi", cardStart);
+  const source = await readSource("components/legacy-v2-archive-card.tsx");
+  const cardStart = source.indexOf("export function LegacyV2ArchiveCard()");
   assert.notEqual(cardStart, -1, "LegacyV2ArchiveCard must exist");
-  assert.notEqual(cardEnd, -1, "LegacyV2ArchiveCard boundary must exist");
-  const card = source.slice(cardStart, cardEnd);
+  const card = source.slice(cardStart);
 
   assert.match(card, /const \[detailsExpanded, setDetailsExpanded\] = useState\(false\)/);
   assert.match(card, /data-testid="button-toggle-legacy-v2-details"/);
@@ -103,6 +101,22 @@ test("Legacy v2 archive details start collapsed while archive and restore action
   assert.match(card, /<CardContent id="legacy-v2-archive-details" hidden=\{!detailsExpanded\}/);
   assert.match(card, /data-testid="button-archive-kotak-legacy-v2"/);
   assert.match(card, /data-testid="button-restore-kotak-legacy-v2"/);
+});
+
+test("Legacy v2 archive card is no longer shown on Broker API", async () => {
+  const source = await readSource("pages/broker-api.tsx");
+  assert.match(source, /useLegacyV2ArchiveState/);
+  assert.doesNotMatch(source, /<LegacyV2ArchiveCard\s*\/>/);
+});
+
+test("Settings nests the archived Kotak card under Other Settings", async () => {
+  const source = await readSource("pages/settings.tsx");
+  assert.match(source, /data-testid="nav-other-settings"[\s\S]*?Other Settings/);
+  assert.match(source, /data-testid="nav-archived-broker-api"[\s\S]*?Archived Broker API/);
+  assert.match(source, /data-testid="nav-archived-broker-api-kotak"[\s\S]*?Kotak/);
+  assert.match(source, /setActiveSection\("archived-broker-api-kotak"\)/);
+  assert.match(source, /<LegacyV2ArchiveCard\s*\/>/);
+  assert.match(source, /data-testid="panel-archived-broker-api-kotak"/);
 });
 
 test("Broker API health cards keep separate Kotak API version visibility", async () => {
@@ -116,6 +130,7 @@ test("Broker API health cards keep separate Kotak API version visibility", async
 
 test("Broker API hides Legacy v2 while archived and restores it after restore", async () => {
   const source = await readSource("pages/broker-api.tsx");
+  const archiveCard = await readSource("components/legacy-v2-archive-card.tsx");
   const healthStart = source.indexOf("function VersionedGatewayStatusCard(");
   const healthEnd = source.indexOf("\ntype SFeedHeartbeatStatus", healthStart);
   assert.notEqual(healthStart, -1, "VersionedGatewayStatusCard must exist");
@@ -129,7 +144,7 @@ test("Broker API hides Legacy v2 while archived and restores it after restore", 
   assert.match(source, /\{showLegacyV2Option && \(/);
   assert.match(source, /showLegacyV2Option \? "sm:grid-cols-2" : "sm:grid-cols-1"/);
   assert.match(source, /<VersionedGatewayStatusCard gateway="hsi" legacyV2Unavailable=\{legacyV2Unavailable\} \/>/);
-  assert.match(source, /Restore Legacy v2/);
+  assert.match(archiveCard, /Restore Legacy v2/);
 });
 
 test("Broker API shows HSI-parity SFeed diagnostics without exposing feed credentials", async () => {
