@@ -2475,7 +2475,13 @@ function VersionedGatewayPanel({
   );
 }
 
-function VersionedGatewayStatusCard({ gateway }: { gateway: "hsi" | "hsm" }) {
+function VersionedGatewayStatusCard({
+  gateway,
+  legacyV2Unavailable,
+}: {
+  gateway: "hsi" | "hsm";
+  legacyV2Unavailable: boolean;
+}) {
   const isHsi = gateway === "hsi";
   const statusPath = `/api/admin/${gateway}/status-by-version`;
   const historyPath = `/api/admin/${gateway}/history-by-version`;
@@ -2494,12 +2500,14 @@ function VersionedGatewayStatusCard({ gateway }: { gateway: "hsi" | "hsm" }) {
       setTimeout(() => refetch(), 2000);
     },
   });
-  const visibleGatewayVersions = gatewayVersions.filter(apiVersion => apiVersion === "v3_current");
+  const visibleGatewayVersions = legacyV2Unavailable
+    ? gatewayVersions.filter(apiVersion => apiVersion === "v3_current")
+    : gatewayVersions;
   const statusByVersion = visibleGatewayVersions.map(apiVersion =>
     statuses.find(status => status.apiVersion === apiVersion) ?? emptyVersionedGatewayStatus(apiVersion),
   );
   const title = isHsi ? "HSI Connection Health" : "HSM Connection Health";
-  const description = isHsi ? "Kotak Neo Current v3 order feed status" : "Kotak Neo Current v3 market data feed status";
+  const description = isHsi ? "Kotak Neo order feed status by API version" : "Kotak Neo market data feed status by API version";
 
   return (
     <Card>
@@ -3324,7 +3332,7 @@ function HsmStatusCard() {
   );
 }
 
-function BrokerConfigCard({ config, onDeleted, legacyV2Archived = false }: { config: BrokerConfigView | null; onDeleted?: () => void; legacyV2Archived?: boolean }) {
+function BrokerConfigCard({ config, onDeleted, legacyV2Unavailable = false }: { config: BrokerConfigView | null; onDeleted?: () => void; legacyV2Unavailable?: boolean }) {
   const { toast } = useToast();
   const { user } = useAuth();
   const isSuperAdmin = (user as any)?.role === "super_admin" || (user as any)?.isSuperAdmin === true;
@@ -3340,7 +3348,7 @@ function BrokerConfigCard({ config, onDeleted, legacyV2Archived = false }: { con
   const brokerName = config?.brokerName || "kotak_neo";
   const isBinance = brokerName === "binance";
   const isPaperTrade = brokerName === "paper_trade";
-  const showLegacyV2Option = !legacyV2Archived && config?.apiVersion === "v2_legacy";
+  const showLegacyV2Option = !legacyV2Unavailable;
   const defaultName = isPaperTrade ? "Paper Trade" : isBinance ? "Binance Credentials" : "Kotak Neo Credentials";
   const [editName, setEditName] = useState(config?.name || defaultName);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -5076,7 +5084,7 @@ export default function BrokerApi() {
         ) : (
           <div className="space-y-6">
             {activeBrokerConfigs.map((config) => (
-              <BrokerConfigCard key={config.id} config={config} legacyV2Archived={legacyV2Unavailable} />
+              <BrokerConfigCard key={config.id} config={config} legacyV2Unavailable={legacyV2Unavailable} />
             ))}
             {archivedBrokerConfigs.length > 0 && (
               <Card data-testid="section-archived-broker-profiles">
@@ -5118,7 +5126,7 @@ export default function BrokerApi() {
 
         {activeBrokerConfigs.some(c => c.brokerName === "kotak_neo") && (
           <div className="mt-6">
-            <VersionedGatewayStatusCard gateway="hsi" />
+            <VersionedGatewayStatusCard gateway="hsi" legacyV2Unavailable={legacyV2Unavailable} />
           </div>
         )}
 

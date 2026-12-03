@@ -79,8 +79,9 @@ The platform is designed to scale to multiple brokers without changing the core 
 
 ## Kotak API version UI
 
-- The HSI Health card shows Current v3 only.
-- A Current v3 or new Kotak broker profile offers Current v3 only; do not show Legacy v2 as an alternative on that card.
+- While Legacy v2 is available, show its status in the versioned HSI/HSM health card and offer it in the Kotak API version selector.
+- When the version-level Legacy v2 archive is active or its status is unavailable, hide Legacy v2 from those cards and show Current v3 only.
+- Restoring Legacy v2 makes its version choice and health status visible again.
 - Preserve already-saved Legacy v2 profiles and the separate archive/restore flow. Do not silently change a stored API version or delete profile data.
 
 ## Pointers
