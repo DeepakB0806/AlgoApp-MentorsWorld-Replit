@@ -39,6 +39,12 @@ An automated algorithmic trading platform integrating with Kotak Neo broker API.
 - Tailwind v3 used (not v4) — PostCSS config + tailwind.config.ts in frontend artifact
 - wouter Router wraps App with `base={import.meta.env.BASE_URL}` for path-based proxy routing
 
+## Before creating project tasks
+
+- Before creating or proposing any project task, read and apply `.agents/skills/database-first-task-planning/SKILL.md`.
+- Each task proposal must identify existing database fields/tables, state any new schema work explicitly, and include migration plus verification scope when persistence changes. If no schema change is needed, say why.
+- This task-framing check complements (and does not replace) `.agents/skills/pre-build-checklist/SKILL.md`, which remains required before implementation.
+
 ## Product
 
 - Landing page with sign-in / get-started flow
@@ -862,3 +868,19 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 2. Build with the required environment: `PORT=5173 BASE_PATH=/ pnpm --filter @workspace/mentors-world run build`.
 3. The UI source tests and regression gates passed; authenticated browser checks were skipped because no valid super-admin browser state was available, so the signed-in page was not visually verified.
 4. Kotak’s official SDK advanced to commit `8300ad219f829666580cfa8f9b7f8fcba865c38f`; the user mirror remains at `346e4c64c17a49fce6f927a2dab2bcba2d0f5e93`. The single upstream commit changed Python SDK feed-client/docs files only and did not affect this UI task or the TypeScript trading runtime.
+
+### [MILESTONE] Require database review before proposing tasks — verified 2026-12-03
+
+**Task:** #362 — Add database-first task planning flow
+
+**What changed:** Added a reusable database-first task-planning skill and a persistent project instruction requiring it before any project task is created or proposed. The flow requires checking current schema and data paths, identifying existing versus new persisted fields, and explicitly stating migration and verification scope.
+
+**Key files:**
+- `.agents/skills/database-first-task-planning/SKILL.md` — records the pre-task database audit and task quality gate.
+- `replit.md` — reminds future agents to apply the flow before creating or proposing project tasks.
+
+**How it works:** The new skill governs task framing; the existing pre-build checklist remains the separate required gate before implementation. No application schema, data, or trading behavior was changed.
+
+**Diagnostic — if this breaks, check:**
+1. Confirm `.agents/skills/database-first-task-planning/SKILL.md` exists and contains the field inventory and migration/verification requirements.
+2. Confirm `replit.md` directs agents to read the skill before creating or proposing any project task.
