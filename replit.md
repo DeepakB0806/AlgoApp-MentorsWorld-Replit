@@ -44,6 +44,8 @@ An automated algorithmic trading platform integrating with Kotak Neo broker API.
 - Before creating or proposing any project task, read and apply `.agents/skills/database-first-task-planning/SKILL.md`.
 - Each task proposal must identify existing database fields/tables, state any new schema work explicitly, and include migration plus verification scope when persistence changes. If no schema change is needed, say why.
 - Before proposing any broker-related task, also complete the skill's **Broker-reference preflight** and include its timestamped source audit in the task description. This applies to Kotak Neo, Binance, and future brokers.
+- Before proposing a broker-related task, manually run `pnpm --filter @workspace/scripts run broker-audit:validate -- .local/tasks/<draft-file>.md`. Add `--broker-related` for a future broker not recognized by the name hints; use `--non-broker` only if the task does not change broker-dependent behavior. This validates metadata completeness only: it does not check whether sources are current and does not block the Replit task service.
+- After the proposal succeeds and returns a task reference, run `pnpm --filter @workspace/scripts run broker-audit:record -- --task-ref '#123' --task-file .local/tasks/<draft-file>.md`. This appends audit metadata to `.local/broker-reference-history.jsonl`; the task description remains the full source of truth. The index is local-only, Git-ignored, and excluded from deployment. Do not store credentials, raw broker responses, or full SDK/document files.
 - This task-framing check complements (and does not replace) `.agents/skills/pre-build-checklist/SKILL.md`, which remains required before implementation.
 
 ## Product
@@ -957,3 +959,24 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 1. Before proposing a broker task, read `.agents/skills/database-first-task-planning/SKILL.md`; confirm both the schema audit line and the Broker Reference Audit section are present in the task description.
 2. The dry-run used timestamp `2026-12-03T19:46:16+05:30`. Kotak's stored documents were identified, but saved SDK revisions were labeled historical because no current repository head was checked in that documentation-only run. No local official Binance reference files were found, so its current docs and repository were explicitly left unverified for a future Binance task.
 3. `git diff --check` passed. This is an instruction/template change only: no application database fields, broker runtime, credentials, or live broker connections were changed. Follow-up drafts #370 and #371 cover optional automated completeness checks and a private source-revision history.
+
+### [MILESTONE] Validate broker audit drafts and preserve source history — verified 2026-12-03
+
+**Task:** #372 — Strengthen broker source preflight
+
+**What changed:** Added a local validator for the required broker-source audit, plus an append-only private history record after a broker task is successfully proposed. The database-first and current-source reviews remain required; the validator checks completeness only and does not claim to verify source freshness or block Replit's task service.
+
+**Key files:**
+- `scripts/src/broker-reference-audit.ts` — checks timestamp, source references, repository revisions, mirror comparisons, conflicts, and credential-like values; appends source metadata to the local history only after a task reference is assigned.
+- `scripts/src/broker-reference-audit.test.ts` — covers Kotak and Binance examples, incomplete audits, non-broker drafts, append-only behavior, and credential rejection.
+- `scripts/package.json` — adds commands for manual validation, history recording, and validator tests.
+- `.agents/skills/database-first-task-planning/SKILL.md` — makes validation and post-proposal history recording part of the broker task workflow.
+- `.agents/skills/sop-bop/SKILL.md` — applies the same manual checks to future broker onboarding.
+- `replit.md` — documents the required manual commands and clarifies their limits.
+
+**How it works:** Run the validator against the task draft before proposing it. After the proposal returns a task reference, the record command appends only source metadata to `.local/broker-reference-history.jsonl`; it does not rewrite the task audit. `.local` is Git-ignored and excluded from deployment. No application schema, broker runtime, credentials, or live broker behavior changed.
+
+**Diagnostic — if this breaks, check:**
+1. Run `pnpm --filter @workspace/scripts run test:broker-audit` and `pnpm --filter @workspace/scripts run typecheck`.
+2. A successful validation confirms required fields and formats only. A human must still verify source currentness and resolve any material source conflict; the task service remains unblocked.
+3. Confirm `.local/broker-reference-history.jsonl` remains ignored by Git and `.local` remains excluded in `.replitignore`; the history file is created only when the record command is run.

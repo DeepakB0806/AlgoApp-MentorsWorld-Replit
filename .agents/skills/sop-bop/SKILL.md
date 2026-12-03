@@ -12,6 +12,7 @@ description: Standard Operating Process for Broker Onboarding (SOP-BOP). Follow 
 Before proposing or beginning an onboarding task, complete both:
 - The database-first task-planning flow in `.agents/skills/database-first-task-planning/SKILL.md`.
 - Its Broker-reference preflight, using current first-party documentation and the official SDK/source repository when one exists. Include the timestamped source audit in the task proposal.
+- Before proposing, run the local broker-audit validator on the draft. After a successful proposal, record the audit metadata using the task reference. The validator is a manual completeness check, not a platform-level blocker or source-freshness verifier.
 
 ## The 8-Step Process
 

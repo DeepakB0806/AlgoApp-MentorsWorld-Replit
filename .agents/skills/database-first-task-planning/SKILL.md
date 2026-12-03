@@ -36,6 +36,20 @@ Apply this additional gate before proposing any task whose behavior, data, authe
 5. Record the exact check time in ISO-8601 with the `Asia/Kolkata` offset (`+05:30`) in the proposed task description. Record available document versions/update dates and repository branch/full commit. If a source supplies no revision information, say so explicitly.
 6. Summarize only the requirements relevant to the proposed task. Call out disagreements between stored material, current official docs, official code, and user mirrors; do not silently choose a protocol interpretation. If a material conflict or missing source prevents a safe implementation plan, state the blocker and ask for clarification or make source verification the first task step.
 7. If a current source cannot be accessed, record the attempted source and the timestamp, label the check as unavailable, and do not claim that the source is current. Never substitute an old stored snapshot for a current check without identifying it as historical.
+8. Before proposing the task, run the local draft validator:
+
+   ```sh
+   pnpm --filter @workspace/scripts run broker-audit:validate -- .local/tasks/<draft-file>.md
+   ```
+
+   Use `--broker-related` when a future broker is not recognized by the script's broker-name hints. Use `--non-broker` only when the task does not change broker-dependent behavior. The validator checks audit-field completeness and format; it does not fetch sources, certify freshness, or block Replit's task service. It is a required manual pre-proposal step.
+9. After the task has been successfully proposed and a task reference is assigned, append its source metadata to the private local history:
+
+   ```sh
+   pnpm --filter @workspace/scripts run broker-audit:record -- --task-ref '#123' --task-file .local/tasks/<draft-file>.md
+   ```
+
+   The append-only index is `.local/broker-reference-history.jsonl`. The task description remains the full audit and source of truth. Do not record credentials, raw broker responses, or full SDK/document files. Do not append an entry for a draft that was not proposed.
 
 Include this section in every broker-related task proposal:
 
@@ -46,7 +60,7 @@ Include this section in every broker-related task proposal:
 - Stored official documents reviewed (filename, title, version/update date):
 - Current official documentation (title, version/update date, link):
 - Official repository/SDK (URL, branch, full commit, latest commit time; or not available):
-- User mirror/fork comparison (URL, branch, full commit, relevant differences; or none):
+- User mirror/fork comparison (URL, branch, full commit, relevant differences; or none/unavailable with a reason):
 - Task-relevant requirements and how they affect scope:
 - Conflicts, unavailable sources, and unresolved questions:
 ```

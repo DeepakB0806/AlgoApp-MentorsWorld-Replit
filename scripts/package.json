@@ -7,6 +7,9 @@
     "hello": "tsx ./src/hello.ts",
     "kotak-sdk:report": "tsx ./src/kotak-sdk-sync.ts --report",
     "kotak-sdk:sync": "tsx ./src/kotak-sdk-sync.ts",
+    "broker-audit:validate": "tsx ./src/broker-reference-audit.ts validate",
+    "broker-audit:record": "tsx ./src/broker-reference-audit.ts record",
+    "test:broker-audit": "tsx --test ./src/broker-reference-audit.test.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "devDependencies": {
