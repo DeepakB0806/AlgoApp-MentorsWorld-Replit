@@ -258,6 +258,9 @@ export const strategyTrades = pgTable("strategy_trades", {
   uniqueIndex("uq_strategy_trades_plan_order")
     .on(table.planId, table.orderId)
     .where(sql`${table.orderId} IS NOT NULL`),
+  uniqueIndex("uq_strategy_trades_unresolved_signal_leg")
+    .on(table.planId, table.webhookDataId, table.legIndex)
+    .where(sql`${table.orderId} IS NULL AND ${table.webhookDataId} IS NOT NULL AND ${table.status} = 'unresolved'`),
 ]);
 
 export const insertStrategyTradeSchema = createInsertSchema(strategyTrades).omit({ id: true });

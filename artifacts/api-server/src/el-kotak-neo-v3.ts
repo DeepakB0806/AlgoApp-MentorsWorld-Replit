@@ -8,7 +8,8 @@ import { eq, and } from "drizzle-orm";
 import TL from "./tl-kotak-neo-v3";
 import { storage } from "./storage";
 import { recordRestOrderFailure } from "./kotak-error-events";
-import type { KotakFailure } from "./kotak-error-policy";
+import { normalizeKotakFailure, safeErrorMessage, type KotakFailure } from "./kotak-error-policy";
+import { parseKotakOrderHistoryResponse } from "./kotak-order-reconciliation";
 
 // ⚠️ SPECIAL INSTRUCTION: NO AI OR DEVELOPER IS PERMITTED TO UNLOCK, MODIFY, OR TAMPER WITH ANY 🔒 LOCKED BLOCK WITHOUT EXPLICIT, PRIOR AUTHORIZATION FROM THE USER.
 // ⚠️ CODING RULE: Any task that requires modifying a 🔒 LOCKED BLOCK MUST (a) explicitly name the locked block in the task description, and (b) obtain the user's written permission before the block is opened. No exceptions.
@@ -759,15 +760,32 @@ class ExecutionLayer {
         body = { nOrdNo: orderNo };
       }
 
-      const data = await this.executeRequest(endpoint, headers, config.baseUrl, body);
-
-      if (Array.isArray(data)) {
-        return { success: true, data };
+      const responseInfo = { httpStatus: null as number | null };
+      const data = await this.executeRequest(endpoint, headers, config.baseUrl, body, responseInfo);
+      const parsed = parseKotakOrderHistoryResponse(data, orderNo);
+      if (!parsed.success) {
+        const failure = normalizeKotakFailure(
+          data,
+          "order_history",
+          responseInfo.httpStatus,
+          parsed.error,
+          [config.accessToken, config.sessionId, config.consumerKey],
+        );
+        const error = safeErrorMessage(failure.errorMessage, [
+          config.accessToken,
+          config.sessionId,
+          config.consumerKey,
+        ]);
+        return { success: false, error, failure: { ...failure, errorMessage: error } };
       }
-
-      return { success: false, error: data?.message || data?.errMsg || "Failed to fetch order history" };
+      return { success: true, data: parsed.rows };
     } catch (error: any) {
-      return { success: false, error: error.message || "Order history error" };
+      const safeError = safeErrorMessage(error?.message || "Order history error", [
+        config.accessToken,
+        config.sessionId,
+        config.consumerKey,
+      ]);
+      return { success: false, error: safeError };
     }
   }
 

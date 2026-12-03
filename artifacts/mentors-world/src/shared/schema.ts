@@ -1,4 +1,5 @@
 import { pgTable, text, varchar, integer, bigint, real, boolean, timestamp, jsonb, index, uniqueIndex, unique, serial, numeric } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod/v4";
 
@@ -213,6 +214,7 @@ export const strategyTrades = pgTable("strategy_trades", {
   tradingSymbol: text("trading_symbol").notNull(),
   exchange: text("exchange").notNull().default("NFO"),
   quantity: integer("quantity").notNull().default(0),
+  requestedQuantity: integer("requested_quantity"),
   price: real("price").default(0),
   action: text("action").notNull().default("BUY"),
   blockType: text("block_type").notNull().default("legs"),
@@ -253,6 +255,12 @@ export const strategyTrades = pgTable("strategy_trades", {
   index("idx_strategy_trades_plan_id").on(table.planId),
   index("idx_strategy_trades_status").on(table.status),
   index("idx_strategy_trades_plan_status").on(table.planId, table.status),
+  uniqueIndex("uq_strategy_trades_plan_order")
+    .on(table.planId, table.orderId)
+    .where(sql`${table.orderId} IS NOT NULL`),
+  uniqueIndex("uq_strategy_trades_unresolved_signal_leg")
+    .on(table.planId, table.webhookDataId, table.legIndex)
+    .where(sql`${table.orderId} IS NULL AND ${table.webhookDataId} IS NOT NULL AND ${table.status} = 'unresolved'`),
 ]);
 
 export const insertStrategyTradeSchema = createInsertSchema(strategyTrades).omit({ id: true });

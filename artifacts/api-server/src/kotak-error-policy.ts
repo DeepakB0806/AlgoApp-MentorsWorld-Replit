@@ -1,6 +1,6 @@
 import type { ErrorRouting } from "@workspace/db";
 
-export type KotakOperation = "place_order" | "modify_order" | "cancel_order" | "authenticate" | "unknown";
+export type KotakOperation = "place_order" | "modify_order" | "cancel_order" | "order_history" | "authenticate" | "unknown";
 export type KotakErrorSource = "rest" | "hsi" | "unknown";
 export interface KotakFailure {
   operation: KotakOperation;
