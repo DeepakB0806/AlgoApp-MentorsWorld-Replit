@@ -91,6 +91,7 @@ async function runRetentionCleanup(storage: IStorage) {
       { name: "broker_test_logs",      fn: () => storage.deleteBrokerTestLogsOlderThan(s.retention_broker_test_logs_days) },
       { name: "webhook_status_logs",   fn: () => storage.deleteOldLogsGlobally(s.retention_webhook_status_logs_days) },
       { name: "process_flow_logs",     fn: () => storage.deleteProcessFlowLogsOlderThan(s.retention_process_flow_logs_days) },
+      { name: "broker_error_events",   fn: () => storage.deleteBrokerErrorEventsOlderThan(30) },
     ];
 
     const results = await Promise.allSettled(jobs.map((j) => j.fn()));

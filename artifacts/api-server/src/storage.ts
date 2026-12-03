@@ -4,7 +4,7 @@ import { db } from "./db";
 import { 
   strategies, webhooks, webhookLogs, webhookStatusLogs, webhookData, appSettings, brokerConfigs, webhookRegistry,
   brokerTestLogs, brokerSessionLogs, strategyConfigs, strategyPlans, strategyTrades, strategyDailyPnl,
-  broker_field_mappings, universal_fields, instrumentConfigs, broker_exchange_maps, processFlowLogs, errorRouting,
+  broker_field_mappings, universal_fields, instrumentConfigs, broker_exchange_maps, processFlowLogs, errorRouting, brokerErrorEvents,
   exchangeSettings, indexExpirySettings, indexMarginSettings, marketHolidays, brokerCapitalSnapshots, dailyStrategyFit,
   type DailyStrategyFit, type InsertDailyStrategyFit,
   type Strategy, type InsertStrategy,
@@ -26,6 +26,7 @@ import {
   type InstrumentConfig, type InsertInstrumentConfig,
   type ProcessFlowLog, type InsertProcessFlowLog,
   type ErrorRouting, type InsertErrorRouting,
+  type BrokerErrorEvent, type InsertBrokerErrorEvent,
   type ExchangeSetting, type InsertExchangeSetting,
   type IndexExpirySetting, type InsertIndexExpirySetting,
   type IndexMarginSetting, type InsertIndexMarginSetting,
@@ -157,6 +158,7 @@ export interface IStorage {
   getTradesByStatuses(statuses: string[]): Promise<StrategyTrade[]>;
   createStrategyTrade(trade: InsertStrategyTrade): Promise<StrategyTrade>;
   updateStrategyTrade(id: string, trade: Partial<InsertStrategyTrade>): Promise<StrategyTrade | undefined>;
+  markTradeExitUnresolved(id: string, trade: Partial<InsertStrategyTrade>): Promise<StrategyTrade | undefined>;
   deleteStrategyTradesByPlan(planId: string, olderThanDays?: number): Promise<number>;
   deleteAllStrategyTradesByPlan(planId: string): Promise<number>;
   deleteStrategyTradesOlderThan(days: number): Promise<number>;
@@ -206,6 +208,10 @@ export interface IStorage {
   upsertErrorRoute(route: InsertErrorRouting): Promise<boolean>;
   updateErrorRoute(id: number, patch: Partial<InsertErrorRouting>): Promise<ErrorRouting | undefined>;
   deleteErrorRoute(id: number): Promise<boolean>;
+  createBrokerErrorEvent(event: InsertBrokerErrorEvent): Promise<BrokerErrorEvent>;
+  updateBrokerErrorEvent(id: string, patch: Partial<InsertBrokerErrorEvent>): Promise<void>;
+  getBrokerErrorEvents(limit?: number): Promise<BrokerErrorEvent[]>;
+  deleteBrokerErrorEventsOlderThan(days: number): Promise<number>;
 
   // Market Calendar — Exchange Settings
   getExchangeSettings(): Promise<ExchangeSetting[]>;
@@ -1682,11 +1688,11 @@ export class DatabaseStorage implements IStorage {
   }
 
   async getAllErrorRoutes(): Promise<ErrorRouting[]> {
-    return db.select().from(errorRouting).orderBy(errorRouting.id);
+    return db.select().from(errorRouting).orderBy(errorRouting.priority, errorRouting.id);
   }
 
   async getActiveErrorRoutes(): Promise<ErrorRouting[]> {
-    return db.select().from(errorRouting).where(eq(errorRouting.isActive, true)).orderBy(errorRouting.id);
+    return db.select().from(errorRouting).where(eq(errorRouting.isActive, true)).orderBy(errorRouting.priority, errorRouting.id);
   }
 
   async createErrorRoute(route: InsertErrorRouting): Promise<ErrorRouting> {
@@ -1696,9 +1702,12 @@ export class DatabaseStorage implements IStorage {
 
   async upsertErrorRoute(route: InsertErrorRouting): Promise<boolean> {
     const result = await db.execute(
-      sql`INSERT INTO error_routing (error_pattern, action_type, description)
-          VALUES (${route.errorPattern}, ${route.actionType}, ${route.description})
-          ON CONFLICT (error_pattern) DO NOTHING`
+      sql`INSERT INTO error_routing (error_pattern, action_type, description, is_active, operation_scope, source_scope, kotak_code, priority)
+          SELECT ${route.errorPattern}, ${route.actionType ?? "stop_retry_unresolved"}, ${route.description ?? null},
+                 ${route.isActive ?? true}, ${route.operationScope ?? "any"}, ${route.sourceScope ?? "either"},
+                 ${route.kotakCode ?? null}, ${route.priority ?? 100}
+          WHERE NOT EXISTS (SELECT 1 FROM error_routing WHERE error_pattern = ${route.errorPattern})
+           ON CONFLICT ON CONSTRAINT error_routing_match_scope_unique DO NOTHING`
     );
     return (result.rowCount ?? 0) > 0;
   }
@@ -1711,6 +1720,32 @@ export class DatabaseStorage implements IStorage {
   async deleteErrorRoute(id: number): Promise<boolean> {
     const result = await db.delete(errorRouting).where(eq(errorRouting.id, id)).returning();
     return result.length > 0;
+  }
+
+  async createBrokerErrorEvent(event: InsertBrokerErrorEvent): Promise<BrokerErrorEvent> {
+    const [row] = await db.insert(brokerErrorEvents).values({ ...event, id: randomUUID() }).returning();
+    return row;
+  }
+
+  async markTradeExitUnresolved(id: string, patch: Partial<InsertStrategyTrade>): Promise<StrategyTrade | undefined> {
+    // HSI may confirm a real fill concurrently; never overwrite a completed close.
+    const [row] = await db.update(strategyTrades).set(patch)
+      .where(and(eq(strategyTrades.id, id), inArray(strategyTrades.status, ["open", "closing", "close_failed"]))).returning();
+    return row;
+  }
+
+  async updateBrokerErrorEvent(id: string, patch: Partial<InsertBrokerErrorEvent>): Promise<void> {
+    await db.update(brokerErrorEvents).set(patch).where(eq(brokerErrorEvents.id, id));
+  }
+
+  async getBrokerErrorEvents(limit = 50): Promise<BrokerErrorEvent[]> {
+    return db.select().from(brokerErrorEvents).orderBy(desc(brokerErrorEvents.occurredAt)).limit(Math.min(100, Math.max(1, limit)));
+  }
+
+  async deleteBrokerErrorEventsOlderThan(days: number): Promise<number> {
+    const result = await db.delete(brokerErrorEvents)
+      .where(lt(brokerErrorEvents.occurredAt, new Date(Date.now() - days * 86400_000))).returning({ id: brokerErrorEvents.id });
+    return result.length;
   }
 
   // ── Market Calendar ───────────────────────────────────────────────────────

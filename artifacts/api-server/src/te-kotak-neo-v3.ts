@@ -11,7 +11,6 @@ import type {
   PlanTradeLeg,
   InstrumentConfig,
   IndexMarginSetting,
-  ErrorRouting,
 } from "@workspace/db";
 import { tradingCache } from "./cache";
 import EL from "./kotak-api-adapter";
@@ -36,6 +35,8 @@ import {
 import { subscribe as subscribeMarketData } from "./md-kotak-neo-v3";
 import { registerNewTrail } from "./tsl-kotak-neo-v3";
 import { getNativeFeedStatus } from "./kotak-native-feed";
+import { routeBrokerFailure, type ErrorRouteContext } from "./kotak-error-routing";
+import type { KotakFailure } from "./kotak-error-policy";
 
 // ⚠️ SPECIAL INSTRUCTION: NO AI OR DEVELOPER IS PERMITTED TO UNLOCK, MODIFY, OR TAMPER WITH ANY 🔒 LOCKED BLOCK WITHOUT EXPLICIT, PRIOR AUTHORIZATION FROM THE USER.
 // ⚠️ CODING RULE: Any task that requires modifying a 🔒 LOCKED BLOCK MUST (a) explicitly name the locked block in the task description, and (b) obtain the user's written permission before the block is opened. No exceptions.
@@ -939,6 +940,8 @@ async function executeLegBasket(
       let productType = "PAPER";
       let orderStatus = "COMPLETE";
       let orderReason = "";
+      // User-authorized #361: metadata propagation only; retain basket/rollback sequencing.
+      let orderFailure: KotakFailure | undefined;
       let fillPrice = ctx.price;
 
       // FIX 2: Track actual filled quantity from broker confirmation
@@ -980,6 +983,7 @@ async function executeLegBasket(
         });
 
         if (!orderResult.success) {
+          orderFailure = orderResult.failure;
           orderStatus = "REJECTED";
           orderReason = orderResult.error || "Unknown placeOrder error";
         } else {
@@ -1038,7 +1042,7 @@ async function executeLegBasket(
 
         // ── Entry guard: check routing switchboard before margin step-down ──────
         const entryHandledAction = await handleBrokerError(storage, orderReason, {
-          planId: plan.id, now: ctx.now,
+          planId: plan.id, now: ctx.now, brokerConfigId: brokerConfig.id, failure: orderFailure,
         });
         if (entryHandledAction === "system_halt" || entryHandledAction === "cancel_plan") {
           finalError = orderReason;
@@ -1434,119 +1438,32 @@ async function executeSellSignal(
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // CENTRALISED ERROR ROUTING SWITCHBOARD
-// Matches a broker error string against active DB rules. Executes the mapped
-// action (system_halt | cancel_plan | terminal_close) and returns the action
-// type so callers can abort their retry loops. Returns null if no rule matched.
+// Uses structured, operation-scoped DB rules. Failed exits remain unresolved.
+// Legacy terminal_close means stop and review, never a confirmed local close.
 // ═══════════════════════════════════════════════════════════════════════════════
 async function handleBrokerError(
   storage: IStorage,
   errorStr: string,
-  context: { trade?: StrategyTrade; planId?: string; now: string; exitAction?: string },
+  context: ErrorRouteContext,
 ): Promise<string | null> {
-  const errStrLower = String(errorStr || "").toLowerCase();
-  let activeRoutes: ErrorRouting[];
-  try {
-    activeRoutes = await storage.getActiveErrorRoutes();
-  } catch {
-    return null;
+  const action = await routeBrokerFailure(storage, errorStr, context);
+  if (context.trade) tradingCache.invalidateOpenTrades(context.trade.planId);
+  if (context.planId) {
+    addProcessFlowLog({
+      planId: context.planId, planName: "N/A", signalType: "N/A",
+      alert: "N/A", resolvedAction: "N/A", blockType: "N/A",
+      actionTaken: action ?? "retry_or_review", broker: "kotak_neo",
+      message: `Broker error: ${action ?? "no terminal action"}; ${context.trade ? "exit unresolved, not marked closed" : "entry rejected"}`,
+    });
   }
-
-  const matchedRoute = activeRoutes.find(r =>
-    errStrLower.includes(r.errorPattern.toLowerCase())
-  );
-  if (!matchedRoute) return null;
-
-  switch (matchedRoute.actionType) {
-    case "system_halt": {
-      const haltMsg = `CRITICAL: System halted due to Auth/Session error: ${errorStr}`;
-      console.error(haltMsg);
-      try {
-        await storage.setSetting("trading_halted", "true");
-        if (context.planId) {
-          addProcessFlowLog({
-            planId: context.planId,
-            planName: "System",
-            signalType: "N/A",
-            alert: "N/A",
-            resolvedAction: "N/A",
-            blockType: "N/A",
-            actionTaken: "system_halt",
-            message: haltMsg,
-            broker: "kotak_neo",
-          });
-        }
-      } catch (e) {
-        console.error(`[TE] system_halt DB write failed (non-fatal): ${e}`);
-      }
-      return "system_halt";
-    }
-
-    case "cancel_plan": {
-      if (context.planId) {
-        const cancelMsg = `[TE] Plan aborted due to terminal entry error (rule #${matchedRoute.id} — "${matchedRoute.errorPattern}"): ${errorStr}`;
-        console.warn(cancelMsg);
-        try {
-          await storage.updateStrategyPlan(context.planId, { deploymentStatus: "paused", status: "failed" });
-          addProcessFlowLog({
-            planId: context.planId,
-            planName: "N/A",
-            signalType: "N/A",
-            alert: "N/A",
-            resolvedAction: "N/A",
-            blockType: "N/A",
-            actionTaken: "plan_aborted",
-            message: cancelMsg,
-            broker: "kotak_neo",
-          });
-        } catch (e) {
-          console.error(`[TE] cancel_plan DB write failed (non-fatal): ${e}`);
-        }
-      }
-      return "cancel_plan";
-    }
-
-    case "terminal_close": {
-      if (context.trade) {
-        const ea = context.exitAction || (context.trade.action === "BUY" ? "SELL" : "BUY");
-        const terminalMsg = `[TE] Terminal rejection (rule #${matchedRoute.id} — "${matchedRoute.errorPattern}"): "${errorStr}". Marking ${context.trade.tradingSymbol} as closed to stop zombie retries.`;
-        console.warn(terminalMsg);
-        try {
-          await storage.updateStrategyTrade(context.trade.id, {
-            status: "closed", pnl: 0,
-            exitedAt: context.now, updatedAt: context.now,
-            exitPrice: context.trade.ltp || context.trade.price || 0,
-            exitAction: ea,
-          });
-          tradingCache.invalidateOpenTrades(context.trade.planId);
-          if (context.planId) {
-            addProcessFlowLog({
-              planId: context.planId,
-              planName: "N/A",
-              signalType: "N/A",
-              alert: "N/A",
-              resolvedAction: "N/A",
-              blockType: "N/A",
-              actionTaken: "force_closed",
-              message: terminalMsg,
-              broker: "kotak_neo",
-            });
-          }
-        } catch (e) {
-          console.error(`[TE] terminal_close DB write failed (non-fatal): ${e}`);
-        }
-      }
-      return "terminal_close";
-    }
-
-    default:
-      return null;
-  }
+  return action;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
 async function closeTrade(
   storage: IStorage, trade: StrategyTrade, currentPrice: number, now: string, brokerConfig: BrokerConfig, priceMode?: string,
 ): Promise<StrategyTrade> {
+  if (trade.rejectedReason?.startsWith("[error_routing:manual_review]")) return trade;
   const broker = brokerConfig.brokerName;
   let exitPrice = currentPrice;
   const exitAction = trade.action === "BUY" ? "SELL" : "BUY";
@@ -1663,19 +1580,12 @@ async function closeTrade(
       console.error(`[TE] Failed to close Kotak trade: ${orderResult.error}`);
 
       // ── Centralised Error Routing Switchboard ────────────────────────────────
-      const handledAction = await handleBrokerError(storage, orderResult.error || "", {
-        trade, planId: trade.planId, now, exitAction,
+      await handleBrokerError(storage, orderResult.error || "", {
+        trade, planId: trade.planId, now, exitAction, brokerConfigId: brokerConfig.id, failure: orderResult.failure,
       });
-      if (handledAction) {
-        // Switchboard completed all DB updates (terminal_close/system_halt) or
-        // aborted the plan (cancel_plan). Either way — stop the retry loop.
-        return trade;
-      }
-      // ── end Error Routing ─────────────────────────────────────────────────────
-
-      const failedUpdate = await storage.updateStrategyTrade(trade.id, { status: "close_failed", ltp: exitPrice, updatedAt: now });
-      tradingCache.invalidateOpenTrades(trade.planId);
-      return failedUpdate || trade;
+      // The routing decision never establishes a close. A concurrent confirmed
+      // HSI close is retained by the guarded write; do not overwrite it here.
+      return await storage.getStrategyTrade(trade.id) || { ...trade, status: "close_failed" };
     }
 
     const closeOrderId = orderResult.data?.orderNo;
@@ -1683,8 +1593,20 @@ async function closeTrade(
       // Build #253: register exit order in HSI registry BEFORE awaiting getFillPrice,
       // so HSI can close the trade proactively even if this call path is interrupted.
       registerExitOrderForConfig(brokerConfig, closeOrderId, trade.id);
-      const fill = (await getFillPrice(storage, brokerConfig, closeOrderId, exitPrice)).fillPrice;
-      if (fill > 0) exitPrice = fill;
+      const fillResult = await getFillPrice(storage, brokerConfig, closeOrderId, exitPrice);
+      if (!(fillResult.fillPrice > 0 && ["COMPLETE", "COMPLETED"].includes(fillResult.status.toUpperCase()))) {
+        // Accepted is not executed. Do not resubmit an ambiguous/rejected exit.
+        await handleBrokerError(storage, fillResult.reason || "Exit execution unconfirmed", {
+          trade, planId: trade.planId, brokerConfigId: brokerConfig.id, now, exitAction,
+        });
+        return await storage.getStrategyTrade(trade.id) || { ...trade, status: "close_failed" };
+      }
+      exitPrice = fillResult.fillPrice;
+    } else {
+      await handleBrokerError(storage, "Exit accepted without order identifier; execution unconfirmed", {
+        trade, planId: trade.planId, brokerConfigId: brokerConfig.id, now, exitAction,
+      });
+      return await storage.getStrategyTrade(trade.id) || { ...trade, status: "close_failed" };
     }
   }
 
@@ -1859,9 +1781,10 @@ export function startPersistentSquareOff(
       if (k.startsWith(`${planId}:`)) persistentExitActive.delete(k);
     }
     // -----------------------------------------------------------
-    const unclosed = await storage.getUnclosedTradesByPlan(planId);
+    const unclosed = (await storage.getUnclosedTradesByPlan(planId))
+      .filter(t => !t.rejectedReason?.startsWith("[error_routing:manual_review]"));
     if (unclosed.length === 0) {
-      console.log(`[TE] PersistentSquareOff complete — all legs exited for plan ${planId}`);
+      console.log(`[TE] PersistentSquareOff stopped — no automatically retryable legs for plan ${planId}; review unresolved events`);
       persistentSquareOffActive.delete(planId);
       return;
     }
@@ -1915,9 +1838,9 @@ export function startPersistentExit(
     if (!persistentExitActive.has(key)) return;
     // ---------------------------------
     const unclosed = await storage.getUnclosedTradesByPlan(planId);
-    const toRetry = unclosed.filter(t => t.blockType === blockType);
+    const toRetry = unclosed.filter(t => t.blockType === blockType && !t.rejectedReason?.startsWith("[error_routing:manual_review]"));
     if (toRetry.length === 0) {
-      console.log(`[TE] PersistentExit complete — all ${blockType} legs exited for plan ${planId}`);
+      console.log(`[TE] PersistentExit stopped — no automatically retryable ${blockType} legs for plan ${planId}; review unresolved events`);
       persistentExitActive.delete(key);
       return;
     }

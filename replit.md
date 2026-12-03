@@ -884,3 +884,32 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 **Diagnostic — if this breaks, check:**
 1. Confirm `.agents/skills/database-first-task-planning/SKILL.md` exists and contains the field inventory and migration/verification requirements.
 2. Confirm `replit.md` directs agents to read the skill before creating or proposing any project task.
+
+### [MILESTONE] Make Kotak v3 Error Routing Safe — verified 2026-12-03
+
+**Task:** #361 — Make Kotak v3 Error Routing Safe
+
+**What changed:** Added database-backed operation/source/code/priority routing and structured broker error history. A rejected or unconfirmed exit is no longer marked closed by a routing rule: legacy `terminal_close` is interpreted as stop-and-review, retaining unresolved exposure and preventing automatic resubmission.
+
+**Key files:**
+- `lib/db/src/schema/schema.ts` — four routing fields, scoped uniqueness, event table, nullable foreign keys and indexes.
+- `artifacts/api-server/src/kotak-error-policy.ts` — redaction, structured normalization, deterministic matching and safe classifications.
+- `artifacts/api-server/src/kotak-error-routing.ts` — safe actions and durable unresolved-exit markers.
+- `artifacts/api-server/src/kotak-error-events.ts` — sanitized REST and informational Current v3 HSI records.
+- `artifacts/api-server/src/el-kotak-neo-v3.ts` — preserves HTTP status and Kotak error fields through the existing single dispatch chain.
+- `artifacts/api-server/src/hsi-kotak-neo-v4.ts` — informational rejection recording; Legacy v2 gateway unchanged.
+- `artifacts/api-server/src/te-kotak-neo-v3.ts` — context propagation and failed/unconfirmed exit protection without changing entry sequencing or margin rollback.
+- `artifacts/api-server/src/storage.ts` — event persistence, guarded unresolved writes, priority reads and seed preservation.
+- `artifacts/api-server/src/routes/admin-routes.ts` — validated rules and super-admin-only rule/event access.
+- `artifacts/api-server/src/data-retention.ts` — deletes event history older than 30 days.
+- `artifacts/mentors-world/src/pages/settings.tsx` and `artifacts/mentors-world/src/components/broker-error-events.tsx` — scoped rule editing, action explanations and recent database event history.
+- `artifacts/api-server/tests/kotak-error-routing.test.ts` — official response examples, scoped matching, secret redaction and unresolved exit regressions.
+
+**How it works:** Lower numeric priorities win, then rule ID; supplied code and message criteria both must match. Historic numeric patterns match exact codes/HTTP statuses rather than substrings. Existing stored rule values are preserved; scope defaults retain broad matching. Rule uniqueness now includes operation/source/code/pattern, allowing code-only rules per operation. Explicitly rejected transient REST failures retain existing retries, while ambiguous exits receive a persistent review marker in the existing trade `rejected_reason`. Uncorrelated HSI events are informational only. Guarded writes preserve concurrent completed closes. User authorized narrow EL-1/EL-2, EL-4 and TE invariant [5] edits; no login sequence, request payload translation or socket authentication changes were made.
+
+**Diagnostic — if this breaks, check:**
+1. Development schema push and introspection verified all columns, seven new indexes, four event foreign keys with `ON DELETE SET NULL`, scoped uniqueness and all 20 original rules. A rolled-back synthetic transaction verified two code-only operation scopes and rule-deletion reference clearing; it left no test rows.
+2. `pnpm run test:regression-gates` passed (auth, Kotak and UI source contracts). Frontend typecheck and configured frontend/API builds passed. Full API typecheck still reports pre-existing legacy errors outside the new routing modules. Browser layout checks were skipped without authenticated storage state; the screenshot reached sign-in, not the changed authenticated UI.
+3. Development startup showed all 20 seed patterns already present and both Current v3 HSI and SFeed authenticated. Health returned 200; unauthenticated rule/event API requests returned 401. No live test orders were submitted.
+4. Check General Settings → Error Routing for scope, priority, legacy-rule warning and event outcomes. A `close_failed` trade with `[error_routing:manual_review]` must not be retried automatically; it requires broker-side review, not a local force-close assumption.
+5. Production was not migrated or republished. Review the schema diff and rollback compatibility separately before publishing; never truncate existing rules. Official SDK/reference checks found only feed lifecycle/documentation changes, not order-error changes, at the saved upstream revision; the imported mirror was one commit behind.

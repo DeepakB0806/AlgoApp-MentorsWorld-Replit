@@ -1,4 +1,4 @@
-import { pgTable, text, varchar, integer, bigint, real, boolean, timestamp, jsonb, index, uniqueIndex, serial, numeric } from "drizzle-orm/pg-core";
+import { pgTable, text, varchar, integer, bigint, real, boolean, timestamp, jsonb, index, uniqueIndex, unique, serial, numeric } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod/v4";
 
@@ -807,7 +807,7 @@ export type InstrumentConfig = typeof instrumentConfigs.$inferSelect;
 // ====== ERROR ROUTING ======
 export const errorRouting = pgTable("error_routing", {
   id: serial("id").primaryKey(),
-  errorPattern: text("error_pattern").notNull().unique(),
+  errorPattern: text("error_pattern").notNull(),
   actionType: text("action_type").notNull().default("stop_retry_unresolved"),
   isActive: boolean("is_active").notNull().default(true),
   description: text("description"),
@@ -817,6 +817,7 @@ export const errorRouting = pgTable("error_routing", {
   priority: integer("priority").notNull().default(100),
 }, (table) => [
   index("idx_error_routing_active_priority").on(table.isActive, table.priority, table.id),
+  unique("error_routing_match_scope_unique").on(table.operationScope, table.sourceScope, table.kotakCode, table.errorPattern).nullsNotDistinct(),
 ]);
 
 export const insertErrorRoutingSchema = createInsertSchema(errorRouting).omit({ id: true });

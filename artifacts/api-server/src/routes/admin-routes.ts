@@ -3,6 +3,8 @@ import type { IStorage } from "../storage";
 import { sendEmail } from "../services/email";
 import { rescheduleScripMasterSync } from "../scrip-sync-scheduler";
 import { insertErrorRoutingSchema } from "@workspace/db";
+import { z } from "zod/v4";
+import { requireSuperAdmin } from "./helpers";
 import { resetTradingHaltCache } from "./webhook-routes";
 import {
   getHsiStatus,
@@ -27,6 +29,16 @@ import {
   mergeLegacyV2ArchiveHistory,
   readLegacyV2ArchiveHistory,
 } from "../kotak-legacy-v2-archive";
+
+const errorRouteInput = insertErrorRoutingSchema.extend({
+  errorPattern: z.string().trim().max(500),
+  operationScope: z.enum(["place_order", "modify_order", "cancel_order", "any"]).optional(),
+  sourceScope: z.enum(["rest", "hsi", "either"]).optional(),
+  kotakCode: z.string().trim().max(100).nullable().optional(),
+  priority: z.number().int().min(0).max(100000).optional(),
+  actionType: z.enum(["stop_retry_unresolved", "system_halt", "cancel_plan", "ignore", "terminal_close"]).optional(),
+  description: z.string().max(1000).nullable().optional(),
+}).strict();
 
 export function registerAdminRoutes(app: Express, storage: IStorage) {
   app.get("/api/settings/mail", async (req, res) => {
@@ -197,6 +209,7 @@ export function registerAdminRoutes(app: Express, storage: IStorage) {
   // ── Error Routing CRUD ────────────────────────────────────────────────────
 
   app.get("/api/error-routes", async (req, res) => {
+    if (!requireSuperAdmin(req, res)) return;
     try {
       const routes = await storage.getAllErrorRoutes();
       res.json(routes);
@@ -206,40 +219,60 @@ export function registerAdminRoutes(app: Express, storage: IStorage) {
   });
 
   app.post("/api/error-routes", async (req, res) => {
+    if (!requireSuperAdmin(req, res)) return;
     try {
-      const parsed = insertErrorRoutingSchema.safeParse(req.body);
+      const parsed = errorRouteInput.safeParse(req.body);
       if (!parsed.success) return res.status(400).json({ error: parsed.error.message });
+      if (!parsed.data.errorPattern && !parsed.data.kotakCode) return res.status(400).json({ error: "Message pattern or Kotak code is required" });
       const route = await storage.createErrorRoute(parsed.data);
-      res.status(201).json(route);
+      return res.status(201).json(route);
     } catch (error: any) {
       if (error.message?.includes("unique")) {
-        return res.status(409).json({ error: "Error pattern already exists" });
+        return res.status(409).json({ error: "A rule with this pattern, code and scope already exists" });
       }
-      res.status(500).json({ error: "Failed to create error route" });
+      return res.status(500).json({ error: "Failed to create error route" });
     }
   });
 
   app.patch("/api/error-routes/:id", async (req, res) => {
+    if (!requireSuperAdmin(req, res)) return;
     try {
       const id = parseInt(req.params.id, 10);
       if (isNaN(id)) return res.status(400).json({ error: "Invalid ID" });
-      const route = await storage.updateErrorRoute(id, req.body);
+      const parsed = errorRouteInput.partial().safeParse(req.body);
+      if (!parsed.success) return res.status(400).json({ error: parsed.error.message });
+      const current = (await storage.getAllErrorRoutes()).find(r => r.id === id);
+      if (!current) return res.status(404).json({ error: "Route not found" });
+      const merged = { ...current, ...parsed.data };
+      if (!merged.errorPattern && !merged.kotakCode) return res.status(400).json({ error: "Message pattern or Kotak code is required" });
+      const route = await storage.updateErrorRoute(id, parsed.data);
       if (!route) return res.status(404).json({ error: "Route not found" });
-      res.json(route);
-    } catch (error) {
-      res.status(500).json({ error: "Failed to update error route" });
+      return res.json(route);
+    } catch (error: any) {
+      if (error.code === "23505") return res.status(409).json({ error: "A rule with this pattern, code and scope already exists" });
+      return res.status(500).json({ error: "Failed to update error route" });
     }
   });
 
   app.delete("/api/error-routes/:id", async (req, res) => {
+    if (!requireSuperAdmin(req, res)) return;
     try {
       const id = parseInt(req.params.id, 10);
       if (isNaN(id)) return res.status(400).json({ error: "Invalid ID" });
       const deleted = await storage.deleteErrorRoute(id);
       if (!deleted) return res.status(404).json({ error: "Route not found" });
-      res.json({ success: true });
+      return res.json({ success: true });
     } catch (error) {
-      res.status(500).json({ error: "Failed to delete error route" });
+      return res.status(500).json({ error: "Failed to delete error route" });
+    }
+  });
+
+  app.get("/api/broker-error-events", async (req, res) => {
+    if (!requireSuperAdmin(req, res)) return;
+    try {
+      res.json(await storage.getBrokerErrorEvents(50));
+    } catch {
+      res.status(500).json({ error: "Failed to fetch broker error events" });
     }
   });
 

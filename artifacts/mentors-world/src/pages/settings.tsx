@@ -22,6 +22,7 @@ import mwLogo from "@/assets/images/mw-logo.png";
 import type { BrokerConfig, ErrorRouting, ExchangeSetting, IndexMarginSetting, MarketHoliday, StrategyPlan } from "@shared/schema";
 import { PageFooter } from "@/components/page-footer";
 import { AuthenticatedPageShell } from "@/components/authenticated-page-shell";
+import { BrokerErrorEvents } from "@/components/broker-error-events";
 
 function getBrokerInitial(brokerName?: string | null): string {
   const map: Record<string, string> = { kotak_neo: "KN", binance: "B", zerodha: "Z", angel: "A", paper_trade: "PT" };
@@ -1272,22 +1273,30 @@ function GeneralTradingSettings() {
 
 function ErrorRoutingSettings() {
   const [newPattern, setNewPattern] = useState("");
-  const [newActionType, setNewActionType] = useState("terminal_close");
+  const [newActionType, setNewActionType] = useState("stop_retry_unresolved");
   const [newDescription, setNewDescription] = useState("");
+  const [operationScope, setOperationScope] = useState("any");
+  const [sourceScope, setSourceScope] = useState("either");
+  const [kotakCode, setKotakCode] = useState("");
+  const [priority, setPriority] = useState("100");
+  const [editingId, setEditingId] = useState<number | null>(null);
   const { toast } = useToast();
 
-  const { data: routes = [], isLoading } = useQuery<ErrorRouting[]>({
+  const { data: routes = [], isLoading, error: routesError } = useQuery<ErrorRouting[]>({
     queryKey: ["/api/error-routes"],
+    staleTime: 0, refetchInterval: 30_000,
   });
 
   const createMutation = useMutation({
     mutationFn: async () => {
-      if (!newPattern.trim()) throw new Error("Pattern is required");
-      const res = await apiRequest("POST", "/api/error-routes", {
+      if (!newPattern.trim() && !kotakCode.trim()) throw new Error("Message pattern or Kotak code is required");
+      if (!Number.isInteger(Number(priority)) || Number(priority) < 0 || Number(priority) > 100000) throw new Error("Priority must be an integer from 0 to 100000");
+      const res = await apiRequest(editingId ? "PATCH" : "POST", editingId ? `/api/error-routes/${editingId}` : "/api/error-routes", {
         errorPattern: newPattern.trim().toLowerCase(),
         actionType: newActionType,
         description: newDescription.trim() || null,
-        isActive: true,
+        operationScope, sourceScope, kotakCode: kotakCode.trim() || null, priority: Number(priority),
+        ...(editingId ? {} : { isActive: true }),
       });
       if (!res.ok) {
         const err = await res.json();
@@ -1299,7 +1308,9 @@ function ErrorRoutingSettings() {
       queryClient.invalidateQueries({ queryKey: ["/api/error-routes"] });
       setNewPattern("");
       setNewDescription("");
-      toast({ title: "Rule added", description: "Error routing rule created." });
+      setKotakCode("");
+      setEditingId(null);
+      toast({ title: "Rule saved", description: "Error routing rule saved to the database." });
     },
     onError: (err: any) => {
       toast({ title: "Error", description: err.message, variant: "destructive" });
@@ -1342,12 +1353,20 @@ function ErrorRoutingSettings() {
             Error Routing Rules
           </CardTitle>
           <CardDescription>
-            Define exact Kotak error patterns and the action to take when they occur in a failed exit order.
-            Terminal patterns stop the retry loop and mark the trade closed. Rules are checked in order — first match wins.
+            Match failed REST order responses by operation, source, and Kotak code or message.
+            Lower priority numbers run first; ties use rule ID. If both code and message are supplied, both must match.
+            Numeric legacy patterns match exact codes or HTTP statuses, never substrings.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          {isLoading ? (
+          <div className="rounded-md border p-3 text-xs text-muted-foreground space-y-2">
+            <p>Stop and review keeps a rejected exit unresolved and stops automatic resubmission. Stored terminal_close rules now mean stop and review, never mark closed.</p>
+            <p>System halt blocks new trading until resumed. Cancel plan pauses the affected plan; it does not close broker positions. Ignore applies no terminal routing action, leaving existing handling in control.</p>
+            <p>Without a matching rule, REST authentication failures halt trading; explicitly rejected transient failures keep existing retries; ambiguous outcomes require review. Rules do not introduce new retries. Entry margin step-down is unchanged. Modify/cancel responses are recorded only unless a trading caller applies routing. HSI events remain informational only.</p>
+            {routes.some(r => /^\d+$/.test(r.errorPattern) && r.operationScope === "any") &&
+              <p className="text-amber-500">Review legacy numeric rules with operation “any”: Kotak codes such as 1006 mean different things for different operations.</p>}
+          </div>
+          {routesError ? <p role="alert" className="text-sm text-destructive">Could not load error routing rules.</p> : isLoading ? (
             <div className="text-center py-8 text-muted-foreground">Loading rules…</div>
           ) : routes.length === 0 ? (
             <p className="text-sm text-muted-foreground py-4">No error routing rules configured. Add one below.</p>
@@ -1359,6 +1378,8 @@ function ErrorRoutingSettings() {
                     <TableHead className="w-8">#</TableHead>
                     <TableHead>Pattern (case-insensitive)</TableHead>
                     <TableHead>Action</TableHead>
+                    <TableHead>Operation / source</TableHead>
+                    <TableHead>Code / priority</TableHead>
                     <TableHead>Description</TableHead>
                     <TableHead className="text-center w-20">Active</TableHead>
                     <TableHead className="w-10"></TableHead>
@@ -1380,9 +1401,11 @@ function ErrorRoutingSettings() {
                             : "text-muted-foreground text-xs"}
                           data-testid={`badge-action-${route.id}`}
                         >
-                          {route.actionType === "terminal_close" ? "terminal_close" : route.actionType}
+                          {route.actionType === "terminal_close" ? "Stop and review (legacy)" : route.actionType}
                         </Badge>
                       </TableCell>
+                      <TableCell className="text-xs">{route.operationScope}<div>{route.sourceScope}</div></TableCell>
+                      <TableCell className="text-xs">{route.kotakCode || "—"} / {route.priority}</TableCell>
                       <TableCell className="text-xs text-muted-foreground max-w-[200px] truncate">
                         {route.description || "—"}
                       </TableCell>
@@ -1395,6 +1418,12 @@ function ErrorRoutingSettings() {
                         />
                       </TableCell>
                       <TableCell>
+                        <Button variant="ghost" size="sm" aria-label={`Edit rule ${route.id}`} onClick={() => {
+                          setEditingId(route.id); setNewPattern(route.errorPattern);
+                          setNewActionType(route.actionType); setNewDescription(route.description || "");
+                          setOperationScope(route.operationScope); setSourceScope(route.sourceScope);
+                          setKotakCode(route.kotakCode || ""); setPriority(String(route.priority));
+                        }}>Edit</Button>
                         <Button
                           variant="ghost"
                           size="icon"
@@ -1420,9 +1449,31 @@ function ErrorRoutingSettings() {
           <div className="border-t pt-4">
             <p className="text-sm font-medium mb-3 flex items-center gap-2">
               <Plus className="w-4 h-4" />
-              Add New Rule
+              {editingId ? `Edit Rule #${editingId}` : "Add New Rule"}
             </p>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-[1fr_auto_1fr_auto] items-end">
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4 items-end">
+              <div className="space-y-1">
+                <Label htmlFor="error-operation" className="text-xs">Operation scope</Label>
+                <Select value={operationScope} onValueChange={setOperationScope}>
+                  <SelectTrigger id="error-operation"><SelectValue /></SelectTrigger>
+                  <SelectContent>{["any", "place_order", "modify_order", "cancel_order"].map(v => <SelectItem key={v} value={v}>{v}</SelectItem>)}</SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="error-source" className="text-xs">Source scope</Label>
+                <Select value={sourceScope} onValueChange={setSourceScope}>
+                  <SelectTrigger id="error-source"><SelectValue /></SelectTrigger>
+                  <SelectContent>{["either", "rest", "hsi"].map(v => <SelectItem key={v} value={v}>{v}</SelectItem>)}</SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="error-code" className="text-xs">Kotak code (optional)</Label>
+                <Input id="error-code" value={kotakCode} onChange={e => setKotakCode(e.target.value)} placeholder="Example: 1006" />
+              </div>
+              <div className="space-y-1">
+                <Label htmlFor="error-priority" className="text-xs">Priority</Label>
+                <Input id="error-priority" type="number" min={0} max={100000} step={1} value={priority} onChange={e => setPriority(e.target.value)} />
+              </div>
               <div className="space-y-1">
                 <Label htmlFor="input-new-error-pattern" className="text-xs">Error Pattern</Label>
                 <Input
@@ -1441,7 +1492,8 @@ function ErrorRoutingSettings() {
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="terminal_close">terminal_close</SelectItem>
+                    <SelectItem value="stop_retry_unresolved">Stop and review</SelectItem>
+                    {newActionType === "terminal_close" && <SelectItem value="terminal_close">Stop and review (legacy)</SelectItem>}
                     <SelectItem value="system_halt">system_halt</SelectItem>
                     <SelectItem value="cancel_plan">cancel_plan</SelectItem>
                     <SelectItem value="ignore">ignore</SelectItem>
@@ -1462,16 +1514,21 @@ function ErrorRoutingSettings() {
               <Button
                 data-testid="button-add-error-route"
                 onClick={() => createMutation.mutate()}
-                disabled={createMutation.isPending || !newPattern.trim()}
+                disabled={createMutation.isPending || (!newPattern.trim() && !kotakCode.trim())}
                 className="h-8"
               >
                 <Plus className="w-3.5 h-3.5 mr-1" />
-                {createMutation.isPending ? "Adding…" : "Add"}
+                {createMutation.isPending ? "Saving…" : editingId ? "Save" : "Add"}
               </Button>
+              {editingId && <Button variant="outline" onClick={() => {
+                setEditingId(null); setNewPattern(""); setNewDescription(""); setKotakCode("");
+                setNewActionType("stop_retry_unresolved"); setOperationScope("any"); setSourceScope("either"); setPriority("100");
+              }}>Cancel editing</Button>}
             </div>
           </div>
         </CardContent>
       </Card>
+      <BrokerErrorEvents />
     </div>
   );
 }

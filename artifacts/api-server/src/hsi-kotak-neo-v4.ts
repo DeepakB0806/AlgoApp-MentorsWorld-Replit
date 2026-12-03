@@ -10,6 +10,7 @@ import {
 import { runProbe, getProbeThreshold } from "./kotak-probe";
 import { processTick, updateLastWsTick } from "./tsl-kotak-neo-v3";
 import { invokeCallbackSafely } from "./invoke-callback-safely";
+import { recordHsiRejection } from "./kotak-error-events";
 
 // This module is the isolated Current v3 implementation. The v4 suffix is an
 // implementation-generation name; the logical Kotak profile remains v3_current.
@@ -303,6 +304,8 @@ function connect(config: BrokerConfig, state: HsiState): void {
           }
         } else if (orderStatus === "rejected" || orderStatus === "cancelled") {
           const reason = String(data.rejRsn || "").toLowerCase();
+          // Informational only: order status does not identify place/modify/cancel intent.
+          void recordHsiRejection(state.activeStorage, config, orderId, reason, orderStatus);
           const callback = orderRejectRegistry.get(orderId);
           if (callback) {
             orderRejectRegistry.delete(orderId);

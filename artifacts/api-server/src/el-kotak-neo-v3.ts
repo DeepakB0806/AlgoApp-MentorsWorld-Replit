@@ -6,6 +6,9 @@ import { broker_api_endpoints, broker_exchange_maps, broker_headers } from "@wor
 import type { BrokerConfig } from "@workspace/db";
 import { eq, and } from "drizzle-orm";
 import TL from "./tl-kotak-neo-v3";
+import { storage } from "./storage";
+import { recordRestOrderFailure } from "./kotak-error-events";
+import type { KotakFailure } from "./kotak-error-policy";
 
 // ⚠️ SPECIAL INSTRUCTION: NO AI OR DEVELOPER IS PERMITTED TO UNLOCK, MODIFY, OR TAMPER WITH ANY 🔒 LOCKED BLOCK WITHOUT EXPLICIT, PRIOR AUTHORIZATION FROM THE USER.
 // ⚠️ CODING RULE: Any task that requires modifying a 🔒 LOCKED BLOCK MUST (a) explicitly name the locked block in the task description, and (b) obtain the user's written permission before the block is opened. No exceptions.
@@ -68,6 +71,7 @@ interface ApiResponse<T = unknown> {
   error?: string;
   message?: string;
   sessionExpired?: boolean;
+  failure?: KotakFailure;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -359,6 +363,7 @@ class ExecutionLayer {
     headers: Record<string, string>,
     baseUrl?: string | null,
     body?: Record<string, any>,
+    responseInfo?: { httpStatus: number | null },
   ): Promise<any> {
     const url = this.resolveUrl(endpoint, baseUrl);
 
@@ -375,6 +380,8 @@ class ExecutionLayer {
     }
 
     const response = await this.executeRelayFetch(url, fetchOptions);
+    // User-authorized #361: additive metadata only; preserve sole relay dispatch.
+    if (responseInfo) responseInfo.httpStatus = response.status;
     return response.json();
   }
   // 🔒 LOCKED BLOCK END
@@ -488,6 +495,7 @@ class ExecutionLayer {
   ): Promise<ApiResponse<{ orderNo: string }>> {
     if (!this.ready && !(await this.ensureReady())) return { success: false, error: `EL not ready: ${this.initError || "initialization failed"}` };
 
+    const responseInfo = { httpStatus: null as number | null };
     try {
       const endpoint = this.getEndpoint("place_order");
       if (!endpoint) return { success: false, error: "place_order endpoint not configured" };
@@ -509,11 +517,9 @@ class ExecutionLayer {
         body = universalParams;
       }
 
-      console.log(`${LOG_PREFIX} placeOrder request: ${JSON.stringify(body).slice(0, 300)}`);
-      const data = await this.executeRequest(endpoint, headers, config.baseUrl, body);
-      console.log(`${LOG_PREFIX} placeOrder response: ${JSON.stringify(data).slice(0, 500)}`);
+      const data = await this.executeRequest(endpoint, headers, config.baseUrl, body, responseInfo);
 
-      if (data?.nOrdNo) {
+      if (data?.nOrdNo && (responseInfo.httpStatus ?? 0) < 400 && !data?.emsg && !data?.errMsg && String(data?.stat).toLowerCase() !== "not_ok") {
         return {
           success: true,
           data: { orderNo: data.nOrdNo },
@@ -521,13 +527,15 @@ class ExecutionLayer {
         };
       }
 
+      const failure = await recordRestOrderFailure(storage, config, "place_order", data, responseInfo.httpStatus, "Order placement failed");
       return {
         success: false,
-        error: data?.emsg || data?.message || data?.errMsg || "Order placement failed",
+        error: failure.errorMessage, failure,
         sessionExpired: this.isSessionError(data),
       };
     } catch (error: any) {
-      return { success: false, error: error.message || "Order placement error" };
+      const failure = await recordRestOrderFailure(storage, config, "place_order", null, responseInfo.httpStatus, "Order placement transport/response error; broker outcome unconfirmed");
+      return { success: false, error: failure.errorMessage, failure };
     }
   }
 
@@ -537,6 +545,7 @@ class ExecutionLayer {
   ): Promise<ApiResponse<{ orderNo: string }>> {
     if (!this.ready && !(await this.ensureReady())) return { success: false, error: `EL not ready: ${this.initError || "initialization failed"}` };
 
+    const responseInfo = { httpStatus: null as number | null };
     try {
       const endpoint = this.getEndpoint("modify_order");
       if (!endpoint) return { success: false, error: "modify_order endpoint not configured" };
@@ -555,9 +564,9 @@ class ExecutionLayer {
         body = universalParams;
       }
 
-      const data = await this.executeRequest(endpoint, headers, config.baseUrl, body);
+      const data = await this.executeRequest(endpoint, headers, config.baseUrl, body, responseInfo);
 
-      if (data?.nOrdNo) {
+      if (data?.nOrdNo && (responseInfo.httpStatus ?? 0) < 400 && !data?.emsg && !data?.errMsg && String(data?.stat).toLowerCase() !== "not_ok") {
         return {
           success: true,
           data: { orderNo: data.nOrdNo },
@@ -565,9 +574,11 @@ class ExecutionLayer {
         };
       }
 
-      return { success: false, error: data?.message || data?.errMsg || "Order modification failed" };
+      const failure = await recordRestOrderFailure(storage, config, "modify_order", data, responseInfo.httpStatus, "Order modification failed", String(universalParams.orderNo ?? "") || undefined);
+      return { success: false, error: failure.errorMessage, failure };
     } catch (error: any) {
-      return { success: false, error: error.message || "Order modification error" };
+      const failure = await recordRestOrderFailure(storage, config, "modify_order", null, responseInfo.httpStatus, "Order modification transport/response error");
+      return { success: false, error: failure.errorMessage, failure };
     }
   }
 
@@ -579,6 +590,7 @@ class ExecutionLayer {
   ): Promise<ApiResponse> {
     if (!this.ready && !(await this.ensureReady())) return { success: false, error: `EL not ready: ${this.initError || "initialization failed"}` };
 
+    const responseInfo = { httpStatus: null as number | null };
     try {
       const endpointName =
         orderType === "cover" ? "exit_cover_order" :
@@ -605,15 +617,17 @@ class ExecutionLayer {
         body = { on: orderNo, am: afterMarketOrder ? "YES" : "NO" };
       }
 
-      const data = await this.executeRequest(endpoint, headers, config.baseUrl, body);
+      const data = await this.executeRequest(endpoint, headers, config.baseUrl, body, responseInfo);
 
-      if (!data?.errMsg) {
+      if ((responseInfo.httpStatus ?? 0) < 400 && !data?.errMsg && !data?.emsg && String(data?.stat).toLowerCase() === "ok") {
         return { success: true, message: `Order ${orderNo} cancelled successfully` };
       }
 
-      return { success: false, error: data?.message || data?.errMsg || "Order cancellation failed" };
+      const failure = await recordRestOrderFailure(storage, config, "cancel_order", data, responseInfo.httpStatus, "Order cancellation failed", orderNo);
+      return { success: false, error: failure.errorMessage, failure };
     } catch (error: any) {
-      return { success: false, error: error.message || "Order cancellation error" };
+      const failure = await recordRestOrderFailure(storage, config, "cancel_order", null, responseInfo.httpStatus, "Order cancellation transport/response error", orderNo);
+      return { success: false, error: failure.errorMessage, failure };
     }
   }
   // 🔒 LOCKED BLOCK END
