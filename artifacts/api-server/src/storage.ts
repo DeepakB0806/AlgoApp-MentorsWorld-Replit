@@ -1,5 +1,5 @@
 import { randomUUID, randomBytes } from "crypto";
-import { eq, desc, and, inArray, lt, sql, isNotNull, gt } from "drizzle-orm";
+import { eq, desc, and, inArray, lt, ne, sql, isNotNull, isNull, gt } from "drizzle-orm";
 import { db } from "./db";
 import { 
   strategies, webhooks, webhookLogs, webhookStatusLogs, webhookData, appSettings, brokerConfigs, webhookRegistry,
@@ -155,8 +155,11 @@ export interface IStorage {
   getStrategyTradesByPlan(planId: string): Promise<StrategyTrade[]>;
   getOpenTradesByPlan(planId: string): Promise<StrategyTrade[]>;
   getUnclosedTradesByPlan(planId: string): Promise<StrategyTrade[]>;
+  getUnresolvedTradesByPlan(planId: string): Promise<StrategyTrade[]>;
   getTradesByStatuses(statuses: string[]): Promise<StrategyTrade[]>;
   createStrategyTrade(trade: InsertStrategyTrade): Promise<StrategyTrade>;
+  createOrGetUnresolvedStrategyTrade(trade: InsertStrategyTrade): Promise<StrategyTrade>;
+  updateUnresolvedStrategyTrade(id: string, patch: Partial<InsertStrategyTrade>): Promise<StrategyTrade | undefined>;
   updateStrategyTrade(id: string, trade: Partial<InsertStrategyTrade>): Promise<StrategyTrade | undefined>;
   markTradeExitUnresolved(id: string, trade: Partial<InsertStrategyTrade>): Promise<StrategyTrade | undefined>;
   deleteStrategyTradesByPlan(planId: string, olderThanDays?: number): Promise<number>;
@@ -209,6 +212,7 @@ export interface IStorage {
   updateErrorRoute(id: number, patch: Partial<InsertErrorRouting>): Promise<ErrorRouting | undefined>;
   deleteErrorRoute(id: number): Promise<boolean>;
   createBrokerErrorEvent(event: InsertBrokerErrorEvent): Promise<BrokerErrorEvent>;
+  updateBrokerErrorEventsByTradeId(tradeId: string, patch: Partial<InsertBrokerErrorEvent>): Promise<void>;
   updateBrokerErrorEvent(id: string, patch: Partial<InsertBrokerErrorEvent>): Promise<void>;
   getBrokerErrorEvents(limit?: number): Promise<BrokerErrorEvent[]>;
   deleteBrokerErrorEventsOlderThan(days: number): Promise<number>;
@@ -1056,6 +1060,15 @@ export class DatabaseStorage implements IStorage {
       ));
   }
 
+  async getUnresolvedTradesByPlan(planId: string): Promise<StrategyTrade[]> {
+    return await db.select().from(strategyTrades)
+      .where(and(
+        eq(strategyTrades.planId, planId),
+        eq(strategyTrades.status, "unresolved"),
+      ))
+      .orderBy(desc(strategyTrades.createdAt));
+  }
+
   async getTradesByStatuses(statuses: string[]): Promise<StrategyTrade[]> {
     return await db.select().from(strategyTrades)
       .where(inArray(strategyTrades.status, statuses))
@@ -1099,6 +1112,50 @@ export class DatabaseStorage implements IStorage {
     return result;
   }
 
+  async createOrGetUnresolvedStrategyTrade(trade: InsertStrategyTrade): Promise<StrategyTrade> {
+    const [inserted] = await db.insert(strategyTrades)
+      .values({ ...trade, id: randomUUID(), status: "unresolved" })
+      .onConflictDoNothing()
+      .returning();
+    if (inserted) return inserted;
+
+    const lookup = trade.orderId
+      ? and(eq(strategyTrades.planId, trade.planId), eq(strategyTrades.orderId, trade.orderId))
+      : trade.webhookDataId
+        ? and(
+            eq(strategyTrades.planId, trade.planId),
+            eq(strategyTrades.webhookDataId, trade.webhookDataId),
+            eq(strategyTrades.legIndex, trade.legIndex),
+            isNull(strategyTrades.orderId),
+            eq(strategyTrades.status, "unresolved"),
+          )
+        : undefined;
+    if (!lookup) throw new Error("Cannot make an unresolved order idempotent without an order or signal ID");
+
+    const [existing] = await db.select().from(strategyTrades).where(lookup).limit(1);
+    if (!existing) throw new Error("Unresolved order insert conflicted but its existing row could not be found");
+    if (existing.status !== "unresolved") return existing;
+
+    const [updated] = await db.update(strategyTrades)
+      .set({
+        requestedQuantity: trade.requestedQuantity,
+        quantity: trade.quantity,
+        price: trade.price,
+        rejectedReason: trade.rejectedReason,
+        updatedAt: trade.updatedAt,
+      })
+      .where(and(eq(strategyTrades.id, existing.id), eq(strategyTrades.status, "unresolved")))
+      .returning();
+    return updated || existing;
+  }
+
+  async updateUnresolvedStrategyTrade(id: string, patch: Partial<InsertStrategyTrade>): Promise<StrategyTrade | undefined> {
+    const [row] = await db.update(strategyTrades).set(patch)
+      .where(and(eq(strategyTrades.id, id), eq(strategyTrades.status, "unresolved")))
+      .returning();
+    return row;
+  }
+
   async updateStrategyTrade(id: string, trade: Partial<InsertStrategyTrade>): Promise<StrategyTrade | undefined> {
     const [result] = await db.update(strategyTrades).set(trade).where(eq(strategyTrades.id, id)).returning();
     return result;
@@ -1108,7 +1165,11 @@ export class DatabaseStorage implements IStorage {
     if (olderThanDays) {
       const cutoff = new Date(Date.now() - olderThanDays * 24 * 60 * 60 * 1000);
       const result = await db.delete(strategyTrades)
-        .where(and(eq(strategyTrades.planId, planId), lt(strategyTrades.createdAt, cutoff.toISOString())))
+        .where(and(
+          eq(strategyTrades.planId, planId),
+          lt(strategyTrades.createdAt, cutoff.toISOString()),
+          ne(strategyTrades.status, "unresolved"),
+        ))
         .returning();
       return result.length;
     }
@@ -1116,14 +1177,19 @@ export class DatabaseStorage implements IStorage {
   }
 
   async deleteAllStrategyTradesByPlan(planId: string): Promise<number> {
-    const result = await db.delete(strategyTrades).where(eq(strategyTrades.planId, planId)).returning();
+    const result = await db.delete(strategyTrades)
+      .where(and(eq(strategyTrades.planId, planId), ne(strategyTrades.status, "unresolved")))
+      .returning();
     return result.length;
   }
 
   async deleteStrategyTradesOlderThan(days: number): Promise<number> {
     const cutoff = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
     const result = await db.delete(strategyTrades)
-      .where(lt(strategyTrades.createdAt, cutoff.toISOString()))
+      .where(and(
+        lt(strategyTrades.createdAt, cutoff.toISOString()),
+        ne(strategyTrades.status, "unresolved"),
+      ))
       .returning();
     return result.length;
   }

@@ -9,7 +9,7 @@ import TL from "./tl-kotak-neo-v3";
 import { storage } from "./storage";
 import { recordRestOrderFailure } from "./kotak-error-events";
 import { normalizeKotakFailure, safeErrorMessage, type KotakFailure } from "./kotak-error-policy";
-import { parseKotakOrderHistoryResponse } from "./kotak-order-reconciliation";
+import { parseKotakOrderHistoryResponse, withKotakApiRequest } from "./kotak-order-reconciliation";
 
 // ⚠️ SPECIAL INSTRUCTION: NO AI OR DEVELOPER IS PERMITTED TO UNLOCK, MODIFY, OR TAMPER WITH ANY 🔒 LOCKED BLOCK WITHOUT EXPLICIT, PRIOR AUTHORIZATION FROM THE USER.
 // ⚠️ CODING RULE: Any task that requires modifying a 🔒 LOCKED BLOCK MUST (a) explicitly name the locked block in the task description, and (b) obtain the user's written permission before the block is opened. No exceptions.
@@ -380,7 +380,7 @@ class ExecutionLayer {
       }
     }
 
-    const response = await this.executeRelayFetch(url, fetchOptions);
+    const response = await withKotakApiRequest(() => this.executeRelayFetch(url, fetchOptions));
     // User-authorized #361: additive metadata only; preserve sole relay dispatch.
     if (responseInfo) responseInfo.httpStatus = response.status;
     return response.json();

@@ -16,9 +16,9 @@ export interface KotakOrderReconciliation {
 let reportQueue: Promise<void> = Promise.resolve();
 let nextReportRequestAt = 0;
 
-// The order-history and Trade Book reads share one serialized process-level
-// queue. A 125ms post-request gap stays below Kotak's documented 10 req/s cap.
-export function withKotakReportRequest<T>(request: () => Promise<T>): Promise<T> {
+// Every Current v3 API request uses one serialized process-level queue. A
+// 125ms post-request gap keeps this process below Kotak's documented 10 req/s.
+export function withKotakApiRequest<T>(request: () => Promise<T>): Promise<T> {
   const result = reportQueue.then(async () => {
     const waitMs = Math.max(0, nextReportRequestAt - Date.now());
     if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));

@@ -37,6 +37,7 @@ import { registerNewTrail } from "./tsl-kotak-neo-v3";
 import { getNativeFeedStatus } from "./kotak-native-feed";
 import { routeBrokerFailure, type ErrorRouteContext } from "./kotak-error-routing";
 import type { KotakFailure } from "./kotak-error-policy";
+import { reconcileKotakOrderHistory } from "./kotak-order-reconciliation";
 
 // ⚠️ SPECIAL INSTRUCTION: NO AI OR DEVELOPER IS PERMITTED TO UNLOCK, MODIFY, OR TAMPER WITH ANY 🔒 LOCKED BLOCK WITHOUT EXPLICIT, PRIOR AUTHORIZATION FROM THE USER.
 // ⚠️ CODING RULE: Any task that requires modifying a 🔒 LOCKED BLOCK MUST (a) explicitly name the locked block in the task description, and (b) obtain the user's written permission before the block is opened. No exceptions.
@@ -57,7 +58,13 @@ import type { KotakFailure } from "./kotak-error-policy";
 // Build #253: getFillPrice — HSI primary (real-time avgPrc via WS event), REST fallback, 0 last resort.
 // Never returns the raw fallback/ctx.price on total failure — prevents index spot price stored as option fill price.
 // Build #260: REST retry count and delay read from app_settings (fill_price_rest_retry_count, fill_price_rest_retry_delay_ms).
-async function getFillPrice(storage: IStorage, brokerConfig: BrokerConfig, orderId: string, _fallback: number): Promise<{ fillPrice: number; status: string; reason: string; filledQty: number }> {
+async function getFillPrice(
+  storage: IStorage,
+  brokerConfig: BrokerConfig,
+  orderId: string,
+  _fallback: number,
+  requestedQuantity?: number,
+): Promise<{ fillPrice: number; status: string; reason: string; filledQty: number }> {
   // ── Step 1: Await HSI order-confirmation (primary path) ────────────────────
   // Build #268: race both confirm and reject callbacks so an RMS rejection
   // resolves immediately instead of waiting the full 10s timeout.
@@ -100,11 +107,12 @@ async function getFillPrice(storage: IStorage, brokerConfig: BrokerConfig, order
     // Build #260: retry count and delay driven by app_settings (configurable from Settings UI)
     const retryCountRaw = await storage.getSetting("fill_price_rest_retry_count");
     const retryDelayRaw = await storage.getSetting("fill_price_rest_retry_delay_ms");
-    const retryCount = Math.max(1, parseInt(retryCountRaw?.value ?? "3", 10) || 3);
+    const configuredRetryCount = parseInt(retryCountRaw?.value ?? "3", 10) || 3;
+    const retryCount = Math.min(5, Math.max(1, configuredRetryCount));
     const retryDelayMs = Math.max(0, parseInt(retryDelayRaw?.value ?? "2000", 10) || 2000);
 
     // Build #272: detect auth/session errors separately from order-not-found failures
-
+    let lastSummary: ReturnType<typeof reconcileKotakOrderHistory> | null = null;
     for (let attempt = 1; attempt <= retryCount; attempt++) {
       if (attempt > 1) {
         console.log(`[TE] REST fill retry ${attempt}/${retryCount} for ${orderId.slice(0, 8)} — waiting ${retryDelayMs}ms`);
@@ -116,55 +124,64 @@ async function getFillPrice(storage: IStorage, brokerConfig: BrokerConfig, order
       if (!histResult.success || !Array.isArray(histResult.data) || histResult.data.length === 0) {
         // Build #272: detect session/auth errors — no point retrying if the session is expired
         if (!histResult.success) {
-          const errLower = (histResult.error || "").toLowerCase();
-          if (errLower.includes("session") || errLower.includes("token") || errLower.includes("unauthorized") || errLower.includes("unauthenticated") || errLower.includes("authentication")) {
+          const errorMessage = histResult.error || histResult.failure?.errorMessage || "";
+          const errLower = errorMessage.toLowerCase();
+          const authFailure = [401, 403].includes(histResult.failure?.httpStatus ?? 0)
+            || ["401", "403"].includes(histResult.failure?.kotakCode ?? "");
+          if (authFailure || errLower.includes("session") || errLower.includes("token") || errLower.includes("unauthorized") || errLower.includes("unauthenticated") || errLower.includes("authentication")) {
             restAuthError = histResult.error || "session/auth error";
-            console.warn(`[TE] REST fill lookup: session/auth error for ${orderId.slice(0, 8)} — "${histResult.error}" — skipping retries`);
+            console.warn(`[TE] REST fill lookup: session/auth error for ${orderId.slice(0, 8)} — skipping retries`);
             break;
           }
         }
         if (attempt === retryCount) {
-          console.warn(`[TE] REST fill lookup failed after ${retryCount} attempt(s) for ${orderId.slice(0, 8)} — returning 0`);
+          console.warn(`[TE] REST fill lookup failed after ${retryCount} attempt(s) for ${orderId.slice(0, 8)}`);
         }
         continue;
       }
 
-      // TASK #119: Raw debug log — reveals actual Kotak field names and array order in production
-      const firstElem = histResult.data[0] as any;
-      const lastElem = histResult.data[histResult.data.length - 1] as any;
-      console.debug(`[TE] RAW HISTORY DEBUG [${orderId}]: length=${histResult.data.length} | index[0] keys=${Object.keys(firstElem || {}).join(',')} | ordSt[0]=${firstElem?.ordSts || firstElem?.ordSt || firstElem?.status || firstElem?.stText} | ordSt[last]=${lastElem?.ordSts || lastElem?.ordSt || lastElem?.status || lastElem?.stText}`);
-
-      // Kotak Neo V3 assumed newest-first (index 0). Verify via RAW HISTORY DEBUG log on first live trade.
-      const latest = histResult.data[0] as any;
-
-      const fill = Number(
-        latest?.avgPrc || latest?.avgPrice || latest?.avg_prc ||
-        latest?.flprc  || latest?.fillPrice || latest?.fill_price ||
-        latest?.prc    || latest?.pr || 0
-      );
-
-      // TASK #119: Expanded field name mapping for status
-      const rawStatus = latest?.ordSts || latest?.ordSt || latest?.status || latest?.stText || "UNKNOWN";
-      let normalizedStatus = "UNKNOWN";
-      if (typeof rawStatus === "string") {
-        const s = rawStatus.toUpperCase();
-        if (s === "COMPLETED" || s === "TRADED" || s === "COMPLETE" || s === "C" || s.includes("COMP")) normalizedStatus = "COMPLETED";
-        else if (s === "REJECTED" || s.includes("REJ") || s === "R") normalizedStatus = "REJECTED";
-        else if (s === "CANCELLED" || s.includes("CAN") || s === "X") normalizedStatus = "CANCELLED";
-        else if (s === "OPEN" || s === "PENDING" || s === "O") normalizedStatus = "OPEN";
-        else normalizedStatus = rawStatus;
+      lastSummary = reconcileKotakOrderHistory(histResult.data, orderId, requestedQuantity);
+      if (["COMPLETED", "REJECTED", "CANCELLED"].includes(lastSummary.status)) {
+        return {
+          fillPrice: lastSummary.averagePrice,
+          status: lastSummary.status,
+          reason: lastSummary.reason,
+          filledQty: lastSummary.filledQuantity,
+        };
       }
 
-      const reason = latest?.rejReason || latest?.rejRsn || latest?.rjBy || latest?.reason || "";
-      const filledQty = Number(latest?.filledShares || latest?.fldQty || latest?.fil_qty || 0);
-
-      if (fill > 0) {
-        console.log(`[TE] Fill price from REST (${orderId.slice(0, 8)}): ${fill} | status: ${normalizedStatus}`);
-        return { fillPrice: fill, status: normalizedStatus, reason, filledQty };
+      if (attempt === retryCount) {
+        // A positive Trade Book row is actual fill evidence. A miss does not
+        // prove zero fill because Kotak's Trade Book is limited to recent trades.
+        const tradeBook = await EL.getTradeBook(brokerConfig);
+        if (tradeBook.success && Array.isArray(tradeBook.data)) {
+          lastSummary = reconcileKotakOrderHistory(
+            histResult.data,
+            orderId,
+            requestedQuantity,
+            tradeBook.data,
+          );
+          if (["COMPLETED", "REJECTED", "CANCELLED"].includes(lastSummary.status)) {
+            return {
+              fillPrice: lastSummary.averagePrice,
+              status: lastSummary.status,
+              reason: lastSummary.reason,
+              filledQty: lastSummary.filledQuantity,
+            };
+          }
+        }
       }
     }
+    if (lastSummary) {
+      return {
+        fillPrice: lastSummary.averagePrice,
+        status: "UNKNOWN",
+        reason: lastSummary.reason || "Order outcome remains unresolved",
+        filledQty: lastSummary.filledQuantity,
+      };
+    }
   } catch (err: any) {
-    console.error(`[TE] REST getOrderHistory error for ${orderId}:`, err);
+    console.error(`[TE] REST order report lookup failed for ${orderId.slice(0, 8)}:`, err?.message || "request failed");
   }
 
   // Build #272: session/auth error detected in REST — order was placed but fill is unconfirmed.
