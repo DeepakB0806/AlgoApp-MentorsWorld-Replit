@@ -24,6 +24,7 @@ import type { BrokerConfig, ErrorRouting, ExchangeSetting, IndexMarginSetting, M
 import { PageFooter } from "@/components/page-footer";
 import { AuthenticatedPageShell } from "@/components/authenticated-page-shell";
 import { BrokerErrorEvents } from "@/components/broker-error-events";
+import { ArchivedBrokerProfilesCard } from "@/components/archived-broker-profiles-card";
 import { LegacyV2ArchiveCard } from "@/components/legacy-v2-archive-card";
 
 function getBrokerInitial(brokerName?: string | null): string {
@@ -2480,7 +2481,10 @@ export default function Settings() {
               <section data-testid="panel-archived-broker-api-kotak">
                 <div className="mb-4">
                   <h2 className="text-lg font-semibold">Kotak</h2>
-                  <p className="text-sm text-muted-foreground">Archived Kotak API version and restore controls.</p>
+                  <p className="text-sm text-muted-foreground">Archived Kotak broker profiles and API-version restore controls.</p>
+                </div>
+                <div className="mb-4">
+                  <ArchivedBrokerProfilesCard />
                 </div>
                 <LegacyV2ArchiveCard />
               </section>

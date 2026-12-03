@@ -76,16 +76,22 @@ test("Broker API keeps its scroll-container marker", async () => {
   assert.match(source, /<AuthenticatedPageShell testId="broker-api-scroll-container">/);
 });
 
-test("Broker API archived profiles start collapsed and remain expandable without active brokers", async () => {
+test("Archived broker profiles moved from Broker API to the Kotak archive section", async () => {
   const source = await readSource("pages/broker-api.tsx");
-  assert.match(source, /const \[isArchivedProfilesExpanded, setIsArchivedProfilesExpanded\] = useState\(false\)/);
-  assert.match(source, /data-testid="text-archived-broker-count"[\s\S]*?\{archivedBrokerConfigs\.length\}/);
-  assert.match(source, /aria-expanded=\{isArchivedProfilesExpanded\}/);
-  assert.match(source, /aria-controls="archived-broker-profiles-list"/);
-  assert.match(source, /onClick=\{\(\) => setIsArchivedProfilesExpanded\(\(expanded\) => !expanded\)\}/);
-  assert.match(source, /id="archived-broker-profiles-list" hidden=\{!isArchivedProfilesExpanded\}/);
-  assert.match(source, /activeBrokerConfigs\.length === 0 && archivedBrokerConfigs\.length === 0/);
-  assert.match(source, /archivedBrokerConfigs\.length > 0[\s\S]*?<ArchivedBrokerConfigCard/);
+  const settings = await readSource("pages/settings.tsx");
+  const card = await readSource("components/archived-broker-profiles-card.tsx");
+
+  assert.doesNotMatch(source, /Archived broker profiles|ArchivedBrokerConfigCard|section-archived-broker-profiles/);
+  assert.match(source, /activeBrokerConfigs\.length === 0/);
+  assert.match(source, /Settings → Other Settings → Archived Broker API → Kotak/);
+  assert.match(settings, /<ArchivedBrokerProfilesCard\s*\/>/);
+  assert.match(settings, /data-testid="panel-archived-broker-api-kotak"/);
+  assert.match(card, /queryKey: \["\/api\/broker-configs", "includeArchived"\]/);
+  assert.match(card, /\/api\/broker-configs\?includeArchived=true/);
+  assert.match(card, /data-testid="section-archived-broker-profiles"/);
+  assert.match(card, /aria-expanded=\{expanded\}/);
+  assert.match(card, /data-testid=\{`button-restore-broker-\$\{config\.id\}`\}/);
+  assert.match(card, /apiRequest\("POST", `\/api\/broker-configs\/\$\{config\.id\}\/restore`\)/);
 });
 
 test("Legacy v2 archive details start collapsed while archive and restore actions stay visible", async () => {
@@ -115,6 +121,7 @@ test("Settings nests the archived Kotak card under Other Settings", async () => 
   assert.match(source, /data-testid="nav-archived-broker-api"[\s\S]*?Archived Broker API/);
   assert.match(source, /data-testid="nav-archived-broker-api-kotak"[\s\S]*?Kotak/);
   assert.match(source, /setActiveSection\("archived-broker-api-kotak"\)/);
+  assert.match(source, /<ArchivedBrokerProfilesCard\s*\/>/);
   assert.match(source, /<LegacyV2ArchiveCard\s*\/>/);
   assert.match(source, /data-testid="panel-archived-broker-api-kotak"/);
 });
