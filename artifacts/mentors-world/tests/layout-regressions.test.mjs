@@ -97,17 +97,22 @@ test("Broker API health cards keep separate Kotak API version visibility", async
   assert.match(source, /data-testid=\{`panel-\$\{prefix\}`\}/);
 });
 
-test("Broker API hides archived Legacy v2 from health cards but keeps restore available", async () => {
+test("Broker API hides Legacy v2 from Current v3 cards but preserves restored profiles", async () => {
   const source = await readSource("pages/broker-api.tsx");
-  assert.match(source, /legacyV2Unavailable:\s*boolean/);
+  const healthStart = source.indexOf("function VersionedGatewayStatusCard(");
+  const healthEnd = source.indexOf("\ntype SFeedHeartbeatStatus", healthStart);
+  assert.notEqual(healthStart, -1, "VersionedGatewayStatusCard must exist");
+  assert.notEqual(healthEnd, -1, "VersionedGatewayStatusCard boundary must exist");
+  const healthCard = source.slice(healthStart, healthEnd);
   assert.match(
-    source,
-    /const visibleGatewayVersions = legacyV2Unavailable\s*\?\s*gatewayVersions\.filter\(apiVersion => apiVersion === "v3_current"\)\s*:\s*gatewayVersions/,
+    healthCard,
+    /gatewayVersions\.filter\(apiVersion => apiVersion === "v3_current"\)/,
   );
-  assert.match(source, /const statusByVersion = visibleGatewayVersions\.map/);
-  assert.match(source, /statusByVersion\.length > 1 \? "lg:grid-cols-2" : ""/);
-  assert.match(source, /<VersionedGatewayStatusCard gateway="hsi" legacyV2Unavailable=\{legacyV2Unavailable\} \/>/);
-  assert.match(source, /!legacyV2Archived && \(/);
+  assert.doesNotMatch(healthCard, /legacyV2Unavailable/);
+  assert.match(source, /const showLegacyV2Option = !legacyV2Archived && config\?\.apiVersion === "v2_legacy"/);
+  assert.match(source, /\{showLegacyV2Option && \(/);
+  assert.match(source, /showLegacyV2Option \? "sm:grid-cols-2" : "sm:grid-cols-1"/);
+  assert.match(source, /<VersionedGatewayStatusCard gateway="hsi" \/>/);
   assert.match(source, /Restore Legacy v2/);
 });
 

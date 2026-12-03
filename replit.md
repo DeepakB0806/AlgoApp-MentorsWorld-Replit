@@ -77,6 +77,12 @@ The platform is designed to scale to multiple brokers without changing the core 
 - Keep the SDK archive and reference reports private; never publish or deploy the SDK or its checker as an application or scheduled service.
 - Refresh the saved SDK reference on demand while framing or completing a Kotak task with `pnpm --filter @workspace/scripts run kotak-sdk:sync` when a newer upstream commit is found. Update AlgoApp only through task-specific, reviewed changes.
 
+## Kotak API version UI
+
+- The HSI Health card shows Current v3 only.
+- A Current v3 or new Kotak broker profile offers Current v3 only; do not show Legacy v2 as an alternative on that card.
+- Preserve already-saved Legacy v2 profiles and the separate archive/restore flow. Do not silently change a stored API version or delete profile data.
+
 ## Pointers
 
 - See the `pnpm-workspace` skill for workspace structure, TypeScript setup, and package details
