@@ -13,7 +13,8 @@ import EL, {
   isKotakApiVersion,
   normalizeKotakApiVersion,
 } from "../kotak-api-adapter";
-import { startPersistentSquareOff } from "../te-kotak-neo-v3";
+import { recheckKotakUnresolvedBasket, startPersistentSquareOff } from "../te-kotak-neo-v3";
+import { unresolvedTradeWouldBeCleared } from "../kotak-order-reconciliation";
 import { refreshConfig as hsiRefreshConfig, stopConfig as stopHsiConfig } from "../hsi-kotak-neo";
 import { configureNativeFeed, getNativeFeedStatus, requestNativeFeedReconnect, stopNativeFeed } from "../kotak-native-feed";
 import { scripMasterSyncStatus } from "../smc-kotak-neo-v3";
@@ -845,6 +846,40 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
     }
   });
 
+  app.post("/api/strategy-trades/:planId/:tradeId/recheck-kotak", requireBrokerWriteAccess, async (req, res): Promise<void> => {
+    try {
+      const planId = String(req.params.planId);
+      const tradeId = String(req.params.tradeId);
+      const trade = await storage.getStrategyTrade(tradeId);
+      if (!trade || trade.planId !== planId) {
+        res.status(404).json({ error: "Unresolved Kotak trade not found" });
+        return;
+      }
+      if (!["unresolved", "pending_basket"].includes(trade.status)) {
+        res.status(409).json({ error: "This trade is no longer unresolved; refresh the list." });
+        return;
+      }
+      const plan = await storage.getStrategyPlan(planId);
+      const brokerConfig = plan?.brokerConfigId ? await storage.getBrokerConfig(plan.brokerConfigId) : undefined;
+      if (!brokerConfig || brokerConfig.brokerName !== "kotak_neo" || normalizeKotakApiVersion(brokerConfig.apiVersion) !== "v3_current") {
+        res.status(409).json({ error: "The plan is not linked to an active Kotak Current v3 profile." });
+        return;
+      }
+      if (!brokerConfig.isConnected || !brokerConfig.accessToken || !brokerConfig.sessionId || !brokerConfig.baseUrl) {
+        res.status(409).json({ error: "Authenticate the Kotak Current v3 profile before rechecking." });
+        return;
+      }
+      const result = await recheckKotakUnresolvedBasket(storage, planId, tradeId, brokerConfig);
+      res.json(result);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "";
+      const status = /no longer an unresolved|no unresolved entries/i.test(message) ? 409 : 500;
+      res.status(status).json({
+        error: status === 409 ? message : "Kotak recheck failed; the unresolved state was retained.",
+      });
+    }
+  });
+
   app.post("/api/strategy-trades", async (req, res) => {
     try {
       const trade = await storage.createStrategyTrade({
@@ -857,13 +892,35 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
     }
   });
 
-  app.delete("/api/strategy-trades/:planId/clear", async (req, res) => {
+  app.delete("/api/strategy-trades/:planId/clear", async (req, res): Promise<void> => {
     try {
-      const { planId } = req.params;
+      const planId = String(req.params.planId);
       const days = req.query.days;
+      const unresolved = await storage.getUnresolvedTradesByPlan(planId);
+      if (days && days !== "all") {
+        const parsedDays = typeof days === "string" ? Number(days) : Number.NaN;
+        if (!Number.isInteger(parsedDays) || parsedDays < 1 || parsedDays > 3650) {
+          res.status(400).json({ error: "days must be a positive integer or 'all'." });
+          return;
+        }
+        const wouldDelete = unresolved.filter((trade) => unresolvedTradeWouldBeCleared(trade, parsedDays));
+        if (wouldDelete.length > 0) {
+          res.status(409).json({
+            error: "Unresolved Kotak trades cannot be cleared until their broker outcomes are verified.",
+            unresolvedCount: wouldDelete.length,
+          });
+          return;
+        }
+      } else if (unresolved.length > 0) {
+        res.status(409).json({
+          error: "Unresolved Kotak trades cannot be cleared until their broker outcomes are verified.",
+          unresolvedCount: unresolved.length,
+        });
+        return;
+      }
       let deletedCount: number;
       if (days && days !== "all") {
-        deletedCount = await storage.deleteStrategyTradesByPlan(planId, parseInt(days as string));
+        deletedCount = await storage.deleteStrategyTradesByPlan(planId, Number(days));
       } else {
         deletedCount = await storage.deleteAllStrategyTradesByPlan(planId);
       }

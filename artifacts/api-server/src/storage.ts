@@ -1,5 +1,5 @@
 import { randomUUID, randomBytes } from "crypto";
-import { eq, desc, and, inArray, lt, ne, sql, isNotNull, isNull, gt } from "drizzle-orm";
+import { eq, desc, and, or, inArray, lt, ne, sql, isNotNull, isNull, gt } from "drizzle-orm";
 import { db } from "./db";
 import { 
   strategies, webhooks, webhookLogs, webhookStatusLogs, webhookData, appSettings, brokerConfigs, webhookRegistry,
@@ -160,6 +160,11 @@ export interface IStorage {
   createStrategyTrade(trade: InsertStrategyTrade): Promise<StrategyTrade>;
   createOrGetUnresolvedStrategyTrade(trade: InsertStrategyTrade): Promise<StrategyTrade>;
   updateUnresolvedStrategyTrade(id: string, patch: Partial<InsertStrategyTrade>): Promise<StrategyTrade | undefined>;
+  finalizeUnresolvedKotakBasket(items: Array<{
+    tradeId: string;
+    tradePatch: Partial<InsertStrategyTrade>;
+    actionTaken: string;
+  }>): Promise<StrategyTrade[]>;
   updateStrategyTrade(id: string, trade: Partial<InsertStrategyTrade>): Promise<StrategyTrade | undefined>;
   markTradeExitUnresolved(id: string, trade: Partial<InsertStrategyTrade>): Promise<StrategyTrade | undefined>;
   deleteStrategyTradesByPlan(planId: string, olderThanDays?: number): Promise<number>;
@@ -1064,7 +1069,7 @@ export class DatabaseStorage implements IStorage {
     return await db.select().from(strategyTrades)
       .where(and(
         eq(strategyTrades.planId, planId),
-        eq(strategyTrades.status, "unresolved"),
+        inArray(strategyTrades.status, ["unresolved", "pending_basket"]),
       ))
       .orderBy(desc(strategyTrades.createdAt));
   }
@@ -1113,6 +1118,31 @@ export class DatabaseStorage implements IStorage {
   }
 
   async createOrGetUnresolvedStrategyTrade(trade: InsertStrategyTrade): Promise<StrategyTrade> {
+    if (!trade.orderId && trade.webhookDataId) {
+      const [pendingWithoutOrderId] = await db.select().from(strategyTrades)
+        .where(and(
+          eq(strategyTrades.planId, trade.planId),
+          eq(strategyTrades.webhookDataId, trade.webhookDataId),
+          eq(strategyTrades.legIndex, trade.legIndex ?? 0),
+          isNull(strategyTrades.orderId),
+          eq(strategyTrades.status, "pending_basket"),
+        ))
+        .limit(1);
+      if (pendingWithoutOrderId) {
+        const [updated] = await db.update(strategyTrades)
+          .set({
+            status: "unresolved",
+            requestedQuantity: trade.requestedQuantity,
+            quantity: trade.quantity,
+            price: trade.price,
+            rejectedReason: trade.rejectedReason,
+            updatedAt: trade.updatedAt,
+          })
+          .where(and(eq(strategyTrades.id, pendingWithoutOrderId.id), eq(strategyTrades.status, "pending_basket")))
+          .returning();
+        if (updated) return updated;
+      }
+    }
     const [inserted] = await db.insert(strategyTrades)
       .values({ ...trade, id: randomUUID(), status: "unresolved" })
       .onConflictDoNothing()
@@ -1125,7 +1155,7 @@ export class DatabaseStorage implements IStorage {
         ? and(
             eq(strategyTrades.planId, trade.planId),
             eq(strategyTrades.webhookDataId, trade.webhookDataId),
-            eq(strategyTrades.legIndex, trade.legIndex),
+            eq(strategyTrades.legIndex, trade.legIndex ?? 0),
             isNull(strategyTrades.orderId),
             eq(strategyTrades.status, "unresolved"),
           )
@@ -1134,26 +1164,55 @@ export class DatabaseStorage implements IStorage {
 
     const [existing] = await db.select().from(strategyTrades).where(lookup).limit(1);
     if (!existing) throw new Error("Unresolved order insert conflicted but its existing row could not be found");
-    if (existing.status !== "unresolved") return existing;
+    if (!["unresolved", "pending_basket"].includes(existing.status)) return existing;
 
     const [updated] = await db.update(strategyTrades)
       .set({
+        status: "unresolved",
         requestedQuantity: trade.requestedQuantity,
         quantity: trade.quantity,
         price: trade.price,
         rejectedReason: trade.rejectedReason,
         updatedAt: trade.updatedAt,
       })
-      .where(and(eq(strategyTrades.id, existing.id), eq(strategyTrades.status, "unresolved")))
+      .where(and(
+        eq(strategyTrades.id, existing.id),
+        inArray(strategyTrades.status, ["unresolved", "pending_basket"]),
+      ))
       .returning();
     return updated || existing;
   }
 
   async updateUnresolvedStrategyTrade(id: string, patch: Partial<InsertStrategyTrade>): Promise<StrategyTrade | undefined> {
     const [row] = await db.update(strategyTrades).set(patch)
-      .where(and(eq(strategyTrades.id, id), eq(strategyTrades.status, "unresolved")))
+      .where(and(eq(strategyTrades.id, id), inArray(strategyTrades.status, ["unresolved", "pending_basket"])))
       .returning();
     return row;
+  }
+
+  async finalizeUnresolvedKotakBasket(items: Array<{
+    tradeId: string;
+    tradePatch: Partial<InsertStrategyTrade>;
+    actionTaken: string;
+  }>): Promise<StrategyTrade[]> {
+    return db.transaction(async (tx) => {
+      const finalized: StrategyTrade[] = [];
+      for (const item of items) {
+        const [row] = await tx.update(strategyTrades)
+          .set(item.tradePatch)
+          .where(and(
+            eq(strategyTrades.id, item.tradeId),
+            inArray(strategyTrades.status, ["unresolved", "pending_basket"]),
+          ))
+          .returning();
+        if (!row) throw new Error("Unresolved Kotak basket changed during finalization");
+        await tx.update(brokerErrorEvents)
+          .set({ reconciliationStatus: "resolved", actionTaken: item.actionTaken })
+          .where(eq(brokerErrorEvents.tradeId, item.tradeId));
+        finalized.push(row);
+      }
+      return finalized;
+    });
   }
 
   async updateStrategyTrade(id: string, trade: Partial<InsertStrategyTrade>): Promise<StrategyTrade | undefined> {
@@ -1169,6 +1228,7 @@ export class DatabaseStorage implements IStorage {
           eq(strategyTrades.planId, planId),
           lt(strategyTrades.createdAt, cutoff.toISOString()),
           ne(strategyTrades.status, "unresolved"),
+          ne(strategyTrades.status, "pending_basket"),
         ))
         .returning();
       return result.length;
@@ -1178,7 +1238,11 @@ export class DatabaseStorage implements IStorage {
 
   async deleteAllStrategyTradesByPlan(planId: string): Promise<number> {
     const result = await db.delete(strategyTrades)
-      .where(and(eq(strategyTrades.planId, planId), ne(strategyTrades.status, "unresolved")))
+      .where(and(
+        eq(strategyTrades.planId, planId),
+        ne(strategyTrades.status, "unresolved"),
+        ne(strategyTrades.status, "pending_basket"),
+      ))
       .returning();
     return result.length;
   }
@@ -1189,6 +1253,7 @@ export class DatabaseStorage implements IStorage {
       .where(and(
         lt(strategyTrades.createdAt, cutoff.toISOString()),
         ne(strategyTrades.status, "unresolved"),
+        ne(strategyTrades.status, "pending_basket"),
       ))
       .returning();
     return result.length;
@@ -1800,6 +1865,11 @@ export class DatabaseStorage implements IStorage {
     return row;
   }
 
+  async updateBrokerErrorEventsByTradeId(tradeId: string, patch: Partial<InsertBrokerErrorEvent>): Promise<void> {
+    await db.update(brokerErrorEvents).set(patch)
+      .where(eq(brokerErrorEvents.tradeId, tradeId));
+  }
+
   async updateBrokerErrorEvent(id: string, patch: Partial<InsertBrokerErrorEvent>): Promise<void> {
     await db.update(brokerErrorEvents).set(patch).where(eq(brokerErrorEvents.id, id));
   }
@@ -1810,7 +1880,13 @@ export class DatabaseStorage implements IStorage {
 
   async deleteBrokerErrorEventsOlderThan(days: number): Promise<number> {
     const result = await db.delete(brokerErrorEvents)
-      .where(lt(brokerErrorEvents.occurredAt, new Date(Date.now() - days * 86400_000))).returning({ id: brokerErrorEvents.id });
+      .where(and(
+        lt(brokerErrorEvents.occurredAt, new Date(Date.now() - days * 86400_000)),
+        or(
+          isNull(brokerErrorEvents.reconciliationStatus),
+          ne(brokerErrorEvents.reconciliationStatus, "unresolved"),
+        ),
+      )).returning({ id: brokerErrorEvents.id });
     return result.length;
   }
 

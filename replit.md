@@ -913,3 +913,27 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 3. Development startup showed all 20 seed patterns already present and both Current v3 HSI and SFeed authenticated. Health returned 200; unauthenticated rule/event API requests returned 401. No live test orders were submitted.
 4. Check General Settings → Error Routing for scope, priority, legacy-rule warning and event outcomes. A `close_failed` trade with `[error_routing:manual_review]` must not be retried automatically; it requires broker-side review, not a local force-close assumption.
 5. Production was not migrated or republished. Review the schema diff and rollback compatibility separately before publishing; never truncate existing rules. Official SDK/reference checks found only feed lifecycle/documentation changes, not order-error changes, at the saved upstream revision; the imported mirror was one commit behind.
+
+### [MILESTONE] Reconcile unknown Kotak entry orders safely — verified 2026-12-03
+
+**Task:** #357 — Reconcile Unknown Kotak Orders
+
+**What changed:** Accepted Current v3 entries whose outcome cannot be confirmed are now persisted as unresolved, with requested quantity kept separate from actual fills. The full basket remains blocked from further entries and trading automation until a read-only Kotak report check can establish every order's terminal state.
+
+**Key files:**
+- `lib/db/src/schema/schema.ts` and `artifacts/mentors-world/src/shared/schema.ts` — nullable requested quantity and partial uniqueness indexes for broker order IDs and unresolved signal legs.
+- `artifacts/api-server/src/storage.ts` — idempotent unresolved persistence, atomic basket finalization, and retention/clear protection.
+- `artifacts/api-server/src/kotak-order-reconciliation.ts` — documented envelope validation, exact order matching, lifecycle/fill classification, bounded report serialization, and mockable read-only basket reconciliation.
+- `artifacts/api-server/src/el-kotak-neo-v3.ts` — routes all Current v3 REST calls through the shared process queue and validates Order History responses.
+- `artifacts/api-server/src/te-kotak-neo-v3.ts` — holds unknown entry baskets and promotes only confirmed exposure after full reconciliation; HSI and Task #272 authentication behavior remain unchanged.
+- `artifacts/api-server/src/routes/broker-routes.ts` and `artifacts/mentors-world/src/components/broker-linking.tsx` — protected manual report recheck and an unresolved-orders panel with no Force Close action.
+- `artifacts/api-server/tests/kotak-order-reconciliation.test.ts` — documented payload, fill outcomes, auth stop, basket holding/finalization, rate spacing, entry guard and clear preflight tests.
+
+**How it works:** Unknown order outcomes are not treated as rejections or open positions. Confirmed prior legs are held as unresolved, so TSL, square-off, new entries, retry and rollback do not act on a partially known basket. Manual recheck performs only exact order-history and Trade Book reads; all basket rows are finalized together only after each submitted order is conclusive. Partial fills remain recorded as open exposure. Requests are serialized at 125 ms spacing within each API process.
+
+**Diagnostic — if this breaks, check:**
+1. Development schema verification found `requested_quantity`, both partial indexes, zero duplicate plan/order pairs, and 6 existing trade rows with 0 unresolved or pending-basket rows. Endpoint rows are `POST /quick/order/history` and `GET /quick/user/trades`; Production was not queried or changed.
+2. `pnpm --filter @workspace/api-server run test:kotak` passed 38 tests; `pnpm run test:regression-gates` passed; frontend typecheck and both configured builds passed. UI layout source tests passed; authenticated browser tests were skipped because no saved test session was available.
+3. The full API typecheck still reports 113 pre-existing `TS7030` errors in legacy route handlers; no diagnostics were reported in the new reconciliation, storage, execution-layer, or UI modules.
+4. The restarted Development API came up cleanly and authenticated Current v3 HSI/SFeed. No live order or Kotak reconciliation request was submitted. Production was not migrated or republished.
+5. The official Python SDK reference is saved privately at upstream commit `dcbaa64445a7d226c0411638ee1dfe6c2af27e03`; the user's mirror is at `346e4c64c17a49fce6f927a2dab2bcba2d0f5e93` (three commits behind). The current upstream changes are feed lifecycle/protocol documentation and tests, not order-report APIs; no SDK code was copied into the TypeScript runtime.

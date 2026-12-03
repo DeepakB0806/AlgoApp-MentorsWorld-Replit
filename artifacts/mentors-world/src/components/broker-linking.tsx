@@ -213,6 +213,28 @@ function DailyPnlLogSheet({ plan, isOpen, onOpenChange }: { plan: StrategyPlan; 
     },
   });
 
+  const recheckKotakMutation = useMutation({
+    mutationFn: async (tradeId: string) => {
+      const res = await apiRequest("POST", `/api/strategy-trades/${plan.id}/${tradeId}/recheck-kotak`);
+      if (!res.ok) {
+        const err = await res.json();
+        throw new Error(err.error || "Kotak recheck failed");
+      }
+      return res.json() as Promise<{ status: "resolved" | "unresolved"; message: string }>;
+    },
+    onSuccess: (result) => {
+      queryClient.invalidateQueries({ queryKey: ["/api/strategy-trades", plan.id] });
+      toast({
+        title: result.status === "resolved" ? "Kotak outcome confirmed" : "Still unresolved",
+        description: result.message,
+        variant: result.status === "resolved" ? "default" : "destructive",
+      });
+    },
+    onError: (err: Error) => {
+      toast({ title: "Kotak recheck failed", description: err.message, variant: "destructive" });
+    },
+  });
+
   const entries = [...rawEntries].sort((a, b) => (b.date || "").localeCompare(a.date || ""));
 
   const planName = plan.name || `Plan #${plan.id}`;
@@ -403,6 +425,57 @@ function DailyPnlLogSheet({ plan, isOpen, onOpenChange }: { plan: StrategyPlan; 
               </div>
             )}
           </div>
+
+          {(() => {
+            const unresolvedTrades = trades.filter((t) => t.status === "unresolved" || t.status === "pending_basket");
+            if (unresolvedTrades.length === 0) return null;
+            return (
+              <div data-testid={`section-unresolved-kotak-${plan.id}`} className="rounded-md border border-amber-500/40 bg-amber-500/5 p-3">
+                <div className="mb-2 flex flex-wrap items-center gap-2">
+                  <AlertTriangle className="h-4 w-4 text-amber-500" />
+                  <p className="text-xs font-semibold uppercase tracking-wide text-amber-500">
+                    Kotak orders needing verification ({unresolvedTrades.length})
+                  </p>
+                </div>
+                <p className="mb-3 text-xs text-muted-foreground">
+                  These orders may have filled. New entries are paused for this plan until Kotak confirms their outcomes. Recheck only reads Kotak reports; it does not place, cancel, or close orders.
+                </p>
+                <div className="space-y-2">
+                  {unresolvedTrades.map((t) => (
+                    <div key={t.id} data-testid={`row-unresolved-kotak-${t.id}`} className="rounded border bg-background/60 p-3">
+                      <div className="grid grid-cols-1 gap-x-4 gap-y-2 text-xs sm:grid-cols-2 xl:grid-cols-3">
+                        <div><span className="text-muted-foreground">Symbol · side</span><div className="mt-0.5 font-medium">{t.tradingSymbol} · {t.action}</div></div>
+                        <div><span className="text-muted-foreground">Order ID</span><div className="mt-0.5 break-all font-mono">{t.orderId || "Kotak did not return one"}</div></div>
+                        <div><span className="text-muted-foreground">Requested quantity</span><div className="mt-0.5 font-mono">{t.requestedQuantity ?? "Unknown"}</div></div>
+                        <div><span className="text-muted-foreground">Confirmed fill so far</span><div className="mt-0.5 font-mono">{Number(t.quantity || 0) > 0 && Number(t.price || 0) > 0 ? `${t.quantity} @ ₹${Number(t.price).toFixed(2)}` : "Not confirmed"}</div></div>
+                        <div><span className="text-muted-foreground">Recorded at</span><div className="mt-0.5">{t.createdAt ? new Date(t.createdAt).toLocaleString() : "—"}</div></div>
+                        <div className="min-w-0"><span className="text-muted-foreground">Reason</span><div className="mt-0.5 break-words">{t.rejectedReason || "Kotak outcome could not be confirmed"}</div></div>
+                      </div>
+                      <div className="mt-3 flex justify-end">
+                        {t.orderId && Number(t.requestedQuantity) > 0 ? (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            data-testid={`button-recheck-kotak-${t.id}`}
+                            onClick={() => recheckKotakMutation.mutate(t.id)}
+                            disabled={recheckKotakMutation.isPending}
+                          >
+                            {recheckKotakMutation.isPending && recheckKotakMutation.variables === t.id
+                              ? <><Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />Rechecking…</>
+                              : "Recheck with Kotak"}
+                          </Button>
+                        ) : (
+                          <span className="text-xs font-medium text-amber-600">
+                            Manual review required — order ID or requested quantity is unavailable
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })()}
 
           {(() => {
             const stuckTrades = trades.filter((t) => t.status === "close_failed");

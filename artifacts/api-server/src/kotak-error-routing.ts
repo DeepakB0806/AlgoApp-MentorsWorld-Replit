@@ -7,6 +7,8 @@ export interface ErrorRouteContext {
   trade?: StrategyTrade;
   planId?: string;
   brokerConfigId?: string;
+  orderId?: string;
+  entryTradeId?: string;
   now: string;
   exitAction?: string;
   failure?: KotakFailure;
@@ -46,9 +48,11 @@ export async function routeBrokerFailure(storage: IStorage, message: string, con
   }
   const audit = {
     brokerConfigId: context.brokerConfigId ?? null, planId: context.planId ?? null,
-    tradeId: context.trade?.id ?? null, matchedRuleId,
-    actionTaken: !context.trade && action === "stop_retry_unresolved" ? "entry_rejected_existing_policy" : action,
-    reconciliationStatus: context.trade ? "unresolved" : "not_applicable",
+    tradeId: context.trade?.id ?? context.entryTradeId ?? null,
+    orderId: context.orderId ?? null,
+    matchedRuleId,
+    actionTaken: !context.trade && !context.entryTradeId && action === "stop_retry_unresolved" ? "entry_rejected_existing_policy" : action,
+    reconciliationStatus: context.trade || context.entryTradeId ? "unresolved" : "not_applicable",
   };
   try {
     if (eventId) await storage.updateBrokerErrorEvent(eventId, audit);

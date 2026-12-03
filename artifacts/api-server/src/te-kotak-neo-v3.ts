@@ -36,8 +36,15 @@ import { subscribe as subscribeMarketData } from "./md-kotak-neo-v3";
 import { registerNewTrail } from "./tsl-kotak-neo-v3";
 import { getNativeFeedStatus } from "./kotak-native-feed";
 import { routeBrokerFailure, type ErrorRouteContext } from "./kotak-error-routing";
-import type { KotakFailure } from "./kotak-error-policy";
-import { reconcileKotakOrderHistory } from "./kotak-order-reconciliation";
+import { safeErrorMessage, type KotakFailure } from "./kotak-error-policy";
+import {
+  isKotakAuthFailure,
+  persistUnknownKotakBasket,
+  recheckKotakBasketWithReports,
+  reconcileKotakOrderHistory,
+  shouldBlockKotakEntry,
+  type KotakBasketRecheckResult,
+} from "./kotak-order-reconciliation";
 
 // ⚠️ SPECIAL INSTRUCTION: NO AI OR DEVELOPER IS PERMITTED TO UNLOCK, MODIFY, OR TAMPER WITH ANY 🔒 LOCKED BLOCK WITHOUT EXPLICIT, PRIOR AUTHORIZATION FROM THE USER.
 // ⚠️ CODING RULE: Any task that requires modifying a 🔒 LOCKED BLOCK MUST (a) explicitly name the locked block in the task description, and (b) obtain the user's written permission before the block is opened. No exceptions.
@@ -64,7 +71,7 @@ async function getFillPrice(
   orderId: string,
   _fallback: number,
   requestedQuantity?: number,
-): Promise<{ fillPrice: number; status: string; reason: string; filledQty: number }> {
+): Promise<{ fillPrice: number; status: string; reason: string; filledQty: number; failure?: KotakFailure }> {
   // ── Step 1: Await HSI order-confirmation (primary path) ────────────────────
   // Build #268: race both confirm and reject callbacks so an RMS rejection
   // resolves immediately instead of waiting the full 10s timeout.
@@ -90,8 +97,9 @@ async function getFillPrice(
 
   // Build #268: HSI rejection resolves immediately — skip REST, return REJECTED status.
   if (hsiResult?.rejected) {
-    console.warn(`[TE] Order ${orderId.slice(0, 8)} REJECTED via HSI: ${hsiResult.rejReason}`);
-    return { fillPrice: 0, status: "REJECTED", reason: hsiResult.rejReason || "", filledQty: 0 };
+    const reason = safeErrorMessage(hsiResult.rejReason || "");
+    console.warn(`[TE] Order ${orderId.slice(0, 8)} REJECTED via HSI: ${reason}`);
+    return { fillPrice: 0, status: "REJECTED", reason, filledQty: 0 };
   }
 
   if (hsiResult && hsiResult.avgPrc > 0) {
@@ -103,6 +111,7 @@ async function getFillPrice(
   console.warn(`[TE] WARN: HSI fill confirmation timeout for ${orderId.slice(0, 8)} — falling back to REST getOrderHistory`);
   // Build #272: hoisted above try/catch so it's visible in the UNCONFIRMED check after the catch block
   let restAuthError: string | null = null;
+  let lastFailure: KotakFailure | undefined;
   try {
     // Build #260: retry count and delay driven by app_settings (configurable from Settings UI)
     const retryCountRaw = await storage.getSetting("fill_price_rest_retry_count");
@@ -124,12 +133,10 @@ async function getFillPrice(
       if (!histResult.success || !Array.isArray(histResult.data) || histResult.data.length === 0) {
         // Build #272: detect session/auth errors — no point retrying if the session is expired
         if (!histResult.success) {
+          lastFailure = histResult.failure;
           const errorMessage = histResult.error || histResult.failure?.errorMessage || "";
-          const errLower = errorMessage.toLowerCase();
-          const authFailure = [401, 403].includes(histResult.failure?.httpStatus ?? 0)
-            || ["401", "403"].includes(histResult.failure?.kotakCode ?? "");
-          if (authFailure || errLower.includes("session") || errLower.includes("token") || errLower.includes("unauthorized") || errLower.includes("unauthenticated") || errLower.includes("authentication")) {
-            restAuthError = histResult.error || "session/auth error";
+          if (isKotakAuthFailure(histResult.failure, errorMessage)) {
+            restAuthError = safeErrorMessage(histResult.error || "session/auth error");
             console.warn(`[TE] REST fill lookup: session/auth error for ${orderId.slice(0, 8)} — skipping retries`);
             break;
           }
@@ -175,13 +182,14 @@ async function getFillPrice(
     if (lastSummary) {
       return {
         fillPrice: lastSummary.averagePrice,
-        status: "UNKNOWN",
+        status: lastSummary.status === "PARTIAL_TERMINAL" ? "PARTIAL_TERMINAL" : "UNKNOWN",
         reason: lastSummary.reason || "Order outcome remains unresolved",
         filledQty: lastSummary.filledQuantity,
+        failure: lastFailure,
       };
     }
   } catch (err: any) {
-    console.error(`[TE] REST order report lookup failed for ${orderId.slice(0, 8)}:`, err?.message || "request failed");
+    console.error(`[TE] REST order report lookup failed for ${orderId.slice(0, 8)}`);
   }
 
   // Build #272: session/auth error detected in REST — order was placed but fill is unconfirmed.
@@ -189,12 +197,12 @@ async function getFillPrice(
   // order as rejected. MTM monitor skips price=0 legs to prevent false SL/PT triggers.
   if (restAuthError !== null) {
     console.warn(`[TE] WARN: Order ${orderId.slice(0, 8)} placed but UNCONFIRMED — session/auth error: "${restAuthError}" — will write open with price=0 for manual review`);
-    return { fillPrice: 0, status: "UNCONFIRMED", reason: `fill_unconfirmed_session_error | ${restAuthError}`, filledQty: 0 };
+    return { fillPrice: 0, status: "UNCONFIRMED", reason: `fill_unconfirmed_session_error | ${restAuthError}`, filledQty: 0, failure: lastFailure };
   }
 
   // ── Step 3: Total failure — return 0, never ctx.price ─────────────────────
   console.warn(`[TE] WARN: Both HSI and REST fill lookup failed for ${orderId.slice(0, 8)} — storing 0 (MTM guard will skip this leg)`);
-  return { fillPrice: 0, status: "UNKNOWN", reason: "HSI timeout + REST failure", filledQty: 0 };
+  return { fillPrice: 0, status: "UNKNOWN", reason: "HSI timeout + REST failure", filledQty: 0, failure: lastFailure };
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -913,6 +921,28 @@ function resolveOrderParams(
 // 🔒 LOCKED BLOCK START — Invariant [5]: Order placement sequence, margin shortfall retry, and rollback state machine. Do not alter retry logic, delay handling, or rollback transitions.
 type BasketItem = { leg: PlanTradeLeg; blockType: string; legIndex: number };
 
+async function promoteKnownBasketLegs(
+  storage: IStorage,
+  planId: string,
+  trades: StrategyTrade[],
+  now: string,
+): Promise<StrategyTrade[]> {
+  const opened: StrategyTrade[] = [];
+  for (const trade of trades) {
+    const updated = trade.status === "open"
+      ? trade
+      : await storage.updateStrategyTrade(trade.id, { status: "open", updatedAt: now }) || trade;
+    opened.push(updated);
+    if (updated.trailingStep && updated.trailingStep > 0) registerNewTrail(updated);
+    subscribeMarketData(updated.tradingSymbol);
+  }
+  if (opened.length > 0) {
+    await storage.updateStrategyPlan(planId, { tradedStatus: "traded", updatedAt: now });
+    tradingCache.invalidateOpenTrades(planId);
+  }
+  return opened;
+}
+
 async function executeLegBasket(
   storage: IStorage, plan: StrategyPlan, brokerConfig: BrokerConfig, ctx: TradeContext,
   items: BasketItem[],
@@ -1002,21 +1032,29 @@ async function executeLegBasket(
         if (!orderResult.success) {
           orderFailure = orderResult.failure;
           orderStatus = "REJECTED";
-          orderReason = orderResult.error || "Unknown placeOrder error";
+          orderReason = safeErrorMessage(orderResult.error || "Unknown placeOrder error");
         } else {
           orderId = orderResult.data?.orderNo;
           productType = resolved.productCode;
           if (orderId) {
-            const statusObj = await getFillPrice(storage, brokerConfig, orderId, ctx.price);
+            const statusObj = await getFillPrice(storage, brokerConfig, orderId, ctx.price, resolved.quantity);
             fillPrice = statusObj.fillPrice;
             orderStatus = statusObj.status;
             orderReason = statusObj.reason;
+            orderFailure = statusObj.failure;
 
             // FIX 2: Persist partial fill data when broker fills less than ordered
-            if (statusObj.filledQty > 0 && statusObj.filledQty !== resolved.quantity) {
+            if (["UNKNOWN", "REJECTED", "CANCELLED"].includes(statusObj.status)) {
+              actualFilledQty = Math.max(0, statusObj.filledQty);
+            } else if (statusObj.filledQty > 0 && statusObj.filledQty !== resolved.quantity) {
               actualFilledQty = statusObj.filledQty;
               logPFL(plan, broker, ctx.data, "warn", `[WARN] Partial fill detected for ${resolved.tradingSymbol}: Ordered ${resolved.quantity}, Filled ${actualFilledQty}`);
             }
+          } else {
+            orderStatus = "UNKNOWN";
+            fillPrice = 0;
+            actualFilledQty = 0;
+            orderReason = "Kotak accepted the request but returned no order ID";
           }
         }
 
@@ -1051,20 +1089,83 @@ async function executeLegBasket(
         // Do NOT set attemptFailed — basket success path will promote this leg to "open".
       }
 
-      // Rejection handling with Enterprise State Machine Rollback
-      // Build #268: UNKNOWN means both HSI and REST failed (non-auth) — treat as rejection
-      // to prevent orphan open trades from appearing in square-off.
-      if (orderStatus === "REJECTED" || orderStatus === "CANCELLED" || orderStatus === "UNKNOWN") {
+      // Confirmed terminal failures remain non-open rows. UNKNOWN is handled
+      // separately after staging so it cannot trigger a rejection rollback.
+      if (orderStatus === "REJECTED" || orderStatus === "CANCELLED") {
         const lowerReason = orderReason.toLowerCase();
+        let terminalTrade: StrategyTrade | undefined;
+        if (orderId) {
+          const existingByOrderId = await storage.getTradeByOrderId(orderId);
+          if (existingByOrderId?.planId === plan.id && existingByOrderId.status === "unresolved") {
+            terminalTrade = await storage.updateUnresolvedStrategyTrade(existingByOrderId.id, {
+              status: orderStatus === "CANCELLED" ? "cancelled" : "rejected_order",
+              requestedQuantity: resolved.quantity,
+              quantity: 0,
+              price: 0,
+              ltp: 0,
+              rejectedReason: orderReason || null,
+              updatedAt: ctx.now,
+            });
+          } else {
+            terminalTrade = existingByOrderId?.planId === plan.id
+              ? existingByOrderId
+              : await storage.createStrategyTrade({
+                planId: plan.id,
+                orderId,
+                tradingSymbol: resolved.tradingSymbol,
+                exchange: ctx.exchange,
+                requestedQuantity: resolved.quantity,
+                quantity: 0,
+                price: 0,
+                action: (leg.action || "BUY").toUpperCase(),
+                blockType,
+                legIndex,
+                orderType: resolved.priceMode,
+                productType,
+                status: orderStatus === "CANCELLED" ? "cancelled" : "rejected_order",
+                pnl: 0,
+                ltp: 0,
+                executedAt: ctx.now,
+                createdAt: ctx.now,
+                updatedAt: ctx.now,
+                timeUnix: ctx.data.timeUnix || null,
+                ticker: ctx.data.indices || ctx.ticker,
+                indicator: ctx.data.indicator || null,
+                alert: ctx.data.alert || null,
+                localTime: ctx.data.localTime || null,
+                mode: ctx.data.mode || null,
+                modeDesc: ctx.data.modeDesc || null,
+                webhookDataId: ctx.data.id || undefined,
+                rejectedReason: orderReason || null,
+              });
+          }
+          attemptOrderIds.push(orderId);
+        }
 
         // ── Entry guard: check routing switchboard before margin step-down ──────
         const entryHandledAction = await handleBrokerError(storage, orderReason, {
-          planId: plan.id, now: ctx.now, brokerConfigId: brokerConfig.id, failure: orderFailure,
+          planId: plan.id,
+          now: ctx.now,
+          brokerConfigId: brokerConfig.id,
+          orderId,
+          entryTradeId: terminalTrade?.id,
+          failure: orderFailure,
         });
+        if (terminalTrade) {
+          try {
+            await storage.updateBrokerErrorEventsByTradeId(terminalTrade.id, {
+              reconciliationStatus: "resolved",
+              actionTaken: orderStatus === "CANCELLED" ? "confirmed_zero_fill_cancel" : "confirmed_zero_fill_reject",
+            });
+          } catch {
+            console.warn("[TE] Could not update the terminal-order audit event; broker state remains unchanged");
+          }
+        }
         if (entryHandledAction === "system_halt" || entryHandledAction === "cancel_plan") {
           finalError = orderReason;
-          attemptFailed = true;
-          break; // Abort basket instantly — skip margin step-down and rollback
+          const opened = await promoteKnownBasketLegs(storage, plan.id, landedLegs, ctx.now);
+          finalTrades.push(...opened);
+          return { trades: finalTrades, orderIds: attemptOrderIds, error: finalError };
         }
         // ── end entry guard ───────────────────────────────────────────────────
 
@@ -1150,7 +1251,8 @@ async function executeLegBasket(
           break;
         } else {
           finalError = `Order rejected: ${orderReason}`;
-          return { trades: [], orderIds: [], error: finalError };
+          const opened = await promoteKnownBasketLegs(storage, plan.id, landedLegs, ctx.now);
+          return { trades: opened, orderIds: attemptOrderIds, error: finalError };
         }
       }
 
@@ -1187,10 +1289,13 @@ async function executeLegBasket(
         ?? (ctx.blockConfig as any)?.trailingStep
         ?? resolvedTrailingStep;
       const stagedTrade = {
-        planId: plan.id, orderId: orderId || `${broker.toUpperCase()}-${Date.now()}-L${legIndex}`,
-        tradingSymbol: resolved.tradingSymbol, exchange: ctx.exchange, quantity: actualFilledQty,
+        planId: plan.id, orderId: orderId || null,
+        tradingSymbol: resolved.tradingSymbol, exchange: ctx.exchange,
+        quantity: actualFilledQty, requestedQuantity: resolved.quantity,
         price: fillPrice, action: (leg.action || "BUY").toUpperCase(), blockType, legIndex,
-        orderType: resolved.priceMode, productType, status: "pending_basket", pnl: 0, ltp: fillPrice,
+        orderType: resolved.priceMode, productType,
+        status: orderStatus === "UNKNOWN" ? "unresolved" : orderStatus === "PARTIAL_TERMINAL" ? "open" : "pending_basket",
+        pnl: 0, ltp: fillPrice,
         executedAt: ctx.now, createdAt: ctx.now, updatedAt: ctx.now,
         timeUnix: ctx.data.timeUnix || null, ticker: ctx.data.indices || ctx.ticker,
         indicator: ctx.data.indicator || null, alert: ctx.data.alert || null,
@@ -1211,9 +1316,73 @@ async function executeLegBasket(
         } : {}),
       };
 
-      const savedTrade = await storage.createStrategyTrade(stagedTrade as any);
+      const previouslyLanded = [...landedLegs];
+      let unresolvedBasket: StrategyTrade[] | null = null;
+      let savedTrade: StrategyTrade;
+      if (orderStatus === "UNKNOWN") {
+        unresolvedBasket = await persistUnknownKotakBasket(
+          storage,
+          stagedTrade as any,
+          previouslyLanded,
+          ctx.now,
+        );
+        savedTrade = unresolvedBasket[unresolvedBasket.length - 1];
+      } else {
+        savedTrade = await storage.createStrategyTrade(stagedTrade as any);
+      }
       landedLegs.push(savedTrade);
       if (orderId) attemptOrderIds.push(orderId);
+
+      if (orderStatus === "UNKNOWN") {
+        const failure: KotakFailure = orderFailure ?? {
+          operation: orderId ? "order_history" : "place_order",
+          source: "rest",
+          httpStatus: null,
+          kotakCode: null,
+          kotakStatus: null,
+          errorMessage: orderReason || "Kotak order outcome could not be confirmed",
+        };
+        await handleBrokerError(storage, orderReason || "Kotak order outcome could not be confirmed", {
+          planId: plan.id,
+          now: ctx.now,
+          brokerConfigId: brokerConfig.id,
+          orderId,
+          entryTradeId: savedTrade.id,
+          failure,
+        });
+        const message = "Kotak entry outcome is unresolved. No remaining basket legs were sent; recheck with Kotak before another entry.";
+        logPFL(plan, broker, ctx.data, "error", `[UNRESOLVED] ${orderId || "order ID unavailable"} → ${resolved.tradingSymbol} | requested ${resolved.quantity}, confirmed fill ${actualFilledQty}`);
+        return {
+          trades: unresolvedBasket || [savedTrade],
+          orderIds: attemptOrderIds,
+          error: message,
+        };
+      }
+
+      if (orderStatus === "PARTIAL_TERMINAL") {
+        try {
+          await storage.createBrokerErrorEvent({
+            brokerConfigId: brokerConfig.id,
+            planId: plan.id,
+            tradeId: savedTrade.id,
+            orderId: orderId || null,
+            operation: "order_history",
+            source: "rest",
+            httpStatus: null,
+            kotakCode: null,
+            kotakStatus: "Ok",
+            errorMessage: "Kotak reports a terminal order with a confirmed partial fill",
+            actionTaken: "confirmed_partial_terminal_fill",
+            reconciliationStatus: "resolved",
+          });
+        } catch {
+          console.warn("[TE] Could not persist the partial-fill audit event; confirmed position is still being opened");
+        }
+        const opened = await promoteKnownBasketLegs(storage, plan.id, [...previouslyLanded, savedTrade], ctx.now);
+        const message = `Kotak order remainder is terminal; ${actualFilledQty}/${resolved.quantity} filled and retained as open exposure.`;
+        logPFL(plan, broker, ctx.data, "warn", `[PARTIAL TERMINAL] ${orderId || "N/A"} → ${resolved.tradingSymbol} | filled ${actualFilledQty}/${resolved.quantity}`);
+        return { trades: opened, orderIds: attemptOrderIds, error: message };
+      }
     }
 
     if (!attemptFailed) {
@@ -1288,6 +1457,16 @@ async function executeBuySignal(
   storage: IStorage, plan: StrategyPlan, brokerConfig: BrokerConfig, ctx: TradeContext,
 ): Promise<TradeResult> {
   const broker = brokerConfig.brokerName;
+  if (broker === "kotak_neo") {
+    const unresolved = await storage.getUnresolvedTradesByPlan(plan.id);
+    if (shouldBlockKotakEntry(broker, ctx.signalContext?.resolvedAction, unresolved.length)) {
+      return {
+        success: false, action: "error", broker, planId: plan.id,
+        message: `${unresolved.length} Kotak order outcome(s) remain unresolved. No new entry was sent; recheck with Kotak first.`,
+        executionTimeMs: Date.now() - ctx.startTime,
+      };
+    }
+  }
 
   // 1. Prevent duplicate entries for THIS exact directional block
   const existingOpen = ctx.openTrades.find((t) => t.blockType === ctx.resolvedBlockType);
@@ -1366,6 +1545,16 @@ async function executeSellSignal(
   storage: IStorage, plan: StrategyPlan, brokerConfig: BrokerConfig, ctx: TradeContext,
 ): Promise<TradeResult> {
   const broker = brokerConfig.brokerName;
+  if (broker === "kotak_neo") {
+    const unresolved = await storage.getUnresolvedTradesByPlan(plan.id);
+    if (shouldBlockKotakEntry(broker, ctx.signalContext?.resolvedAction, unresolved.length)) {
+      return {
+        success: false, action: "error", broker, planId: plan.id,
+        message: `${unresolved.length} Kotak order outcome(s) remain unresolved. No new entry was sent; recheck with Kotak first.`,
+        executionTimeMs: Date.now() - ctx.startTime,
+      };
+    }
+  }
   let closePnl = 0;
 
   // 🔒 LOCKED BLOCK START — Invariant [3]: allToClose = ctx.resolvedBlockType ONLY. Never extend filter to neutralLegs — neutral is preserved on EXIT signals.
@@ -1470,10 +1659,27 @@ async function handleBrokerError(
       planId: context.planId, planName: "N/A", signalType: "N/A",
       alert: "N/A", resolvedAction: "N/A", blockType: "N/A",
       actionTaken: action ?? "retry_or_review", broker: "kotak_neo",
-      message: `Broker error: ${action ?? "no terminal action"}; ${context.trade ? "exit unresolved, not marked closed" : "entry rejected"}`,
+      message: `Broker error: ${action ?? "no terminal action"}; ${context.trade ? "exit unresolved, not marked closed" : context.entryTradeId ? "entry unresolved, not resubmitted" : "entry rejected"}`,
     });
   }
   return action;
+}
+
+export async function recheckKotakUnresolvedBasket(
+  storage: IStorage,
+  planId: string,
+  triggerTradeId: string,
+  brokerConfig: BrokerConfig,
+): Promise<KotakBasketRecheckResult> {
+  const result = await recheckKotakBasketWithReports(storage, planId, triggerTradeId, {
+    getOrderHistory: (orderId) => EL.getOrderHistory(brokerConfig, orderId),
+    getTradeBook: () => EL.getTradeBook(brokerConfig),
+  });
+  if (result.status === "resolved") {
+    const opened = result.trades.filter((trade) => trade.status === "open");
+    await promoteKnownBasketLegs(storage, planId, opened, new Date().toISOString());
+  }
+  return result;
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════

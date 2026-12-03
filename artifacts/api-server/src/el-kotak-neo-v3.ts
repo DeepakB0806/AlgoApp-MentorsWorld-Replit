@@ -355,7 +355,7 @@ class ExecutionLayer {
       },
     };
 
-    return fetch(RELAY_URL, relayOptions);
+    return withKotakApiRequest(() => fetch(RELAY_URL, relayOptions));
   }
 
   // ─── Request Execution ──────────────────────────────────────────────────
@@ -380,7 +380,7 @@ class ExecutionLayer {
       }
     }
 
-    const response = await withKotakApiRequest(() => this.executeRelayFetch(url, fetchOptions));
+    const response = await this.executeRelayFetch(url, fetchOptions);
     // User-authorized #361: additive metadata only; preserve sole relay dispatch.
     if (responseInfo) responseInfo.httpStatus = response.status;
     return response.json();
