@@ -807,7 +807,7 @@ export type InstrumentConfig = typeof instrumentConfigs.$inferSelect;
 // ====== ERROR ROUTING ======
 export const errorRouting = pgTable("error_routing", {
   id: serial("id").primaryKey(),
-  errorPattern: text("error_pattern").unique(),
+  errorPattern: text("error_pattern").notNull().unique(),
   actionType: text("action_type").notNull().default("stop_retry_unresolved"),
   isActive: boolean("is_active").notNull().default(true),
   description: text("description"),
