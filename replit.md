@@ -43,6 +43,7 @@ An automated algorithmic trading platform integrating with Kotak Neo broker API.
 
 - Before creating or proposing any project task, read and apply `.agents/skills/database-first-task-planning/SKILL.md`.
 - Each task proposal must identify existing database fields/tables, state any new schema work explicitly, and include migration plus verification scope when persistence changes. If no schema change is needed, say why.
+- Before proposing any broker-related task, also complete the skill's **Broker-reference preflight** and include its timestamped source audit in the task description. This applies to Kotak Neo, Binance, and future brokers.
 - This task-framing check complements (and does not replace) `.agents/skills/pre-build-checklist/SKILL.md`, which remains required before implementation.
 
 ## Product
@@ -79,6 +80,7 @@ The platform is designed to scale to multiple brokers without changing the core 
 
 - Whenever framing or implementing a Kotak Broker API task, check the current public upstream repository `https://github.com/Kotak-Neo/kotak-neo-python`, the user's imported mirror `https://github.com/DeepakB0806/kotak_neo_api_v3`, and the relevant official Kotak API documentation without waiting for the user to remind you.
 - Compare the official repository head with the saved reference report; compare the user's mirror head with the official head and note any divergence and task-relevant changes.
+- Record the exact source-check time in `Asia/Kolkata` and the document versions/repository commit hashes in the broker-related task proposal, following the Broker-reference preflight above.
 - Treat the Python SDK as reference material only. Do not copy SDK code into the TypeScript trading runtime or change live trading behavior automatically; validate wire-protocol changes against Kotak's official documentation and the existing TypeScript architecture.
 - Keep the SDK archive and reference reports private; never publish or deploy the SDK or its checker as an application or scheduled service.
 - Refresh the saved SDK reference on demand while framing or completing a Kotak task with `pnpm --filter @workspace/scripts run kotak-sdk:sync` when a newer upstream commit is found. Update AlgoApp only through task-specific, reviewed changes.
@@ -937,3 +939,21 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 3. The full API typecheck still reports 113 pre-existing `TS7030` errors in legacy route handlers; no diagnostics were reported in the new reconciliation, storage, execution-layer, or UI modules.
 4. The restarted Development API came up cleanly and authenticated Current v3 HSI/SFeed. No live order or Kotak reconciliation request was submitted. Production was not migrated or republished.
 5. The official Python SDK reference is saved privately at upstream commit `dcbaa64445a7d226c0411638ee1dfe6c2af27e03`; the user's mirror is at `346e4c64c17a49fce6f927a2dab2bcba2d0f5e93` (three commits behind). The current upstream changes are feed lifecycle/protocol documentation and tests, not order-report APIs; no SDK code was copied into the TypeScript runtime.
+
+### [MILESTONE] Require timestamped broker-source reviews before task proposals — verified 2026-12-03
+
+**Task:** #369 — Verify broker sources before task creation
+
+**What changed:** Extended the database-first task-planning gate with a broker-reference audit that must run before proposing tasks involving broker behavior. Broker task proposals must now record the exact Asia/Kolkata check time, stored and current official documentation, relevant repository commits and mirrors, task-specific findings, and any source gaps or conflicts.
+
+**Key files:**
+- `.agents/skills/database-first-task-planning/SKILL.md` — added the broker-reference checklist and required audit template.
+- `replit.md` — made the audit mandatory for Kotak Neo, Binance, and future broker task proposals; retained Kotak’s reference-only SDK policy.
+- `.agents/skills/sop-bop/SKILL.md` — requires the source audit before proposing or starting broker onboarding.
+
+**How it works:** The broker audit supplements Task #362 rather than replacing its schema, migration, and verification audit. It first identifies stored references, then requires a current first-party documentation check and a relevant official repository check where one exists. Kotak additionally requires comparing its official upstream repository with the user's mirror. It records unavailable sources honestly and does not authorize SDK code to be copied into the TypeScript trading runtime.
+
+**Diagnostic — if this breaks, check:**
+1. Before proposing a broker task, read `.agents/skills/database-first-task-planning/SKILL.md`; confirm both the schema audit line and the Broker Reference Audit section are present in the task description.
+2. The dry-run used timestamp `2026-12-03T19:46:16+05:30`. Kotak's stored documents were identified, but saved SDK revisions were labeled historical because no current repository head was checked in that documentation-only run. No local official Binance reference files were found, so its current docs and repository were explicitly left unverified for a future Binance task.
+3. `git diff --check` passed. This is an instruction/template change only: no application database fields, broker runtime, credentials, or live broker connections were changed. Follow-up drafts #370 and #371 cover optional automated completeness checks and a private source-revision history.

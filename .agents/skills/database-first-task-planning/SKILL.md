@@ -25,6 +25,34 @@ The MentorsWorld app is database-driven. Do not assume a field is new, persisted
 
    `Schema change: YES/NO; existing fields/tables: ...; new fields/tables: ...; migration and verification: ...`
 
+## Broker-reference preflight
+
+Apply this additional gate before proposing any task whose behavior, data, authentication, order handling, market feed, limits, or other requirements depend on a broker. It runs alongside—not instead of—the database audit above.
+
+1. Identify each affected broker and the exact API areas the task touches. Check stored broker documentation/reference files first and record their filenames, titles, version or update date where available, and whether they may be stale.
+2. Verify the relevant current first-party documentation at task-framing time. Use the official API docs for the affected behavior (for example authentication, order/report APIs, or market data); do not treat an SDK README or a third-party guide as authoritative broker policy.
+3. Check the official source/SDK repository when one exists and is relevant. Record its URL, branch, full commit hash, and latest commit time when available. Identify user mirrors and forks separately and compare their revisions to the official source. Do not assume every broker uses GitHub or publishes an SDK.
+4. For Kotak Neo, follow the project’s Kotak SDK reference policy in `replit.md`: review the stored Kotak documents, check the official Kotak Neo Python repository and the user's imported mirror, record their revisions and task-relevant differences, and keep SDK material reference-only. Refresh the private saved reference only as that policy directs; never publish it or apply its code automatically to the TypeScript runtime.
+5. Record the exact check time in ISO-8601 with the `Asia/Kolkata` offset (`+05:30`) in the proposed task description. Record available document versions/update dates and repository branch/full commit. If a source supplies no revision information, say so explicitly.
+6. Summarize only the requirements relevant to the proposed task. Call out disagreements between stored material, current official docs, official code, and user mirrors; do not silently choose a protocol interpretation. If a material conflict or missing source prevents a safe implementation plan, state the blocker and ask for clarification or make source verification the first task step.
+7. If a current source cannot be accessed, record the attempted source and the timestamp, label the check as unavailable, and do not claim that the source is current. Never substitute an old stored snapshot for a current check without identifying it as historical.
+
+Include this section in every broker-related task proposal:
+
+```text
+## Broker Reference Audit
+- Checked at (Asia/Kolkata): YYYY-MM-DDTHH:mm:ss+05:30
+- Broker(s) and API area(s):
+- Stored official documents reviewed (filename, title, version/update date):
+- Current official documentation (title, version/update date, link):
+- Official repository/SDK (URL, branch, full commit, latest commit time; or not available):
+- User mirror/fork comparison (URL, branch, full commit, relevant differences; or none):
+- Task-relevant requirements and how they affect scope:
+- Conflicts, unavailable sources, and unresolved questions:
+```
+
+For a non-broker task, this audit is not required. The timestamp records when the source check was performed, not the publication date of the document.
+
 ## Task quality check
 
 Before proposing, confirm that the task's first implementation step is the schema change whenever persistence is new or changed, and that its acceptance criteria verify both the database state and the requested user-visible behavior. If the existing schema or runtime database state is unclear, investigate before proposing instead of leaving the question implicit.

@@ -8,6 +8,11 @@ description: Standard Operating Process for Broker Onboarding (SOP-BOP). Follow 
 ## Core Principle
 **Broker is the boss.** Every field the broker API exposes must be fully analyzed, mapped, and accounted for. The platform orients to the broker's structure — not the other way around. Zero tolerance for unmapped fields before building the Translation Layer.
 
+## Before Starting Broker Onboarding
+Before proposing or beginning an onboarding task, complete both:
+- The database-first task-planning flow in `.agents/skills/database-first-task-planning/SKILL.md`.
+- Its Broker-reference preflight, using current first-party documentation and the official SDK/source repository when one exists. Include the timestamped source audit in the task proposal.
+
 ## The 8-Step Process
 
 ### Step 1: Broker SDK Adding
