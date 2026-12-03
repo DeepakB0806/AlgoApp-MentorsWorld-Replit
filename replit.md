@@ -1001,3 +1001,20 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 1. Run `pnpm --filter @workspace/scripts run typecheck` and `pnpm --filter @workspace/scripts run test:broker-audit`.
 2. Run `pnpm run test:regression-gates`; confirm it reports the broker audit workflow and stops with the test's nonzero exit code when that check fails.
 3. `pnpm --filter @workspace/scripts run broker-audit:search -- "Kotak"` should report that no history file exists until the first audit is recorded; malformed lines must be reported by line number without changing the file.
+
+### [MILESTONE] Align HSI and SFeed health headers — verified 2026-12-03
+
+**Task:** #378 — Align Broker Health Card Headers
+
+**What changed:** Matched the collapsed HSI and SFeed health-card headers to a compact, responsive layout based on HSI. SFeed now shows each saved profile's connection summary in the same header treatment, with status colors reflecting the existing health state and an accessible group label.
+
+**Key files:**
+- `artifacts/mentors-world/src/pages/broker-api.tsx` — aligned collapsed header structure, wrapping, profile summaries, and status styling without changing the existing data sources or expanded diagnostics.
+- `artifacts/mentors-world/tests/layout-regressions.test.mjs` — added responsive source-contract checks for both card headers and SFeed per-profile summaries.
+
+**How it works:** Both header rows use the same shrinkable title block and wrapping status/chevron region. SFeed keeps its per-profile labels, so authentication, subscriptions, and tick freshness remain distinct; no database, API, feed, or trading logic changed.
+
+**Diagnostic — if this breaks, check:**
+1. Run `pnpm --filter @workspace/mentors-world run typecheck`, `pnpm --filter @workspace/mentors-world run test:ui-layout`, `pnpm run test:regression-gates`, and `PORT=5173 BASE_PATH=/ pnpm --filter @workspace/mentors-world run build`.
+2. Source-level responsive tests passed. Authenticated browser tests were skipped because no saved test session was configured; preview screenshots showed the sign-in page, so the signed-in card rendering was not visually verified in-browser.
+3. Confirm the expanded HSI and SFeed diagnostics still use their existing status endpoints and that no API, database, or broker runtime files changed.

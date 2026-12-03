@@ -2510,18 +2510,18 @@ function VersionedGatewayStatusCard({
         onClick={() => setExpanded(value => !value)}
         data-testid={`button-toggle-${gateway}-status`}
       >
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-1 items-center gap-3">
             <div className="h-9 w-9 rounded-full bg-primary/10 flex items-center justify-center shrink-0">
               {isHsi ? <Radio className="h-4 w-4 text-primary" /> : <Activity className="h-4 w-4 text-primary" />}
             </div>
-            <div>
+            <div className="min-w-0">
               <CardTitle className="text-base">{title}</CardTitle>
               <CardDescription className="text-xs">{description}</CardDescription>
             </div>
           </div>
-          <div className="flex items-center gap-2">
-            <span className="text-[11px] hidden sm:inline">
+          <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-x-2 gap-y-1">
+            <span className="flex min-w-0 max-w-full flex-wrap items-center justify-end gap-x-1 text-right text-[11px]">
               {isLoading ? (
                 <span className="text-muted-foreground">Checking…</span>
               ) : (
@@ -2658,12 +2658,6 @@ function SFeedHealthCard() {
     : feeds.length > 0
     ? feeds.every(feed => feed.lifecycle === "not_configured") ? "Not configured" : "Not connected"
     : "No SFeed configuration";
-  const summaryClass = allHealthy
-    ? "border-green-500/30 bg-green-500/10 text-green-700 dark:text-green-400"
-    : anyConnected
-    ? "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400"
-    : "border-border bg-muted text-muted-foreground";
-
   function heartbeatLabel(status: SFeedHeartbeatStatus): string {
     switch (status) {
       case "healthy": return "Healthy";
@@ -2707,6 +2701,14 @@ function SFeedHealthCard() {
     return "bg-red-500/15 text-red-700 dark:text-red-400 border-red-500/30";
   }
 
+  function connectionTextClass(feed: SFeedStatus): string {
+    const statusClass = connectionClass(feed);
+    if (statusClass.includes("green-500")) return "text-green-600 dark:text-green-400";
+    if (statusClass.includes("amber-500")) return "text-amber-600 dark:text-amber-400";
+    if (statusClass.includes("red-500")) return "text-red-600 dark:text-red-400";
+    return "text-muted-foreground";
+  }
+
   function feedExact(iso: string | null): string {
     return iso ? formatGatewayExact(iso) : "—";
   }
@@ -2719,35 +2721,42 @@ function SFeedHealthCard() {
         data-testid="button-toggle-sfeed-status"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-3">
+          <div className="flex min-w-0 flex-1 items-center gap-3">
             <div className="h-9 w-9 rounded-full bg-primary/10 flex items-center justify-center shrink-0">
               <Activity className="h-4 w-4 text-primary" />
             </div>
-            <div>
-            <CardTitle className="flex items-center gap-2 text-base">
-              Kotak Neo SFeed Connection Health
-            </CardTitle>
-            <CardDescription className="text-xs">
-              Native market-data WebSocket · heartbeat confirms transport only, not live market ticks
-            </CardDescription>
+            <div className="min-w-0">
+              <CardTitle className="flex items-center gap-2 text-base">
+                Kotak Neo SFeed Connection Health
+              </CardTitle>
+              <CardDescription className="text-xs">
+                Native market-data WebSocket · heartbeat confirms transport only, not live market ticks
+              </CardDescription>
             </div>
           </div>
-          <div className="flex flex-wrap min-w-0 items-center gap-2">
-            {!isLoading && !isError && feeds.length > 0 && (
-              <span className="text-[11px] hidden sm:inline break-words [overflow-wrap:anywhere]">
+          <div
+            className="ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end gap-x-2 gap-y-1 text-[11px]"
+            role="group"
+            aria-label={summary}
+          >
+            {isLoading || isError || feeds.length === 0 ? (
+              <span className="text-muted-foreground" data-testid="text-sfeed-summary">
+                {summary}
+              </span>
+            ) : (
+              <span className="flex min-w-0 max-w-full flex-wrap items-center justify-end gap-x-1 text-right">
                 {feeds.map((feed, index) => (
-                  <span key={feed.brokerConfigId}>
+                  <span
+                    key={feed.brokerConfigId}
+                    className={`min-w-0 break-words [overflow-wrap:anywhere] ${connectionTextClass(feed)}`}
+                    data-testid={`text-sfeed-${feed.brokerConfigId}-summary`}
+                  >
                     {index > 0 && <span className="text-muted-foreground"> · </span>}
-                    <span className={connectionClass(feed).includes("green-500") ? "text-green-600 dark:text-green-400" : "text-muted-foreground"}>
-                      {feed.brokerProfileName || "Unnamed Kotak profile"} {connectionLabel(feed)}
-                    </span>
+                    {feed.brokerProfileName || "Unnamed Kotak profile"} {connectionLabel(feed)}
                   </span>
                 ))}
               </span>
             )}
-            <Badge variant="outline" className={summaryClass} data-testid="badge-sfeed-summary">
-              {summary}
-            </Badge>
             {expanded ? <ChevronDown className="h-4 w-4 text-muted-foreground" /> : <ChevronRight className="h-4 w-4 text-muted-foreground" />}
           </div>
         </div>

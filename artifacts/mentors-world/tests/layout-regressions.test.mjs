@@ -179,6 +179,32 @@ test("SFeed headings and compact summaries identify saved profiles rather than A
   assert.match(card, /feeds\.length === 0/);
 });
 
+test("HSI and SFeed collapsed health headers share a compact responsive layout", async () => {
+  const source = await readSource("pages/broker-api.tsx");
+  const hsiStart = source.indexOf("function VersionedGatewayStatusCard(");
+  const sfeedStart = source.indexOf("function SFeedHealthCard()");
+  const sfeedEnd = source.indexOf("\nfunction ", sfeedStart + 1);
+  assert.notEqual(hsiStart, -1);
+  assert.notEqual(sfeedStart, -1);
+  assert.notEqual(sfeedEnd, -1);
+
+  const hsiHeader = source.slice(hsiStart, source.indexOf("\ntype SFeedHeartbeatStatus", hsiStart));
+  const sfeedCard = source.slice(sfeedStart, sfeedEnd);
+  const sfeedHeader = sfeedCard.slice(0, sfeedCard.indexOf("{expanded && <CardContent"));
+
+  for (const [name, header] of [["HSI", hsiHeader], ["SFeed", sfeedHeader]]) {
+    assert.match(header, /flex flex-wrap items-center justify-between gap-2/, `${name} header must wrap on narrow screens`);
+    assert.match(header, /flex min-w-0 flex-1 items-center gap-3/, `${name} title block must be allowed to shrink`);
+    assert.match(header, /ml-auto flex min-w-0 max-w-full flex-wrap items-center justify-end/, `${name} status and chevron must share a responsive row`);
+  }
+
+  assert.match(sfeedHeader, /feeds\.map\(\(feed, index\)/);
+  assert.match(sfeedHeader, /connectionLabel\(feed\)/);
+  assert.match(sfeedHeader, /data-testid=\{`text-sfeed-\$\{feed\.brokerConfigId\}-summary`\}/);
+  assert.match(sfeedHeader, /aria-label=\{summary\}/);
+  assert.doesNotMatch(sfeedHeader, /<Badge[^>]+data-testid="badge-sfeed-summary"/);
+});
+
 test("Scrip Master download uses the safe saved-credential flag", async () => {
   const source = await readSource("pages/broker-api.tsx");
   const cardStart = source.indexOf("function ScripMasterCard(");
