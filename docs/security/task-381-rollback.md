@@ -1,0 +1,99 @@
+# Task #381: authentication rollback procedure
+
+## Purpose and status
+
+User-requested recovery requirement for **Secure Team and SuperAdmin 2FA**.
+Protect access for the designated SuperAdmin and other users if the new 2FA
+behavior fails. This is a recovery plan, not an authentication bypass.
+
+Before implementation began, the workspace was clean and the following code
+baseline was recorded:
+
+- Commit: `fe8fce9997f7dee6a2063b5c06ce5578abb77c18`
+- Git tag: `task-381-pre-mfa-baseline`
+- Baseline subject: `Refactor broker API page and add archived profiles component`
+- At baseline creation: no Task #381 runtime code, schema, or enrollment-data
+  changes had been made.
+
+The tag identifies code only. It is **not** a database snapshot, an Agent
+checkpoint ID, or a saved Production deployment. No database restore or
+application rollback has been performed.
+
+## Before schema or enrollment-data changes
+
+1. Identify the Agent checkpoint corresponding to this clean pre-change state
+   and record it in the implementation handover. A Git commit cannot substitute
+   for a Development database recovery point.
+2. If no suitable Agent checkpoint can be identified, stop before rewriting
+   existing enrollment data. Do not create database copies, backup tables, or
+   application-managed dump jobs.
+3. Keep schema additions backward-compatible. Retain existing authenticator
+   seeds and hashed backup codes; never expose those values in logs, reports,
+   or this document.
+4. Before changing the representation of existing secrets, demonstrate that the
+   rollback version can still use those records, or review a recovery procedure
+   before any rewrite. An encryption backfill that old code cannot read makes
+   code-only rollback insufficient.
+5. Use disposable fixtures to verify access and rollback compatibility for an
+   enrolled team member, an unenrolled team member, a customer, and the
+   SuperAdmin OIDC flow. Check that logout still invalidates the correct session
+   and that old or MFA-pending sessions cannot grant unintended access.
+
+These checks are prerequisites, not tests claimed to have passed.
+
+## Trigger
+
+Begin rollback review if any of the following occurs:
+
+- SuperAdmin enrollment or a subsequent valid sign-in fails.
+- Existing enrolled users can no longer use valid authenticator or backup codes.
+- Customers or other users lose previously working access.
+- Recovery or logout stops working.
+- A partially authenticated identity gains protected page or API access.
+
+## Single-instruction entry point
+
+The user can say:
+
+> Roll back the Task #381 2FA changes.
+
+Treat that instruction as a reference to this exact baseline and procedure.
+First determine whether the failure is in Development or Production and list
+the changes/data affected. Do not execute a broad Git reset or database rewind
+without checking for intervening work and explaining destructive consequences.
+
+## Development recovery
+
+1. Inspect the current task diff and any changes made after this task. Preserve
+   unrelated work; a whole-workspace rollback can discard it.
+2. Use Agent checkpoint recovery for the selected pre-change checkpoint when
+   appropriate. Database rollback is optional and must not be assumed.
+3. Prefer code recovery with compatible existing data. Select database recovery
+   only after confirming it will not discard unrelated records and obtaining
+   explicit confirmation for that consequence.
+4. Never restore old authenticated sessions merely to regain access. Require
+   fresh sign-in and verify the correct account/role checks.
+5. Confirm SuperAdmin sign-in, existing team-member TOTP and recovery, customer
+   access, protected API denial, and logout after recovery. Do not weaken
+   authentication or introduce a public emergency-login endpoint.
+
+## Production recovery
+
+No Production release or data mutation is authorized by this task.
+
+Before a separately approved release, record the prior published version and
+verify the new schema and encrypted enrollment data remain compatible with
+that version. A Development checkpoint/Git tag does not roll back a published
+deployment or Production database.
+
+If Production later fails, assess deployment recovery and authentication-data
+compatibility separately. Any Production data recovery needs its own reviewed
+authorization and the platform's supported recovery process. Do not rewind
+trading history, orders, broker credentials, or unrelated users' records to
+repair an authentication problem.
+
+## References
+
+- [Checkpoints and rollbacks](https://docs.replit.com/features/version-control/checkpoints-and-rollbacks)
+- [Data recovery](https://docs.replit.com/features/data-and-storage/data-recovery)
+- [After publishing](https://docs.replit.com/features/publishing/after-you-publish)
