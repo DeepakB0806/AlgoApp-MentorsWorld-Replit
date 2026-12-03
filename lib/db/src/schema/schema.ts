@@ -807,15 +807,50 @@ export type InstrumentConfig = typeof instrumentConfigs.$inferSelect;
 // ====== ERROR ROUTING ======
 export const errorRouting = pgTable("error_routing", {
   id: serial("id").primaryKey(),
-  errorPattern: text("error_pattern").notNull().unique(),
-  actionType: text("action_type").notNull().default("terminal_close"),
+  errorPattern: text("error_pattern").unique(),
+  actionType: text("action_type").notNull().default("stop_retry_unresolved"),
   isActive: boolean("is_active").notNull().default(true),
   description: text("description"),
-});
+  operationScope: text("operation_scope").notNull().default("any"),
+  sourceScope: text("source_scope").notNull().default("either"),
+  kotakCode: text("kotak_code"),
+  priority: integer("priority").notNull().default(100),
+}, (table) => [
+  index("idx_error_routing_active_priority").on(table.isActive, table.priority, table.id),
+]);
 
 export const insertErrorRoutingSchema = createInsertSchema(errorRouting).omit({ id: true });
 export type InsertErrorRouting = z.infer<typeof insertErrorRoutingSchema>;
 export type ErrorRouting = typeof errorRouting.$inferSelect;
+
+export const brokerErrorEvents = pgTable("broker_error_events", {
+  id: varchar("id", { length: 36 }).primaryKey(),
+  occurredAt: timestamp("occurred_at", { withTimezone: true }).notNull().defaultNow(),
+  brokerConfigId: varchar("broker_config_id", { length: 36 }).references(() => brokerConfigs.id, { onDelete: "set null" }),
+  planId: varchar("plan_id", { length: 36 }).references(() => strategyPlans.id, { onDelete: "set null" }),
+  tradeId: varchar("trade_id", { length: 36 }).references(() => strategyTrades.id, { onDelete: "set null" }),
+  orderId: text("order_id"),
+  operation: text("operation").notNull().default("unknown"),
+  source: text("source").notNull().default("unknown"),
+  httpStatus: integer("http_status"),
+  kotakStatus: text("kotak_status"),
+  kotakCode: text("kotak_code"),
+  errorMessage: text("error_message"),
+  matchedRuleId: integer("matched_rule_id").references(() => errorRouting.id, { onDelete: "set null" }),
+  actionTaken: text("action_taken"),
+  reconciliationStatus: text("reconciliation_status").notNull().default("not_applicable"),
+}, (table) => [
+  index("broker_error_events_occurred_at_idx").on(table.occurredAt),
+  index("broker_error_events_broker_time_idx").on(table.brokerConfigId, table.occurredAt),
+  index("broker_error_events_order_id_idx").on(table.orderId),
+  index("broker_error_events_trade_id_idx").on(table.tradeId),
+  index("broker_error_events_rule_id_idx").on(table.matchedRuleId),
+  index("broker_error_events_reconcile_time_idx").on(table.reconciliationStatus, table.occurredAt),
+]);
+
+export const insertBrokerErrorEventSchema = createInsertSchema(brokerErrorEvents).omit({ id: true });
+export type InsertBrokerErrorEvent = z.infer<typeof insertBrokerErrorEventSchema>;
+export type BrokerErrorEvent = typeof brokerErrorEvents.$inferSelect;
 
 // ====== HELPER FUNCTIONS ======
 export function buildTradingSymbol(ticker: string, legType: string, strike: string): string {
