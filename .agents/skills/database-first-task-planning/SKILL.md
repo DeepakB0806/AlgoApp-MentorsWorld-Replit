@@ -50,6 +50,7 @@ Apply this additional gate before proposing any task whose behavior, data, authe
    ```
 
    The append-only index is `.local/broker-reference-history.jsonl`. The task description remains the full audit and source of truth. Do not record credentials, raw broker responses, or full SDK/document files. Do not append an entry for a draft that was not proposed.
+10. Search the local history when useful with `pnpm --filter @workspace/scripts run broker-audit:search -- "<task, broker, title, or commit>"`. Search is read-only, reports malformed line numbers without printing their contents, and redacts credential-like values from displayed source metadata.
 
 Include this section in every broker-related task proposal:
 

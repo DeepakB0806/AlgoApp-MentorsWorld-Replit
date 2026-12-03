@@ -17,6 +17,11 @@ const checks = [
     args: ["--filter", "@workspace/api-server", "run", "test:kotak"],
   },
   {
+    name: "broker audit workflow",
+    command: "pnpm",
+    args: ["--filter", "@workspace/scripts", "run", "test:broker-audit"],
+  },
+  {
     name: "authenticated UI source contracts",
     command: "pnpm",
     args: ["--filter", "@workspace/mentors-world", "run", "test:layout"],

@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -32,6 +32,38 @@ export interface ValidationOptions {
   brokerRelated?: boolean;
 }
 
+export interface BrokerAuditHistoryEntry {
+  taskRef: string;
+  taskFile: string;
+  checkedAt: string;
+  brokersAndApiAreas: string;
+  storedOfficialDocuments: string;
+  currentOfficialDocumentation: string;
+  officialRepository: string;
+  userMirrorComparison: string;
+  taskRelevantRequirements: string;
+  conflictsAndGaps: string;
+}
+
+export interface BrokerAuditHistorySearchResult {
+  historyAvailable: boolean;
+  matches: Omit<BrokerAuditHistoryEntry, "taskFile" | "taskRelevantRequirements" | "conflictsAndGaps">[];
+  malformedLines: number[];
+}
+
+const HISTORY_STRING_KEYS: (keyof BrokerAuditHistoryEntry)[] = [
+  "taskRef",
+  "taskFile",
+  "checkedAt",
+  "brokersAndApiAreas",
+  "storedOfficialDocuments",
+  "currentOfficialDocumentation",
+  "officialRepository",
+  "userMirrorComparison",
+  "taskRelevantRequirements",
+  "conflictsAndGaps",
+];
+
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -53,6 +85,81 @@ function containsCredentialLikeValue(value: string): boolean {
     /\b(?:access[_ -]?token|session[_ -]?token|api[_ -]?key|consumer[_ -]?key|password|mpin|totp|secret)\s*[:=]\s*[A-Za-z0-9._~+/=-]{8,}/i.test(value) ||
     /[?&](?:token|key|secret|password)=([^&\s]{8,})/i.test(value)
   );
+}
+
+function redactCredentialLikeValues(value: string): string {
+  return value
+    .replace(
+      /([?&](?:access[_-]?token|session[_-]?token|token|api[_-]?key|consumer[_-]?key|key|password|secret|mpin|totp)=)[^&#\s]*/gi,
+      "$1[REDACTED]",
+    )
+    .replace(
+      /(\b(?:access[_ -]?token|session[_ -]?token|api[_ -]?key|consumer[_ -]?key|password|mpin|totp|secret)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;]+)/gi,
+      "$1[REDACTED]",
+    );
+}
+
+function isBrokerAuditHistoryEntry(value: unknown): value is BrokerAuditHistoryEntry {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const record = value as Record<string, unknown>;
+  return (
+    /^#\d+$/.test(String(record.taskRef ?? "")) &&
+    HISTORY_STRING_KEYS.every((key) => typeof record[key] === "string")
+  );
+}
+
+function displayHistoryEntry(
+  entry: BrokerAuditHistoryEntry,
+): BrokerAuditHistorySearchResult["matches"][number] {
+  return {
+    taskRef: entry.taskRef,
+    checkedAt: entry.checkedAt,
+    brokersAndApiAreas: redactCredentialLikeValues(entry.brokersAndApiAreas),
+    storedOfficialDocuments: redactCredentialLikeValues(entry.storedOfficialDocuments),
+    currentOfficialDocumentation: redactCredentialLikeValues(entry.currentOfficialDocumentation),
+    officialRepository: redactCredentialLikeValues(entry.officialRepository),
+    userMirrorComparison: redactCredentialLikeValues(entry.userMirrorComparison),
+  };
+}
+
+export function searchBrokerAuditHistory(
+  query: string,
+  historyPath = BROKER_REFERENCE_HISTORY_PATH,
+): BrokerAuditHistorySearchResult {
+  const normalizedQuery = query.trim().toLowerCase();
+  if (!normalizedQuery) throw new Error("Enter a task reference, broker, source title, or commit to search.");
+  if (!existsSync(historyPath)) return { historyAvailable: false, matches: [], malformedLines: [] };
+
+  const content = readFileSync(historyPath, "utf8");
+  if (!content.trim()) return { historyAvailable: true, matches: [], malformedLines: [] };
+
+  const matches: BrokerAuditHistorySearchResult["matches"] = [];
+  const malformedLines: number[] = [];
+  const lines = content.split(/\r?\n/);
+  for (const [index, line] of lines.entries()) {
+    if (!line.trim()) continue;
+    let value: unknown;
+    try {
+      value = JSON.parse(line);
+    } catch {
+      malformedLines.push(index + 1);
+      continue;
+    }
+    if (!isBrokerAuditHistoryEntry(value)) {
+      malformedLines.push(index + 1);
+      continue;
+    }
+
+    const searchableText = HISTORY_STRING_KEYS
+      .map((key) => value[key])
+      .join("\n")
+      .toLowerCase();
+    if (searchableText.includes(normalizedQuery)) {
+      matches.push(displayHistoryEntry(value));
+    }
+  }
+
+  return { historyAvailable: true, matches, malformedLines };
 }
 
 function getAuditSection(markdown: string): string | null {
@@ -223,13 +330,15 @@ function printUsage(): void {
       "  pnpm --filter @workspace/scripts run broker-audit:validate -- <task-draft.md> [--broker-related|--non-broker]",
       "Record only after the task is proposed:",
       "  pnpm --filter @workspace/scripts run broker-audit:record -- --task-ref '#369' --task-file <task-draft.md>",
+      "Search the private local history:",
+      "  pnpm --filter @workspace/scripts run broker-audit:search -- \"<search-term>\"",
     ].join("\n"),
   );
 }
 
 export function runBrokerAuditCli(args: string[]): number {
   const [command, ...rest] = args;
-  if (command !== "validate" && command !== "record") {
+  if (command !== "validate" && command !== "record" && command !== "search") {
     printUsage();
     return command ? 2 : 0;
   }
@@ -263,6 +372,37 @@ export function runBrokerAuditCli(args: string[]): number {
     }
     console.log("Broker-source audit fields are complete.");
     console.log("This checks format and completeness only; it cannot verify source freshness or block Replit task creation.");
+    return 0;
+  }
+
+  if (command === "search") {
+    const query = rest.filter((arg) => arg !== "--").join(" ").trim();
+    if (!query) {
+      printUsage();
+      return 2;
+    }
+    const result = searchBrokerAuditHistory(query);
+    for (const lineNumber of result.malformedLines) {
+      console.warn(`Skipped malformed history record at line ${lineNumber}; the index was not changed.`);
+    }
+    if (!result.historyAvailable) {
+      console.log("No broker audit history file exists yet.");
+      return 0;
+    }
+    if (!result.matches.length) {
+      console.log(result.malformedLines.length ? "No valid broker audit entries matched." : "No broker audit entries matched.");
+      return 0;
+    }
+
+    console.log(`Found ${result.matches.length} matching broker audit entr${result.matches.length === 1 ? "y" : "ies"}:`);
+    for (const entry of result.matches) {
+      console.log(`\n${entry.taskRef} | ${entry.checkedAt}`);
+      console.log(`Broker/API: ${entry.brokersAndApiAreas}`);
+      console.log(`Stored docs: ${entry.storedOfficialDocuments}`);
+      console.log(`Current docs: ${entry.currentOfficialDocumentation}`);
+      console.log(`Official repository: ${entry.officialRepository}`);
+      console.log(`User mirror: ${entry.userMirrorComparison}`);
+    }
     return 0;
   }
 

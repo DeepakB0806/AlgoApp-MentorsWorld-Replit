@@ -46,6 +46,7 @@ An automated algorithmic trading platform integrating with Kotak Neo broker API.
 - Before proposing any broker-related task, also complete the skill's **Broker-reference preflight** and include its timestamped source audit in the task description. This applies to Kotak Neo, Binance, and future brokers.
 - Before proposing a broker-related task, manually run `pnpm --filter @workspace/scripts run broker-audit:validate -- .local/tasks/<draft-file>.md`. Add `--broker-related` for a future broker not recognized by the name hints; use `--non-broker` only if the task does not change broker-dependent behavior. This validates metadata completeness only: it does not check whether sources are current and does not block the Replit task service.
 - After the proposal succeeds and returns a task reference, run `pnpm --filter @workspace/scripts run broker-audit:record -- --task-ref '#123' --task-file .local/tasks/<draft-file>.md`. This appends audit metadata to `.local/broker-reference-history.jsonl`; the task description remains the full source of truth. The index is local-only, Git-ignored, and excluded from deployment. Do not store credentials, raw broker responses, or full SDK/document files.
+- To find a prior audit, run `pnpm --filter @workspace/scripts run broker-audit:search -- "<task, broker, title, or commit>"`. Search is read-only, reports malformed line numbers without printing raw records, and redacts credential-like values in displayed source metadata.
 - This task-framing check complements (and does not replace) `.agents/skills/pre-build-checklist/SKILL.md`, which remains required before implementation.
 
 ## Product
@@ -980,3 +981,23 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 1. Run `pnpm --filter @workspace/scripts run test:broker-audit` and `pnpm --filter @workspace/scripts run typecheck`.
 2. A successful validation confirms required fields and formats only. A human must still verify source currentness and resolve any material source conflict; the task service remains unblocked.
 3. Confirm `.local/broker-reference-history.jsonl` remains ignored by Git and `.local` remains excluded in `.replitignore`; the history file is created only when the record command is run.
+
+### [MILESTONE] Search private broker audits and run their tests by default — verified 2026-12-03
+
+**Task:** #375 — Consolidate broker audit tools
+
+**What changed:** Added the broker-audit tests to the standard regression command and added read-only search for the private audit history. Search supports task reference, broker, source text, and commit queries; it handles missing or malformed records without changing the file and redacts credential-like values from results.
+
+**Key files:**
+- `scripts/run-regression-gates.mjs` — runs the broker-audit suite and propagates its failure status.
+- `scripts/src/broker-reference-audit.ts` — searches the local history and displays only selected, redacted audit metadata.
+- `scripts/src/broker-reference-audit.test.ts` — tests search, missing/empty and malformed history, redaction, and regression-runner failure propagation.
+- `scripts/package.json` — exposes the history search command.
+- `.agents/skills/database-first-task-planning/SKILL.md` and `replit.md` — document the read-only search command.
+
+**How it works:** `broker-audit:search` reads `.local/broker-reference-history.jsonl` only; it never writes, polls external sources, or contacts a broker. The regression runner invokes the audit tests with the other configured checks. No application schema, broker runtime, or published service changed.
+
+**Diagnostic — if this breaks, check:**
+1. Run `pnpm --filter @workspace/scripts run typecheck` and `pnpm --filter @workspace/scripts run test:broker-audit`.
+2. Run `pnpm run test:regression-gates`; confirm it reports the broker audit workflow and stops with the test's nonzero exit code when that check fails.
+3. `pnpm --filter @workspace/scripts run broker-audit:search -- "Kotak"` should report that no history file exists until the first audit is recorded; malformed lines must be reported by line number without changing the file.

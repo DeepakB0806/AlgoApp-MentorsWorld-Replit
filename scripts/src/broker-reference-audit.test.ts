@@ -1,9 +1,18 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { appendBrokerAuditHistory, validateBrokerTaskDraft } from "./broker-reference-audit.js";
+import { fileURLToPath } from "node:url";
+import {
+  appendBrokerAuditHistory,
+  searchBrokerAuditHistory,
+  validateBrokerTaskDraft,
+} from "./broker-reference-audit.js";
+
+const ROOT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+const REGRESSION_RUNNER = path.join(ROOT_DIR, "scripts/run-regression-gates.mjs");
 
 const kotakFixture = `# Synthetic Kotak task fixture
 
@@ -36,6 +45,19 @@ Review the fictional test endpoint only.
 - Task-relevant requirements and how they affect scope: Synthetic fixture only; no API behavior is asserted.
 - Conflicts, unavailable sources, and unresolved questions: No real source review was performed in this format test.
 `;
+
+const historyEntry = {
+  taskRef: "#321",
+  taskFile: ".local/tasks/synthetic.md",
+  checkedAt: "2026-12-03T12:00:00+05:30",
+  brokersAndApiAreas: "Kotak Neo — synthetic market feed",
+  storedOfficialDocuments: "Kotak feed guide, synthetic v3; update date not stated",
+  currentOfficialDocumentation: "Market Feed API docs, synthetic v3; update date not stated — https://docs.example.invalid/feed",
+  officialRepository: "https://github.com/example/kotak; branch=main; commit=dddddddddddddddddddddddddddddddddddddddd; latest commit time=synthetic",
+  userMirrorComparison: "None: no user mirror in this fixture",
+  taskRelevantRequirements: "Synthetic test record only.",
+  conflictsAndGaps: "None identified in synthetic data.",
+};
 
 test("accepts complete Kotak audit fixture with mirror comparison", () => {
   const result = validateBrokerTaskDraft(kotakFixture);
@@ -129,4 +151,122 @@ test("accepts a Kotak mirror that is explicitly unavailable with a reason", () =
     ),
   );
   assert.equal(result.valid, true, result.errors.join("\n"));
+});
+
+test("finds audit entries by task reference, broker, source title, and commit", () => {
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), "broker-audit-search-"));
+  const historyFile = path.join(tempDir, "history.jsonl");
+  writeFileSync(historyFile, `${JSON.stringify(historyEntry)}\n`, "utf8");
+  try {
+    for (const query of ["#321", "kotak", "Market Feed API", "dddddddddddddddddddddddddddddddddddddddd"]) {
+      const result = searchBrokerAuditHistory(query, historyFile);
+      assert.equal(result.matches.length, 1, `expected a match for ${query}`);
+      assert.equal(result.matches[0].taskRef, "#321");
+    }
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("returns no matches for an unrelated search", () => {
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), "broker-audit-no-match-"));
+  const historyFile = path.join(tempDir, "history.jsonl");
+  writeFileSync(historyFile, `${JSON.stringify(historyEntry)}\n`, "utf8");
+  try {
+    const result = searchBrokerAuditHistory("nonexistent-broker", historyFile);
+    assert.equal(result.historyAvailable, true);
+    assert.deepEqual(result.matches, []);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("handles a missing or empty history file without errors", () => {
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), "broker-audit-empty-"));
+  const missing = path.join(tempDir, "missing.jsonl");
+  const empty = path.join(tempDir, "empty.jsonl");
+  writeFileSync(empty, "", "utf8");
+  try {
+    assert.deepEqual(searchBrokerAuditHistory("Kotak", missing), {
+      historyAvailable: false,
+      matches: [],
+      malformedLines: [],
+    });
+    assert.deepEqual(searchBrokerAuditHistory("Kotak", empty), {
+      historyAvailable: true,
+      matches: [],
+      malformedLines: [],
+    });
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("reports malformed lines and leaves the history file unchanged", () => {
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), "broker-audit-malformed-"));
+  const historyFile = path.join(tempDir, "history.jsonl");
+  const original = `not-json\n${JSON.stringify(historyEntry)}\n${JSON.stringify({ taskRef: "#bad" })}\n`;
+  writeFileSync(historyFile, original, "utf8");
+  try {
+    const result = searchBrokerAuditHistory("Kotak", historyFile);
+    assert.equal(result.matches.length, 1);
+    assert.deepEqual(result.malformedLines, [1, 3]);
+    assert.equal(readFileSync(historyFile, "utf8"), original);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("redacts credential-like URLs and omits private task paths from search results", () => {
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), "broker-audit-redaction-"));
+  const historyFile = path.join(tempDir, "history.jsonl");
+  const unsafeLegacyEntry = {
+    ...historyEntry,
+    officialRepository: "https://example.invalid/repo?access_token=secret-value-123",
+  };
+  writeFileSync(historyFile, `${JSON.stringify(unsafeLegacyEntry)}\n`, "utf8");
+  try {
+    const result = searchBrokerAuditHistory("secret-value-123", historyFile);
+    assert.equal(result.matches.length, 1);
+    assert.match(result.matches[0].officialRepository, /\[REDACTED\]/);
+    assert.doesNotMatch(result.matches[0].officialRepository, /secret-value-123/);
+    assert.equal("taskFile" in result.matches[0], false);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("the standard regression runner executes audit tests and propagates failure", () => {
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), "broker-audit-gate-"));
+  const fakeBin = path.join(tempDir, "bin");
+  const fakePnpm = path.join(fakeBin, "pnpm");
+  const callLog = path.join(tempDir, "pnpm-calls.txt");
+  const failureStub = `#!/bin/sh
+printf '%s\\n' "$*" >> "$BROKER_AUDIT_TEST_PNPM_LOG"
+case "$*" in
+  *"@workspace/scripts run test:broker-audit"*) exit 23 ;;
+  *) exit 0 ;;
+esac
+`;
+  mkdirSync(fakeBin);
+  writeFileSync(fakePnpm, failureStub, "utf8");
+  chmodSync(fakePnpm, 0o755);
+  try {
+    const result = spawnSync(process.execPath, [REGRESSION_RUNNER], {
+      cwd: ROOT_DIR,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
+        BROKER_AUDIT_TEST_PNPM_LOG: callLog,
+        REGRESSION_GATE_BROWSER: "",
+      },
+    });
+    assert.equal(result.status, 23, result.stderr);
+    assert.match(result.stdout, /broker audit workflow/);
+    assert.match(result.stderr, /failed with exit code 23/);
+    assert.match(readFileSync(callLog, "utf8"), /@workspace\/scripts run test:broker-audit/);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
 });
