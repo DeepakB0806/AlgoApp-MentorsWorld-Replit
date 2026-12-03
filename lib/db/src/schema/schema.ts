@@ -1,4 +1,5 @@
 import { pgTable, text, varchar, integer, bigint, real, boolean, timestamp, jsonb, index, uniqueIndex, unique, serial, numeric } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod/v4";
 
@@ -213,13 +214,14 @@ export const strategyTrades = pgTable("strategy_trades", {
   tradingSymbol: text("trading_symbol").notNull(),
   exchange: text("exchange").notNull().default("NFO"),
   quantity: integer("quantity").notNull().default(0),
+  requestedQuantity: integer("requested_quantity"),
   price: real("price").default(0),
   action: text("action").notNull().default("BUY"),
   blockType: text("block_type").notNull().default("legs"),
   legIndex: integer("leg_index").notNull().default(0),
   orderType: text("order_type"),
   productType: text("product_type"),
-  // Valid states: "pending" | "open" | "closed" | "close_failed"
+  // Valid states: "pending" | "open" | "closed" | "close_failed" | "unresolved" | "rejected_order" | "cancelled"
   // Rollback states: "pending_basket" | "rolling_back" | "rolled_back" | "rollback_failed"
   status: text("status").notNull().default("pending"),
   pnl: real("pnl").default(0),
@@ -253,6 +255,9 @@ export const strategyTrades = pgTable("strategy_trades", {
   index("idx_strategy_trades_plan_id").on(table.planId),
   index("idx_strategy_trades_status").on(table.status),
   index("idx_strategy_trades_plan_status").on(table.planId, table.status),
+  uniqueIndex("uq_strategy_trades_plan_order")
+    .on(table.planId, table.orderId)
+    .where(sql`${table.orderId} IS NOT NULL`),
 ]);
 
 export const insertStrategyTradeSchema = createInsertSchema(strategyTrades).omit({ id: true });
