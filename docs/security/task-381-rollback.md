@@ -30,14 +30,22 @@ application rollback has been performed.
 3. Keep schema additions backward-compatible. Retain existing authenticator
    seeds and hashed backup codes; never expose those values in logs, reports,
    or this document.
-4. Before changing the representation of existing secrets, demonstrate that the
+4. Migrate each existing backup-code hash from `users.backup_codes` into its
+   own normalized `auth_mfa_backup_codes` row. Preserve the JSON column as a
+   compatibility mirror during the rollback window; atomically keep it in sync
+   with code consumption, replacement, and revocation. Verify only counts and
+   state totals, never hash/code values.
+5. Before changing the representation of existing secrets, demonstrate that the
    rollback version can still use those records, or review a recovery procedure
    before any rewrite. An encryption backfill that old code cannot read makes
    code-only rollback insufficient.
-5. Use disposable fixtures to verify access and rollback compatibility for an
+6. Use disposable fixtures to verify access and rollback compatibility for an
    enrolled team member, an unenrolled team member, a customer, and the
    SuperAdmin OIDC flow. Check that logout still invalidates the correct session
    and that old or MFA-pending sessions cannot grant unintended access.
+7. Verify that a SuperAdmin recovery action only invalidates and initiates
+   re-enrollment, is recorded without secrets, and cannot retrieve existing
+   plaintext codes or reset the SuperAdmin's own factor.
 
 These checks are prerequisites, not tests claimed to have passed.
 
@@ -73,7 +81,9 @@ without checking for intervening work and explaining destructive consequences.
    explicit confirmation for that consequence.
 4. Never restore old authenticated sessions merely to regain access. Require
    fresh sign-in and verify the correct account/role checks.
-5. Confirm SuperAdmin sign-in, existing team-member TOTP and recovery, customer
+5. Confirm the backup-code JSON compatibility mirror matches the normalized
+   rows after any rollback window exercise; never expose code hashes or values.
+6. Confirm SuperAdmin sign-in, existing team-member TOTP and recovery, customer
    access, protected API denial, and logout after recovery. Do not weaken
    authentication or introduce a public emergency-login endpoint.
 

@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { index, jsonb, pgTable, timestamp, varchar, text, boolean } from "drizzle-orm/pg-core";
+import { index, jsonb, pgTable, timestamp, varchar, text, boolean, integer, primaryKey } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod/v4";
 
@@ -92,3 +92,67 @@ export const insertInvitationSchema = createInsertSchema(invitations).omit({
 
 export type Invitation = typeof invitations.$inferSelect;
 export type InsertInvitation = z.infer<typeof insertInvitationSchema>;
+
+// Durable cross-instance MFA throttling. Never store submitted codes or secrets.
+export const authMfaAttempts = pgTable(
+  "auth_mfa_attempts",
+  {
+    userId: varchar("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    purpose: varchar("purpose", { length: 32 }).notNull(),
+    windowStartedAt: timestamp("window_started_at", { withTimezone: true }).notNull(),
+    attemptCount: integer("attempt_count").notNull().default(0),
+    lockedUntil: timestamp("locked_until", { withTimezone: true }),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.userId, table.purpose], name: "pk_auth_mfa_attempts" }),
+    index("idx_auth_mfa_attempts_locked_until").on(table.lockedUntil),
+  ],
+);
+
+export const insertAuthMfaAttemptSchema = createInsertSchema(authMfaAttempts);
+export type AuthMfaAttempt = typeof authMfaAttempts.$inferSelect;
+export type InsertAuthMfaAttempt = z.infer<typeof insertAuthMfaAttemptSchema>;
+
+// One record per hashed recovery code; status changes are atomic and auditable.
+export const authMfaBackupCodes = pgTable(
+  "auth_mfa_backup_codes",
+  {
+    id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+    userId: varchar("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    generationId: varchar("generation_id", { length: 36 }).notNull(),
+    codeHash: text("code_hash").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    usedAt: timestamp("used_at", { withTimezone: true }),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+  },
+  (table) => [
+    index("idx_auth_mfa_backup_codes_user_status").on(table.userId, table.usedAt, table.revokedAt),
+    index("idx_auth_mfa_backup_codes_generation").on(table.userId, table.generationId),
+  ],
+);
+
+export const insertAuthMfaBackupCodeSchema = createInsertSchema(authMfaBackupCodes).omit({ id: true, createdAt: true });
+export type AuthMfaBackupCode = typeof authMfaBackupCodes.$inferSelect;
+export type InsertAuthMfaBackupCode = z.infer<typeof insertAuthMfaBackupCodeSchema>;
+
+// Audit metadata only; never store recovery codes, TOTP secrets, or reset tokens.
+export const authMfaRecoveryEvents = pgTable(
+  "auth_mfa_recovery_events",
+  {
+    id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+    actorUserId: varchar("actor_user_id").references(() => users.id, { onDelete: "set null" }),
+    targetUserId: varchar("target_user_id").references(() => users.id, { onDelete: "set null" }),
+    action: varchar("action", { length: 40 }).notNull(),
+    reasonCode: varchar("reason_code", { length: 40 }).notNull(),
+    occurredAt: timestamp("occurred_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index("idx_auth_mfa_recovery_events_actor_time").on(table.actorUserId, table.occurredAt),
+    index("idx_auth_mfa_recovery_events_target_time").on(table.targetUserId, table.occurredAt),
+  ],
+);
+
+export const insertAuthMfaRecoveryEventSchema = createInsertSchema(authMfaRecoveryEvents).omit({ id: true, occurredAt: true });
+export type AuthMfaRecoveryEvent = typeof authMfaRecoveryEvents.$inferSelect;
+export type InsertAuthMfaRecoveryEvent = z.infer<typeof insertAuthMfaRecoveryEventSchema>;
