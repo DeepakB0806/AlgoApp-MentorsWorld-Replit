@@ -2,9 +2,12 @@ import { createHash } from "node:crypto";
 
 export const SUPER_ADMIN_EMAIL = "webadmin@mentorsworld.org";
 
+export function isDesignatedSuperAdminEmail(email: unknown) {
+  return typeof email === "string" && email.toLowerCase() === SUPER_ADMIN_EMAIL;
+}
+
 export function isDesignatedSuperAdmin(user: { email?: string | null; role?: string }) {
-  return user.role === "super_admin" &&
-    user.email?.toLowerCase() === SUPER_ADMIN_EMAIL;
+  return user.role === "super_admin" && isDesignatedSuperAdminEmail(user.email);
 }
 
 export function isReplitOidcSuperAdmin(req: any) {
@@ -12,8 +15,7 @@ export function isReplitOidcSuperAdmin(req: any) {
   return Boolean(
     req.isAuthenticated?.() &&
     claims?.sub &&
-    typeof claims.email === "string" &&
-    claims.email.toLowerCase() === SUPER_ADMIN_EMAIL
+    isDesignatedSuperAdminEmail(claims.email)
   );
 }
 

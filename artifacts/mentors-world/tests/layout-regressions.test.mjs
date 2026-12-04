@@ -89,6 +89,12 @@ test("TOTP setup shows MentorsWorld branding and uses only the standard issuer l
   assert.doesNotMatch(authRoutes, /TOTP_LOGO_URL|[?&]image=/);
 });
 
+test("login explains that the designated SuperAdmin must use local sign-in", async () => {
+  const ui = await readSource("pages/login.tsx");
+  assert.match(ui, /local_auth_required/);
+  assert.match(ui, /MentorsWorld password and required two-factor verification/);
+});
+
 test("continuing after enrollment reloads auth before protected navigation", async () => {
   const ui = await readSource("pages/totp-setup.tsx");
   assert.match(ui, /window\.location\.assign\(`\$\{import\.meta\.env\.BASE_URL\}user-home`\)/);

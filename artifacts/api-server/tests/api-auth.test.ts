@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { NextFunction, Request, Response } from "express";
 import { isPublicIntegrationRequest, requireApplicationApiAccess } from "../src/routes/api-auth";
-import { bindLocalSuperAdminMfa, isReplitOidcSuperAdmin } from "../src/replit_integrations/auth/local-mfa-session";
+import {
+  bindLocalSuperAdminMfa,
+  isDesignatedSuperAdminEmail,
+  isReplitOidcSuperAdmin,
+} from "../src/replit_integrations/auth/local-mfa-session";
 import { getUserFromRequest } from "../src/routes/helpers";
 
 function responseRecorder() {
@@ -91,6 +95,9 @@ test("team members without verified TOTP and non-admin OIDC users cannot write",
 });
 
 test("Replit OIDC cannot authenticate the designated SuperAdmin; other identities remain customers", () => {
+  assert.equal(isDesignatedSuperAdminEmail("webadmin@mentorsworld.org"), true);
+  assert.equal(isDesignatedSuperAdminEmail("WEBADMIN@MENTORSWORLD.ORG"), true);
+  assert.equal(isDesignatedSuperAdminEmail("customer@example.invalid"), false);
   const identity = {
     user: {
       claims: { sub: "replit-admin", email: "webadmin@mentorsworld.org" },

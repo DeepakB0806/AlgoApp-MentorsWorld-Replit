@@ -1062,6 +1062,14 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 
 **Diagnostic — if this breaks, check:**
 1. API build and 19 auth tests passed; three Development integration tests passed separately, including SuperAdmin enrollment, protected read/write access, TOTP login, recovery replay denial, wrong password/account rejection, logout and deactivation. The SuperAdmin fixture uses temporary tables that drop automatically, never a real account mutation.
-2. Frontend typecheck, configured frontend build and 18 UI source tests passed. The optional storage-state layout/logout scripts skipped without configured session state. Full API strict typecheck retains 112 pre-existing diagnostics.
+2. Frontend typecheck, configured frontend build and 19 UI source tests passed. The optional storage-state layout/logout scripts skipped without configured session state. Full API strict typecheck retains 112 pre-existing diagnostics.
 3. Browser verification with a disposable team account passed password-to-enrollment, pre-MFA API denial, TOTP re-login and logout. It found a post-enrollment navigation race, corrected by document navigation. A targeted follow-up confirmed that clicking Continue to App now reaches the authenticated `/user-home` without manual navigation. Browser fixtures were removed. The real SuperAdmin's credentials and browser login were not exercised.
 4. No password reset, real-account enrollment reset, schema migration or Production publish was performed. The pre-existing Development checkpoint limitation remains documented; do not describe the code-only Git tag as a database backup.
+
+### [MILESTONE] Remove Replit OIDC as a SuperAdmin login — verified 2026-12-04
+
+**What changed:** Replit OIDC now rejects the exact designated SuperAdmin email before creating or updating an OIDC user. Existing OIDC sessions for that email cannot access protected APIs; OIDC claims no longer produce the SuperAdmin role. The unused OIDC-only MFA endpoints and page were removed. OIDC remains enabled for other accounts, which are treated as customers.
+
+**Why:** The user clarified that Replit OIDC was never requested as the SuperAdmin's identity provider. The OIDC first-factor instruction had been introduced by the agent into Task #381 based on an incorrect assumption about the existing account flow.
+
+**Verification:** The shared API middleware test confirms the exact email is denied and ordinary OIDC users remain non-admin. API auth unit tests passed (19); the three isolated Development MFA integration tests passed. Frontend typecheck, build, and 19 UI tests passed. The app was not republished, and no Production account, data, or deployment was changed. The actual external OIDC provider callback was not manually exercised.

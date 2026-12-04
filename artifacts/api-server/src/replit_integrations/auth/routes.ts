@@ -9,7 +9,7 @@ import bcrypt from "bcryptjs";
 import speakeasy from "speakeasy";
 import QRCode from "qrcode";
 import crypto from "crypto";
-import { bindLocalSuperAdminMfa, isDesignatedSuperAdmin, isReplitOidcSuperAdmin, SUPER_ADMIN_EMAIL } from "./local-mfa-session";
+import { bindLocalSuperAdminMfa, hasLocalSuperAdminMfa, isDesignatedSuperAdmin, isReplitOidcSuperAdmin, SUPER_ADMIN_EMAIL } from "./local-mfa-session";
 import { sendVerificationEmail, sendTeamInvitationEmail, sendMfaResetNotice, getBaseUrlFromRequest } from "../../services/email";
 import {
   backfillLegacyBackupCodes,

@@ -7,7 +7,7 @@ import type { Express, RequestHandler } from "express";
 import memoize from "memoizee";
 import connectPg from "connect-pg-simple";
 import { authStorage } from "./storage";
-import { hasLocalSuperAdminMfa, isReplitOidcSuperAdmin, SUPER_ADMIN_EMAIL } from "./local-mfa-session";
+import { hasLocalSuperAdminMfa, isDesignatedSuperAdminEmail, isReplitOidcSuperAdmin } from "./local-mfa-session";
 import {
   clearLocalAuthSession,
   getEndSessionParameters,
@@ -125,7 +125,7 @@ export async function setupAuth(app: Express) {
     tokens: client.TokenEndpointResponse & client.TokenEndpointResponseHelpers,
     verified: passport.AuthenticateCallback
   ) => {
-    if (String(tokens.claims().email || "").toLowerCase() === SUPER_ADMIN_EMAIL) {
+    if (isDesignatedSuperAdminEmail(tokens.claims().email)) {
       verified(null, false, { code: "LOCAL_SUPER_ADMIN_LOGIN_REQUIRED" });
       return;
     }

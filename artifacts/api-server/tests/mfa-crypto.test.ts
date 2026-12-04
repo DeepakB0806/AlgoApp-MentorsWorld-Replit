@@ -17,7 +17,9 @@ test("TOTP secrets are authenticated-encrypted and can be upgraded from legacy p
   assert.deepEqual(decryptTotpSecret(encrypted), { secret: plaintext, needsEncryption: false });
   assert.deepEqual(decryptTotpSecret(plaintext), { secret: plaintext, needsEncryption: true });
 
-  const tampered = `${encrypted.slice(0, -1)}${encrypted.endsWith("A") ? "B" : "A"}`;
+  const parts = encrypted.split(":");
+  parts[3] = `${parts[3][0] === "A" ? "B" : "A"}${parts[3].slice(1)}`;
+  const tampered = parts.join(":");
   assert.throws(() => decryptTotpSecret(tampered));
 
   const recoveryCodes = generateRecoveryCodes();
