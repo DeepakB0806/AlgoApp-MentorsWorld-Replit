@@ -24,6 +24,7 @@ import { seedMarketCalendarDefaults } from "./market-calendar";
 import { db } from "./db";
 import { sql } from "drizzle-orm";
 import { setupAuth, registerAuthRoutes } from "./replit_integrations/auth";
+import { backfillLegacyBackupCodes } from "./replit_integrations/auth/mfa";
 
 process.on("uncaughtException", (err) => {
   console.error("UNCAUGHT EXCEPTION:", (err as any).stack || (err as any).message || err);
@@ -125,6 +126,16 @@ app.get("/api/health", (_req, res) => {
     console.warn(`[BOOT] DB warmup probe timed out after 60 seconds. Proceeding with boot sequence...`);
   }
   await waitForDatabase();
+
+  try {
+    const migrated = await backfillLegacyBackupCodes();
+    if (migrated.codes > 0) {
+      log(`[MFA-BACKFILL] Imported ${migrated.codes} legacy recovery-code hash(es) for ${migrated.accounts} account(s)`);
+    }
+  } catch (err) {
+    const errorName = err instanceof Error ? err.name : "UnknownError";
+    log(`[MFA-BACKFILL] Could not import legacy recovery codes (${errorName})`);
+  }
 
   try {
     const ufResult = await storage.ensureUniversalFields();

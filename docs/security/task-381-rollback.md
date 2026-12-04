@@ -51,15 +51,26 @@ These checks are prerequisites, not tests claimed to have passed.
 
 ## Current safeguard status
 
-Replit documentation states that Agent checkpoints are created automatically at
-development milestones. No manual checkpoint-creation callback is available in
-this session, and no restorable Agent checkpoint/database restore point has been
-verified. Do not describe the Git tag above as a substitute.
+The Git tag above remains a code reference only. No manual checkpoint-creation
+control or specific pre-change Agent checkpoint/database restore point was
+available to verify in this session. Replit manages checkpoints automatically;
+before a real SuperAdmin enrollment, inspect the Checkpoints panel and confirm a
+pre-enrollment point is available. If recovering encrypted MFA data, select its
+Database option as well as the code version. Do not claim the Git tag is a
+database snapshot.
 
-The incomplete runtime authentication edits were removed pending that verification.
-The original login behavior remains in place. Development has three additive MFA
-tables and a unique user/hash index; no existing enrollment records were rewritten.
-Production was not changed or published.
+The three additive MFA tables and their indexes were already present in the
+Development database. Aggregate checks found zero legacy JSON backup-code
+accounts and zero active normalized backup-code rows before the disposable
+integration tests. Those tests created temporary test users and removed them
+afterward. No existing user's enrollment data was changed by verification.
+
+Task #381 authentication code is now implemented in the workspace but has not
+been published. Production schema and data were not changed. First successful
+verification of an existing plaintext TOTP secret upgrades that secret to
+encrypted storage; a code-only rollback after that point is not sufficient.
+Use a compatible Development database checkpoint for recovery, and do not
+attempt a real SuperAdmin enrollment until a suitable checkpoint is confirmed.
 
 Team Member 2FA was explicitly confirmed working by the user. Preserve its
 authenticator seeds, backup-code hashes, and login behavior during this work.

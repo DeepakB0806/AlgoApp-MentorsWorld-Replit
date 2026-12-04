@@ -16,6 +16,8 @@ import {
   consumeBackupCode,
   decryptTotpSecret,
   encryptTotpSecret,
+  generateRecoveryCodes,
+  hashRecoveryCodes,
   persistBackupCodeHashes,
   reserveMfaAttempt,
 } from "./mfa";
@@ -37,7 +39,7 @@ function toPublicAuthUser(user: typeof users.$inferSelect, mfaRequired = false, 
     firstName: user.firstName,
     lastName: user.lastName,
     profileImageUrl: user.profileImageUrl,
-    role: user.role,
+    role: user.role === "super_admin" && !isSuperAdmin(user.id, user.email) ? "customer" : user.role,
     mfaRequired,
     requiresTotpSetup,
     requiresTotpVerification: mfaRequired && !requiresTotpSetup,
@@ -45,8 +47,7 @@ function toPublicAuthUser(user: typeof users.$inferSelect, mfaRequired = false, 
 }
 
 // MentorsWorld branding for TOTP
-const TOTP_ISSUER = "MentorsWorld AlgoTrading";
-const TOTP_LOGO_URL = "https://algoapp.mentorsworld.org/mw-logo.png";
+const TOTP_ISSUER = "MentorsWorld";
 
 // TOTP helper functions using speakeasy
 function generateTotpSecret(): string {
@@ -75,35 +76,6 @@ function generateTotpUri(email: string, secret: string): string {
   });
 }
 
-// Backup recovery codes functions
-const BACKUP_CODE_COUNT = 8; // Number of backup codes to generate
-
-function generateBackupCodes(): string[] {
-  const codes: string[] = [];
-  for (let i = 0; i < BACKUP_CODE_COUNT; i++) {
-    const code = crypto.randomBytes(8).toString("hex").toUpperCase();
-    codes.push(code.match(/.{1,4}/g)!.join("-"));
-  }
-  return codes;
-}
-
-async function hashBackupCodes(codes: string[]): Promise<string[]> {
-  const hashed = await Promise.all(
-    codes.map(code => bcrypt.hash(code.replace(/-/g, ""), 10))
-  );
-  return hashed;
-}
-
-async function verifyBackupCode(inputCode: string, hashedCodes: string[]): Promise<{ valid: boolean; index: number }> {
-  const normalizedInput = inputCode.replace(/-/g, "").toUpperCase();
-  for (let i = 0; i < hashedCodes.length; i++) {
-    if (await bcrypt.compare(normalizedInput, hashedCodes[i])) {
-      return { valid: true, index: i };
-    }
-  }
-  return { valid: false, index: -1 };
-}
-
 const MFA_CHALLENGE_TTL_MS = 10 * 60 * 1000;
 const SUPER_ADMIN_MFA_TTL_MS = 12 * 60 * 60 * 1000;
 const MFA_RESET_REASONS = new Set([
@@ -112,11 +84,15 @@ const MFA_RESET_REASONS = new Set([
   "suspected_compromise",
 ]);
 
-function setPendingMfaChallenge(req: any, userId: string, purpose: "login" | "enroll") {
-  if (!req.session) throw new Error("Authentication session is unavailable");
+async function setPendingMfaChallenge(req: any, userId: string, purpose: "login" | "enroll") {
+  if (!req.session?.regenerate) throw new Error("Authentication session is unavailable");
+  await new Promise<void>((resolve, reject) => {
+    req.session.regenerate((error: unknown) => error ? reject(error) : resolve());
+  });
   req.session.pendingMfaUserId = userId;
   req.session.pendingMfaPurpose = purpose;
   req.session.pendingMfaExpiresAt = Date.now() + MFA_CHALLENGE_TTL_MS;
+  await saveMfaSession(req);
 }
 
 function clearPendingMfaChallenge(req: any) {
@@ -326,11 +302,13 @@ export function registerAuthRoutes(app: Express): void {
           .returning();
         if (!updatedUser) return res.status(404).json({ message: "User not found" });
         const mfaRequired = !isSuperAdminMfaVerified(req, userId);
-        return res.json(toPublicAuthUser(updatedUser, mfaRequired, !updatedUser.totpVerified));
+        const requiresTotpSetup = !updatedUser.totpEnabled || !updatedUser.totpVerified;
+        return res.json(toPublicAuthUser(updatedUser, mfaRequired, requiresTotpSetup));
       }
 
       const mfaRequired = shouldBeSuperAdmin && !isSuperAdminMfaVerified(req, userId);
-      res.json(toPublicAuthUser(user, mfaRequired, shouldBeSuperAdmin && !user.totpVerified));
+      const requiresTotpSetup = shouldBeSuperAdmin && (!user.totpEnabled || !user.totpVerified);
+      res.json(toPublicAuthUser(user, mfaRequired, requiresTotpSetup));
     } catch (error) {
       console.error("Error fetching user:", error);
       res.status(500).json({ message: "Failed to fetch user" });
@@ -413,6 +391,9 @@ export function registerAuthRoutes(app: Express): void {
       if (!invitation) {
         return res.status(400).json({ message: "Invalid or expired invitation" });
       }
+      if (invitation.role !== "team_member") {
+        return res.status(403).json({ message: "Only team-member invitations are supported" });
+      }
       
       // Check expiration
       if (new Date() > invitation.expiresAt) {
@@ -455,7 +436,7 @@ export function registerAuthRoutes(app: Express): void {
         .set({ status: "accepted", acceptedAt: new Date() })
         .where(eq(invitations.id, invitation.id));
 
-      setPendingMfaChallenge(req, newUser.id, "enroll");
+      await setPendingMfaChallenge(req, newUser.id, "enroll");
       
       res.status(201).json({
         message: "Registration successful. Complete two-factor setup to continue.",
@@ -550,7 +531,7 @@ export function registerAuthRoutes(app: Express): void {
   // Verify email
   app.get("/api/auth/verify-email/:token", async (req: Request, res: Response) => {
     try {
-      const { token } = req.params;
+      const token = String(req.params.token || "");
       
       const [user] = await db
         .select()
@@ -565,37 +546,35 @@ export function registerAuthRoutes(app: Express): void {
         return res.redirect("/login?error=token_expired");
       }
       
-      // Generate session token for auto-login
-      const sessionToken = crypto.randomBytes(32).toString("hex");
-      const sessionExpires = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days
-      
-      // Mark email as verified and create session
+      // Mark email as verified. Team members must still complete password + TOTP login.
       await db.update(users)
         .set({
           emailVerified: true,
           emailVerificationToken: null,
-          sessionToken,
-          sessionExpires,
-          lastLoginAt: new Date(),
+          ...(user.role === "team_member" ? { sessionToken: null, sessionExpires: null } : {}),
           updatedAt: new Date(),
         })
         .where(eq(users.id, user.id));
-      
-      // Set session cookie
+
+      if (user.role === "team_member" && !user.totpVerified) {
+        await setPendingMfaChallenge(req, user.id, "enroll");
+        return res.redirect("/totp-setup");
+      }
+
+      if (user.role === "team_member") return res.redirect("/login?verified=true");
+
+      const sessionToken = crypto.randomBytes(32).toString("hex");
+      const sessionExpires = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+      await db.update(users)
+        .set({ sessionToken, sessionExpires, lastLoginAt: new Date(), updatedAt: new Date() })
+        .where(eq(users.id, user.id));
       res.cookie("team_session", sessionToken, {
         httpOnly: true,
         secure: process.env.NODE_ENV === "production",
         sameSite: "lax",
-        maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
+        maxAge: 7 * 24 * 60 * 60 * 1000,
         path: "/",
       });
-      
-      // Redirect to TOTP setup if it's a team member
-      if (user.role === "team_member" && !user.totpVerified) {
-        return res.redirect(`/totp-setup?userId=${user.id}`);
-      }
-      
-      // For customers, redirect to user home
       res.redirect("/user-home?verified=true");
     } catch (error) {
       console.error("Error verifying email:", error);
@@ -686,7 +665,7 @@ export function registerAuthRoutes(app: Express): void {
         secret,
         issuer: TOTP_ISSUER,
         account: user.email,
-        logoUrl: TOTP_LOGO_URL,
+        user: toPublicAuthUser(user),
       });
     } catch (error) {
       console.error("Error getting TOTP setup:", error);
@@ -713,8 +692,8 @@ export function registerAuthRoutes(app: Express): void {
       }
       await clearMfaAttempts(user.id, purpose);
 
-      const backupCodes = generateBackupCodes();
-      const hashedBackupCodes = await hashBackupCodes(backupCodes);
+      const backupCodes = generateRecoveryCodes();
+      const hashedBackupCodes = await hashRecoveryCodes(backupCodes);
       await persistBackupCodeHashes(user.id, hashedBackupCodes);
       await db.update(users)
         .set({ totpEnabled: true, totpVerified: true, updatedAt: new Date() })
@@ -730,6 +709,7 @@ export function registerAuthRoutes(app: Express): void {
       res.json({
         message: "TOTP setup complete. Save your backup codes securely - they will only be shown once!",
         backupCodes,
+        user: toPublicAuthUser({ ...user, totpEnabled: true, totpVerified: true }),
       });
     } catch (error) {
       console.error("Error verifying TOTP setup:", error);
@@ -774,17 +754,19 @@ export function registerAuthRoutes(app: Express): void {
       if (!isValidPassword) {
         return res.status(401).json({ message: "Invalid email or password" });
       }
+
+      await clearTeamSession(req, res);
       
       if (!user.totpEnabled || !user.totpVerified) {
         const secret = user.totpSecret || encryptTotpSecret(generateTotpSecret());
         await db.update(users)
           .set({ totpEnabled: true, totpSecret: secret, totpVerified: false, updatedAt: new Date() })
           .where(eq(users.id, user.id));
-        setPendingMfaChallenge(req, user.id, "enroll");
+        await setPendingMfaChallenge(req, user.id, "enroll");
         return res.json({ requiresTotpSetup: true, message: "TOTP setup required" });
       }
 
-      setPendingMfaChallenge(req, user.id, "login");
+      await setPendingMfaChallenge(req, user.id, "login");
       return res.json({ requiresTotp: true, message: "TOTP verification required" });
     } catch (error) {
       console.error("Error during team login:", error);
@@ -837,18 +819,24 @@ export function registerAuthRoutes(app: Express): void {
       const challenge = getPendingMfaChallenge(req, "login");
       if (!challenge) return res.status(401).json({ message: "Login challenge is missing or expired" });
       const [user] = await db.select().from(users).where(eq(users.id, challenge.userId));
-      if (!user || user.isActive === false || !user.totpEnabled || !user.totpVerified) {
+      if (
+        !user ||
+        user.isActive === false ||
+        !user.totpEnabled ||
+        !user.totpVerified ||
+        (user.role !== "team_member" && user.role !== "customer")
+      ) {
         clearPendingMfaChallenge(req);
         return res.status(401).json({ message: "This account cannot complete the MFA challenge" });
       }
-      if (!await reserveMfaAttempt(user.id, "backup")) {
+      if (!await reserveMfaAttempt(user.id, "login")) {
         return res.status(429).json({ message: "Too many attempts. Try again later." });
       }
       const result = await consumeBackupCode(user.id, code, user.backupCodes);
       if (!result.valid) {
         return res.status(401).json({ message: "Invalid backup code" });
       }
-      await clearMfaAttempts(user.id, "backup");
+      await clearMfaAttempts(user.id, "login");
       await createTeamSession(req, res, user, user.role === "customer" ? 7 : 1);
       res.json({
         success: true,
@@ -896,12 +884,12 @@ export function registerAuthRoutes(app: Express): void {
       if (!user || user.isActive === false || !isSuperAdmin(user.id, user.email) || !user.totpEnabled || !user.totpVerified) {
         return res.status(403).json({ message: "SuperAdmin MFA is not enrolled for this account" });
       }
-      if (!await reserveMfaAttempt(user.id, "superadmin_backup")) {
+      if (!await reserveMfaAttempt(user.id, "superadmin_login")) {
         return res.status(429).json({ message: "Too many attempts. Try again later." });
       }
       const result = await consumeBackupCode(user.id, code, user.backupCodes);
       if (!result.valid) return res.status(401).json({ message: "Invalid backup code" });
-      await clearMfaAttempts(user.id, "superadmin_backup");
+      await clearMfaAttempts(user.id, "superadmin_login");
       markSuperAdminMfaVerified(req, user.id);
       await saveMfaSession(req);
       res.json({ success: true, remainingCodes: result.remaining });
@@ -933,8 +921,11 @@ export function registerAuthRoutes(app: Express): void {
         return res.status(401).json({ message: "Account is deactivated" });
       }
 
-      if (isSuperAdmin(user.id, user.email)) {
+      if (user.role === "super_admin" || isSuperAdmin(user.id, user.email)) {
         return res.status(401).json({ message: "Use Replit sign-in for this account" });
+      }
+      if (user.role !== "customer" && user.role !== "team_member") {
+        return res.status(401).json({ message: "This account role cannot use password sign-in" });
       }
       
       // Verify password
@@ -942,6 +933,8 @@ export function registerAuthRoutes(app: Express): void {
       if (!isValidPassword) {
         return res.status(401).json({ message: "Invalid email or password" });
       }
+
+      await clearTeamSession(req, res);
       
       // Email verification bypassed - skip check
       // if (!user.emailVerified) {
@@ -958,10 +951,10 @@ export function registerAuthRoutes(app: Express): void {
           await db.update(users)
             .set({ totpEnabled: true, totpSecret: secret, totpVerified: false, updatedAt: new Date() })
             .where(eq(users.id, user.id));
-          setPendingMfaChallenge(req, user.id, "enroll");
+          await setPendingMfaChallenge(req, user.id, "enroll");
           return res.json({ requiresTotpSetup: true, message: "TOTP setup required" });
         }
-        setPendingMfaChallenge(req, user.id, "login");
+        await setPendingMfaChallenge(req, user.id, "login");
         return res.json({ requiresTotp: true, message: "TOTP verification required" });
       }
       
@@ -1012,7 +1005,7 @@ export function registerAuthRoutes(app: Express): void {
       const userId = req.user.claims.sub;
       const user = await authStorage.getUser(userId);
       
-      if (!user || user.role !== "super_admin") {
+      if (!user || user.role !== "super_admin" || !isSuperAdmin(user.id, user.email)) {
         return res.status(403).json({ message: "Only Super Admin can invite team members" });
       }
       
@@ -1020,6 +1013,9 @@ export function registerAuthRoutes(app: Express): void {
       
       if (!email) {
         return res.status(400).json({ message: "Email is required" });
+      }
+      if (role !== "team_member") {
+        return res.status(400).json({ message: "Only team-member invitations are supported" });
       }
       
       // Check if user already exists
@@ -1103,7 +1099,7 @@ export function registerAuthRoutes(app: Express): void {
       const userId = req.user.claims.sub;
       const user = await authStorage.getUser(userId);
       
-      if (!user || user.role !== "super_admin") {
+      if (!user || user.role !== "super_admin" || !isSuperAdmin(user.id, user.email)) {
         return res.status(403).json({ message: "Only Super Admin can view invitations" });
       }
       
@@ -1121,7 +1117,7 @@ export function registerAuthRoutes(app: Express): void {
       const userId = req.user.claims.sub;
       const user = await authStorage.getUser(userId);
       
-      if (!user || user.role !== "super_admin") {
+      if (!user || user.role !== "super_admin" || !isSuperAdmin(user.id, user.email)) {
         return res.status(403).json({ message: "Only Super Admin can revoke invitations" });
       }
       
@@ -1144,7 +1140,7 @@ export function registerAuthRoutes(app: Express): void {
       const userId = req.user.claims.sub;
       const user = await authStorage.getUser(userId);
       
-      if (!user || user.role !== "super_admin") {
+      if (!user || user.role !== "super_admin" || !isSuperAdmin(user.id, user.email)) {
         return res.status(403).json({ message: "Only Super Admin can resend invitations" });
       }
       
@@ -1211,7 +1207,7 @@ export function registerAuthRoutes(app: Express): void {
       const userId = req.user.claims.sub;
       const user = await authStorage.getUser(userId);
       
-      if (!user || user.role !== "super_admin") {
+      if (!user || user.role !== "super_admin" || !isSuperAdmin(user.id, user.email)) {
         return res.status(403).json({ message: "Only Super Admin can view team members" });
       }
       
@@ -1243,34 +1239,145 @@ export function registerAuthRoutes(app: Express): void {
       const adminId = req.user.claims.sub;
       const admin = await authStorage.getUser(adminId);
       
-      if (!admin || admin.role !== "super_admin") {
+      if (!admin || admin.role !== "super_admin" || !isSuperAdmin(admin.id, admin.email)) {
         return res.status(403).json({ message: "Only Super Admin can manage team members" });
       }
       
       const { id } = req.params;
       const { isActive } = req.body;
+      if (typeof isActive !== "boolean") {
+        return res.status(400).json({ message: "isActive must be a boolean" });
+      }
       
       const [updated] = await db
         .update(users)
-        .set({ isActive, updatedAt: new Date() })
-        .where(eq(users.id, id))
+        .set({
+          isActive,
+          ...(isActive ? {} : { sessionToken: null, sessionExpires: null }),
+          updatedAt: new Date(),
+        })
+        .where(and(eq(users.id, id), eq(users.role, "team_member")))
         .returning();
       
       if (!updated) {
         return res.status(404).json({ message: "User not found" });
       }
       
-      res.json({ message: `User ${isActive ? "activated" : "deactivated"}`, user: updated });
+      res.json({
+        message: `User ${isActive ? "activated" : "deactivated"}`,
+        user: { id: updated.id, email: updated.email, isActive: updated.isActive },
+      });
     } catch (error) {
       console.error("Error updating team member status:", error);
       res.status(500).json({ message: "Failed to update team member status" });
+    }
+  });
+
+  // SuperAdmin resets another team member's MFA only after fresh TOTP confirmation.
+  app.post("/api/auth/team-members/:id/mfa-reset", isAuthenticated, async (req: any, res: Response) => {
+    try {
+      const actorId = String(req.user?.claims?.sub || "");
+      const actor = actorId ? await authStorage.getUser(actorId) : null;
+      if (!actor || !isSuperAdmin(actor.id, actor.email)) {
+        res.status(403).json({ message: "Only the configured SuperAdmin can reset MFA" });
+        return;
+      }
+
+      const targetId = String(req.params.id || "");
+      if (!targetId || targetId === actorId) {
+        res.status(400).json({ message: "Select another team member to reset" });
+        return;
+      }
+      const reasonCode = String(req.body?.reasonCode || "");
+      const code = String(req.body?.totpCode || "");
+      if (!MFA_RESET_REASONS.has(reasonCode)) {
+        res.status(400).json({ message: "Choose a valid reset reason" });
+        return;
+      }
+      if (!/^\d{6}$/.test(code)) {
+        res.status(400).json({ message: "Enter your current six-digit authenticator code" });
+        return;
+      }
+      const [target] = await db.select().from(users).where(and(
+        eq(users.id, targetId),
+        eq(users.role, "team_member"),
+      ));
+      if (!target) {
+        res.status(404).json({ message: "Team member not found" });
+        return;
+      }
+
+      const [admin] = await db.select().from(users).where(eq(users.id, actorId));
+      if (
+        !admin ||
+        !admin.totpEnabled ||
+        !admin.totpVerified ||
+        !admin.totpSecret ||
+        !isSuperAdmin(admin.id, admin.email)
+      ) {
+        res.status(403).json({ message: "Enroll SuperAdmin MFA before resetting another account" });
+        return;
+      }
+      if (!await reserveMfaAttempt(admin.id, "admin_reset")) {
+        res.status(429).json({ message: "Too many attempts. Try again later." });
+        return;
+      }
+      const adminSecret = await readAndUpgradeTotpSecret(admin);
+      if (!verifyTotpCode(code, adminSecret)) {
+        res.status(401).json({ message: "The authenticator code is incorrect" });
+        return;
+      }
+      await clearMfaAttempts(admin.id, "admin_reset");
+
+      const now = new Date();
+      await db.transaction(async (tx) => {
+        await tx.update(authMfaBackupCodes)
+          .set({ revokedAt: now })
+          .where(and(
+            eq(authMfaBackupCodes.userId, target.id),
+            isNull(authMfaBackupCodes.usedAt),
+            isNull(authMfaBackupCodes.revokedAt),
+          ));
+        await tx.update(users)
+          .set({
+            totpEnabled: true,
+            totpSecret: null,
+            totpVerified: false,
+            backupCodes: JSON.stringify([]),
+            sessionToken: null,
+            sessionExpires: null,
+            updatedAt: now,
+          })
+          .where(eq(users.id, target.id));
+        await tx.insert(authMfaRecoveryEvents).values({
+          actorUserId: actor.id,
+          targetUserId: target.id,
+          action: "admin_reset",
+          reasonCode,
+          occurredAt: now,
+        });
+      });
+
+      const notificationSent = await sendMfaResetNotice(
+        target.email || "",
+        target.firstName || undefined,
+        reasonCode,
+      );
+      res.json({
+        success: true,
+        message: "MFA reset. The team member must enroll again at their next login.",
+        notificationSent,
+      });
+    } catch (error) {
+      console.error("Error resetting team member MFA:", error);
+      res.status(500).json({ message: "Failed to reset MFA" });
     }
   });
   
   // Check invitation validity
   app.get("/api/auth/invitations/check/:token", async (req: Request, res: Response) => {
     try {
-      const { token } = req.params;
+      const token = String(req.params.token || "");
       
       const [invitation] = await db
         .select()

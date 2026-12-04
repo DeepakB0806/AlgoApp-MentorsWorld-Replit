@@ -4,14 +4,18 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter }
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useToast } from "@/hooks/use-toast";
+import { useQueryClient } from "@tanstack/react-query";
 import { useLocation } from "wouter";
 import { Shield, CheckCircle, Copy, AlertCircle, Key, Download } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import mwLogo from "@/assets/images/mw-logo.png";
 
 export default function TotpSetup() {
-  const [userId, setUserId] = useState("");
   const [qrCode, setQrCode] = useState("");
   const [secret, setSecret] = useState("");
+  const [issuer, setIssuer] = useState("MentorsWorld");
+  const [account, setAccount] = useState("");
+  const [isSuperAdmin, setIsSuperAdmin] = useState(false);
   const [verificationCode, setVerificationCode] = useState("");
   const [isLoading, setIsLoading] = useState(true);
   const [isVerifying, setIsVerifying] = useState(false);
@@ -21,24 +25,16 @@ export default function TotpSetup() {
   const [showBackupCodes, setShowBackupCodes] = useState(false);
   const [backupCodesCopied, setBackupCodesCopied] = useState(false);
   const { toast } = useToast();
+  const queryClient = useQueryClient();
   const [, navigate] = useLocation();
 
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const id = params.get("userId");
-    
-    if (id) {
-      setUserId(id);
-      fetchTotpSetup(id);
-    } else {
-      setError("User ID not provided");
-      setIsLoading(false);
-    }
+    fetchTotpSetup();
   }, []);
 
-  const fetchTotpSetup = async (id: string) => {
+  const fetchTotpSetup = async () => {
     try {
-      const res = await fetch(`/api/auth/totp/setup/${id}`);
+      const res = await fetch("/api/auth/totp/setup", { credentials: "include" });
       const data = await res.json();
 
       if (!res.ok) {
@@ -47,6 +43,9 @@ export default function TotpSetup() {
 
       setQrCode(data.qrCode);
       setSecret(data.secret);
+      setIssuer(data.issuer || "MentorsWorld");
+      setAccount(data.account || "");
+      setIsSuperAdmin(data.user?.role === "super_admin");
     } catch (error: any) {
       setError(error.message);
     } finally {
@@ -72,7 +71,7 @@ export default function TotpSetup() {
       const res = await fetch("/api/auth/totp/verify-setup", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ userId, code: verificationCode }),
+        body: JSON.stringify({ code: verificationCode }),
       });
 
       const data = await res.json();
@@ -83,14 +82,16 @@ export default function TotpSetup() {
 
       // Store backup codes and show them
       if (data.backupCodes && data.backupCodes.length > 0) {
+        setIsSuperAdmin(data.user?.role === "super_admin");
         setBackupCodes(data.backupCodes);
         setShowBackupCodes(true);
       } else {
+        await queryClient.invalidateQueries({ queryKey: ["/api/auth/user"] });
         toast({
           title: "TOTP Setup Complete",
-          description: "Two-factor authentication is now enabled. You can now log in.",
+          description: "Two-factor authentication is now enabled.",
         });
-        navigate("/login");
+        navigate("/user-home");
       }
     } catch (error: any) {
       toast({
@@ -132,12 +133,13 @@ export default function TotpSetup() {
     });
   };
 
-  const handleContinueToLogin = () => {
+  const handleContinueToLogin = async () => {
+    await queryClient.invalidateQueries({ queryKey: ["/api/auth/user"] });
     toast({
       title: "TOTP Setup Complete",
-      description: "Two-factor authentication is now enabled. You can now log in.",
+      description: "Two-factor authentication is enabled. You can continue to the app.",
     });
-    navigate("/login");
+    navigate("/user-home");
   };
 
   if (isLoading) {
@@ -186,9 +188,10 @@ export default function TotpSetup() {
       <div className="min-h-screen bg-background flex items-center justify-center p-4">
         <div className="w-full max-w-md">
           <div className="text-center mb-8">
-            <h1 className="text-lg font-bold text-foreground">
-              MentorsWorld Algo Trading Platform
-            </h1>
+            <div className="inline-flex items-center gap-2">
+              <img src={mwLogo} alt="MentorsWorld" className="h-8 w-8 object-contain" />
+              <h1 className="text-lg font-bold text-foreground">MentorsWorld Algo Trading</h1>
+            </div>
             <p className="text-muted-foreground mt-2">Backup Recovery Codes</p>
           </div>
 
@@ -255,13 +258,13 @@ export default function TotpSetup() {
                 onClick={handleContinueToLogin}
                 data-testid="button-continue-to-login"
               >
-                I've Saved My Codes - Continue to Login
+                I've Saved My Codes - Continue to App
               </Button>
             </CardContent>
 
             <CardFooter>
               <p className="text-xs text-muted-foreground text-center w-full">
-                If you run out of backup codes, you can regenerate them from your account settings.
+                If you run out of backup codes, ask the SuperAdmin to reset MFA before enrolling again.
               </p>
             </CardFooter>
           </Card>
@@ -274,9 +277,12 @@ export default function TotpSetup() {
     <div className="min-h-screen bg-background flex items-center justify-center p-4">
       <div className="w-full max-w-md">
         <div className="text-center mb-8">
-          <h1 className="text-lg font-bold text-foreground" data-testid="text-totp-title">
-            MentorsWorld Algo Trading Platform
-          </h1>
+          <div className="inline-flex items-center gap-2">
+            <img src={mwLogo} alt="MentorsWorld" className="h-9 w-9 object-contain" />
+            <h1 className="text-lg font-bold text-foreground" data-testid="text-totp-title">
+              MentorsWorld Algo Trading
+            </h1>
+          </div>
           <p className="text-muted-foreground mt-2">Two-Factor Authentication Setup</p>
         </div>
 
@@ -287,14 +293,15 @@ export default function TotpSetup() {
               Set Up Authenticator
             </CardTitle>
             <CardDescription>
-              Scan the QR code with your authenticator app (Google Authenticator, Authy, etc.)
+              Scan this QR code with your authenticator app. The account will be labeled {issuer}
+              {account ? ` · ${account}` : ""}.
             </CardDescription>
           </CardHeader>
 
           <CardContent className="space-y-6">
             <div className="flex justify-center">
               {qrCode && (
-                <img
+              <img
                   src={qrCode}
                   alt="TOTP QR Code"
                   className="w-48 h-48 border rounded-lg"
@@ -302,6 +309,11 @@ export default function TotpSetup() {
                 />
               )}
             </div>
+            <p className="text-xs text-muted-foreground text-center">
+              The MentorsWorld logo is shown here and the issuer label is embedded in the standard
+              authenticator record. Authenticator apps choose their own account icons; the QR
+              standard does not guarantee a custom logo inside those apps.
+            </p>
 
             <div className="space-y-2">
               <Label className="text-xs text-muted-foreground">
@@ -358,7 +370,9 @@ export default function TotpSetup() {
 
           <CardFooter>
             <p className="text-xs text-muted-foreground text-center w-full">
-              You'll need to enter a code from your authenticator app every time you log in
+              {isSuperAdmin
+                ? "SuperAdmin two-factor authentication is required before accessing the app."
+                : "You'll need to enter a code from your authenticator app every time you log in."}
             </p>
           </CardFooter>
         </Card>

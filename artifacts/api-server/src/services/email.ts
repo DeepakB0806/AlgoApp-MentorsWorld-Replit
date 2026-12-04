@@ -283,3 +283,52 @@ The AlgoTrading Team
     htmlContent,
   });
 }
+
+export async function sendMfaResetNotice(
+  email: string,
+  firstName?: string,
+  reasonCode?: string,
+): Promise<boolean> {
+  if (!email) return false;
+  const name = firstName?.trim() || "there";
+  const reasonLabels: Record<string, string> = {
+    user_lost_authenticator: "the authenticator device was lost",
+    user_lost_backup_codes: "the recovery codes were lost",
+    suspected_compromise: "a possible account security issue was reported",
+  };
+  const reason = reasonLabels[reasonCode || ""] || "an account recovery request";
+  const escapedName = name.replace(/[&<>"']/g, (character) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  })[character]!);
+  const textContent = [
+    `Hi ${name},`,
+    "",
+    `A SuperAdmin reset your two-factor authentication because ${reason}.`,
+    "Your existing authenticator and recovery codes have been revoked, and other active sessions were signed out.",
+    "At your next sign-in, use your password and follow the required setup steps to enroll a new authenticator.",
+    "If you did not expect this reset, contact your platform administrator immediately.",
+    "",
+    "MentorsWorld Algo Trading",
+  ].join("\n");
+  const htmlContent = `<!DOCTYPE html>
+<html><body style="font-family:Arial,sans-serif;line-height:1.6;color:#1e293b;max-width:600px;margin:0 auto;padding:24px">
+  <h2>Two-factor authentication reset</h2>
+  <p>Hi ${escapedName},</p>
+  <p>A SuperAdmin reset your two-factor authentication because ${reason}.</p>
+  <p>Your existing authenticator and recovery codes have been revoked, and other active sessions were signed out.</p>
+  <p>At your next sign-in, use your password and follow the required steps to enroll a new authenticator.</p>
+  <p>If you did not expect this reset, contact your platform administrator immediately.</p>
+  <p>MentorsWorld Algo Trading</p>
+</body></html>`;
+  return sendEmail({
+    to: email,
+    toName: name,
+    subject: "Two-factor authentication reset",
+    textContent,
+    htmlContent,
+  });
+}

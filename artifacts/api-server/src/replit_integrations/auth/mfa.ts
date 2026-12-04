@@ -8,6 +8,18 @@ const ATTEMPT_LIMIT = 5;
 const ATTEMPT_WINDOW_MS = 10 * 60 * 1000;
 const LOCKOUT_MS = 15 * 60 * 1000;
 const TOTP_SECRET_PREFIX = "mwenc:v1:";
+export const RECOVERY_CODE_COUNT = 8;
+
+export function generateRecoveryCodes(): string[] {
+  return Array.from({ length: RECOVERY_CODE_COUNT }, () => {
+    const code = crypto.randomBytes(8).toString("hex").toUpperCase();
+    return code.match(/.{1,4}/g)!.join("-");
+  });
+}
+
+export async function hashRecoveryCodes(codes: string[]): Promise<string[]> {
+  return Promise.all(codes.map((code) => bcrypt.hash(code.replace(/-/g, ""), 10)));
+}
 
 function getTotpEncryptionKey(): Buffer {
   const secret = process.env.SESSION_SECRET;

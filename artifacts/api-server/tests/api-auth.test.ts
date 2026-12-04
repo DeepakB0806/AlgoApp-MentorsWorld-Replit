@@ -57,14 +57,49 @@ test("authenticated customers may read but cannot write application APIs", () =>
 
 test("team and Replit-authenticated users may write application APIs", () => {
   const team = runAccessCheck("POST", "/api/strategy-plans", {
-    teamUser: { id: "team-1", role: "team_member" },
+    teamUser: { id: "team-1", role: "team_member", totpEnabled: true, totpVerified: true },
   });
   assert.equal(team.nextCalled, true);
 
   const replit = runAccessCheck("POST", "/api/strategy-plans", {
-    user: { claims: { sub: "replit-user-1" }, expires_at: Math.floor(Date.now() / 1000) + 60 },
+    user: {
+      claims: { sub: "replit-admin", email: "webadmin@mentorsworld.org" },
+      expires_at: Math.floor(Date.now() / 1000) + 60,
+    },
+    session: {
+      superAdminMfaUserId: "replit-admin",
+      superAdminMfaVerifiedAt: Date.now(),
+    },
   });
   assert.equal(replit.nextCalled, true);
+});
+
+test("team members without verified TOTP and non-admin OIDC users cannot write", () => {
+  const teamWithoutTotp = runAccessCheck("POST", "/api/strategy-plans", {
+    teamUser: { id: "team-2", role: "team_member", totpEnabled: true, totpVerified: false },
+  });
+  assert.equal(teamWithoutTotp.statusCode, 401);
+  assert.equal(teamWithoutTotp.nextCalled, false);
+
+  const otherOidcUser = runAccessCheck("POST", "/api/strategy-plans", {
+    user: {
+      claims: { sub: "oidc-user", email: "other@example.org" },
+      expires_at: Math.floor(Date.now() / 1000) + 60,
+    },
+  });
+  assert.equal(otherOidcUser.statusCode, 403);
+  assert.equal(otherOidcUser.nextCalled, false);
+});
+
+test("SuperAdmin OIDC sessions require recent MFA verification for protected APIs", () => {
+  const result = runAccessCheck("GET", "/api/strategy-plans", {
+    user: {
+      claims: { sub: "replit-admin", email: "webadmin@mentorsworld.org" },
+      expires_at: Math.floor(Date.now() / 1000) + 60,
+    },
+  });
+  assert.equal(result.statusCode, 403);
+  assert.equal(result.nextCalled, false);
 });
 
 test("only exact external integration routes bypass browser-session authentication", () => {

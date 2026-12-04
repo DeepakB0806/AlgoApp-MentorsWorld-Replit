@@ -76,6 +76,19 @@ test("Broker API keeps its scroll-container marker", async () => {
   assert.match(source, /<AuthenticatedPageShell testId="broker-api-scroll-container">/);
 });
 
+test("TOTP setup shows MentorsWorld branding and uses only the standard issuer label", async () => {
+  const ui = await readSource("pages/totp-setup.tsx");
+  const authRoutes = await readFile(
+    join(here, "../../../artifacts/api-server/src/replit_integrations/auth/routes.ts"),
+    "utf8",
+  );
+
+  assert.match(ui, /@\/assets\/images\/mw-logo\.png/);
+  assert.match(ui, /Authenticator apps choose their own account icons/);
+  assert.match(authRoutes, /const TOTP_ISSUER = "MentorsWorld"/);
+  assert.doesNotMatch(authRoutes, /TOTP_LOGO_URL|[?&]image=/);
+});
+
 test("Archived broker profiles moved from Broker API to the Kotak archive section", async () => {
   const source = await readSource("pages/broker-api.tsx");
   const settings = await readSource("pages/settings.tsx");

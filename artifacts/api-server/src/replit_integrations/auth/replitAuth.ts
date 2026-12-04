@@ -183,7 +183,10 @@ export const isAuthenticated: RequestHandler = async (req, res, next) => {
       res.status(403).json({ message: "This account role cannot use a local session" });
       return;
     }
-    if ((teamUser.role === "team_member" || teamUser.totpEnabled) && !teamUser.totpVerified) {
+    if (
+      (teamUser.role === "team_member" && (!teamUser.totpEnabled || !teamUser.totpVerified)) ||
+      (teamUser.role === "customer" && teamUser.totpEnabled && !teamUser.totpVerified)
+    ) {
       res.status(401).json({ message: "A valid local account session is required" });
       return;
     }

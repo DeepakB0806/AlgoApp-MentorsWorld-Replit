@@ -87,11 +87,10 @@ export default function Register() {
 
       toast({
         title: "Registration Successful",
-        description: "Your account has been created. Please check your email for verification.",
+        description: "Your account has been created. Set up two-factor authentication to continue.",
       });
 
-      // For now, skip email verification and go to TOTP setup
-      navigate(`/totp-setup?userId=${data.userId}`);
+      navigate("/totp-setup");
     } catch (error: any) {
       toast({
         title: "Registration Failed",

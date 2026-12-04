@@ -1018,3 +1018,27 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 1. Run `pnpm --filter @workspace/mentors-world run typecheck`, `pnpm --filter @workspace/mentors-world run test:ui-layout`, `pnpm run test:regression-gates`, and `PORT=5173 BASE_PATH=/ pnpm --filter @workspace/mentors-world run build`.
 2. Source-level responsive tests passed. Authenticated browser tests were skipped because no saved test session was configured; preview screenshots showed the sign-in page, so the signed-in card rendering was not visually verified in-browser.
 3. Confirm the expanded HSI and SFeed diagnostics still use their existing status endpoints and that no API, database, or broker runtime files changed.
+
+### [MILESTONE] Enforce Team and SuperAdmin two-factor authentication — verified 2026-12-04
+
+**Task:** #381 — Secure Team and SuperAdmin 2FA
+
+**What changed:** Added a session-bound SuperAdmin TOTP gate after Replit OIDC, strengthened Team Member enrollment/login challenges, and added database-backed one-time recovery codes, shared attempt throttling, and audited SuperAdmin reset/re-enrollment controls. The Development MFA tables already existed, so no schema push was needed; Production was not changed or published.
+
+**Key files:**
+- `artifacts/api-server/src/replit_integrations/auth/routes.ts` — binds enrollment and verification to the authenticated account, enforces the exact SuperAdmin identity, and adds guarded team recovery/reset flows.
+- `artifacts/api-server/src/replit_integrations/auth/replitAuth.ts` — blocks pending or unverified MFA sessions from protected API routes.
+- `artifacts/api-server/src/replit_integrations/auth/mfa.ts` — encrypts TOTP secrets, hashes high-entropy recovery codes, and uses database-backed throttling and atomic code consumption.
+- `artifacts/api-server/src/index.ts` — imports legacy recovery-code hashes at startup and logs counts without logging user data or secrets.
+- `artifacts/mentors-world/src/hooks/use-auth.tsx`, `artifacts/mentors-world/src/pages/totp-setup.tsx`, and `artifacts/mentors-world/src/pages/totp-verify.tsx` — route SuperAdmin users through required enrollment or verification and clearly explain authenticator branding limits.
+- `artifacts/mentors-world/src/pages/user-management.tsx` — gives the SuperAdmin an audited reset/re-enrollment action for another team member.
+- `docs/security/task-381-rollback.md` — records the current rollback limitation and the need for a compatible Development database checkpoint before real enrollment.
+
+**How it works:** The SuperAdmin must complete TOTP setup at the next OIDC login and verify TOTP on subsequent access; browser-supplied user IDs cannot identify MFA accounts. Team login uses short-lived session challenges. Recovery codes are hashed, consumed once, and cannot be retrieved; another team member's reset requires the SuperAdmin's fresh authenticator code, a fixed reason, session/code revocation, and notification. The setup page displays the MentorsWorld logo and issuer label, but TOTP QR standards cannot guarantee that an authenticator app will store a custom icon.
+
+**Diagnostic — if this breaks, check:**
+1. `pnpm --filter @workspace/api-server run build`, `pnpm --filter @workspace/api-server run test:auth`, `NODE_ENV=development MFA_DB_INTEGRATION=1 pnpm --filter @workspace/api-server exec tsx --test tests/mfa-persistence.integration.test.ts tests/mfa-team-auth.integration.test.ts`, `pnpm --filter @workspace/mentors-world run typecheck`, `pnpm --filter @workspace/mentors-world run test:layout`, and `pnpm run test:regression-gates` passed. The two disposable Development database tests passed and their test users/codes were confirmed removed.
+2. API strict typecheck still reports 112 diagnostics across existing project code; the new MFA reset handler has no typecheck diagnostic. The API build and configured regression gates pass.
+3. A signed-in SuperAdmin browser flow and real authenticator QR/logo scan were not tested; no test login or authenticator secret was used. Follow-up Tasks #382 and #383 cover those checks.
+4. No specific pre-change Agent checkpoint/database restore point was verified. The Git tag `task-381-pre-mfa-baseline` is code-only, not a database checkpoint. Do not enroll a real Development SuperAdmin until a suitable checkpoint with its Database restore option is confirmed; see `docs/security/task-381-rollback.md`.
+5. Only Development API and web workflows were restarted. Development Current v3 HSI and SFeed authenticated after restart. No Production schema, data, deployment, or publishing action was performed. Task #384 covers a separate Production rollout review.

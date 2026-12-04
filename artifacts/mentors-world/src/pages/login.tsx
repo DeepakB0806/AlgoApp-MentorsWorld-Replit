@@ -18,7 +18,6 @@ export default function Login() {
   const [showPassword, setShowPassword] = useState(false);
   const [totpCode, setTotpCode] = useState("");
   const [backupCode, setBackupCode] = useState("");
-  const [userId, setUserId] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const [resendingEmail, setResendingEmail] = useState(false);
   const { toast } = useToast();
@@ -71,12 +70,11 @@ export default function Login() {
       }
 
       if (data.requiresTotpSetup) {
-        navigate(`/totp-setup?userId=${data.userId}`);
+        navigate("/totp-setup");
         return;
       }
 
       if (data.requiresTotp) {
-        setUserId(data.userId);
         setStep("totp");
         toast({
           title: "Verification Required",
@@ -109,7 +107,7 @@ export default function Login() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "include",
-        body: JSON.stringify({ userId, code: totpCode }),
+        body: JSON.stringify({ code: totpCode }),
       });
 
       const data = await res.json();
@@ -145,7 +143,7 @@ export default function Login() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "include",
-        body: JSON.stringify({ userId, code: backupCode }),
+        body: JSON.stringify({ code: backupCode }),
       });
 
       const data = await res.json();
@@ -381,17 +379,17 @@ export default function Login() {
                   <Input
                     id="backup"
                     type="text"
-                    placeholder="XXXX-XXXX"
+                    placeholder="XXXX-XXXX-XXXX-XXXX"
                     value={backupCode}
-                    onChange={(e) => setBackupCode(e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, "").slice(0, 9))}
+                    onChange={(e) => setBackupCode(e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, "").slice(0, 19))}
                     className="text-center text-2xl tracking-widest font-mono"
-                    maxLength={9}
+                    maxLength={19}
                     required
                     autoFocus
                     data-testid="input-backup-code"
                   />
                   <p className="text-xs text-muted-foreground text-center">
-                    Enter one of your 8-character backup codes (format: XXXX-XXXX)
+                    Enter one of your one-time recovery codes
                   </p>
                 </div>
 

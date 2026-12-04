@@ -63,6 +63,9 @@ export default function UserManagement() {
   const [isInviteDialogOpen, setIsInviteDialogOpen] = useState(false);
   const [resendingId, setResendingId] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
+  const [mfaResetTarget, setMfaResetTarget] = useState<TeamMember | null>(null);
+  const [mfaResetReason, setMfaResetReason] = useState("");
+  const [mfaResetCode, setMfaResetCode] = useState("");
   const { toast } = useToast();
 
   const { data: invitations = [], isLoading: loadingInvitations } = useQuery<Invitation[]>({
@@ -130,6 +133,37 @@ export default function UserManagement() {
     onError: (error: any) => {
       toast({
         title: "Failed to Update User",
+        description: error.message,
+        variant: "destructive",
+      });
+    },
+  });
+
+  const resetMfaMutation = useMutation({
+    mutationFn: async () => {
+      if (!mfaResetTarget) throw new Error("Choose a team member");
+      const response = await apiRequest(
+        "POST",
+        `/api/auth/team-members/${mfaResetTarget.id}/mfa-reset`,
+        { reasonCode: mfaResetReason, totpCode: mfaResetCode },
+      );
+      return response.json() as Promise<{ message: string; notificationSent: boolean }>;
+    },
+    onSuccess: (data) => {
+      queryClient.invalidateQueries({ queryKey: ["/api/auth/team-members"] });
+      toast({
+        title: "Two-factor authentication reset",
+        description: data.notificationSent
+          ? `${data.message} An email notice was sent.`
+          : `${data.message} Email notification could not be sent.`,
+      });
+      setMfaResetTarget(null);
+      setMfaResetReason("");
+      setMfaResetCode("");
+    },
+    onError: (error: any) => {
+      toast({
+        title: "Could not reset two-factor authentication",
         description: error.message,
         variant: "destructive",
       });
@@ -336,6 +370,18 @@ export default function UserManagement() {
                           )}
                         </div>
                         <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => {
+                            setMfaResetTarget(member);
+                            setMfaResetReason("");
+                            setMfaResetCode("");
+                          }}
+                          data-testid={`button-reset-mfa-${member.id}`}
+                        >
+                          Reset 2FA
+                        </Button>
+                        <Button
                           variant="ghost"
                           size="sm"
                           onClick={() => toggleUserStatusMutation.mutate({ 
@@ -357,6 +403,80 @@ export default function UserManagement() {
               )}
             </CardContent>
           </Card>
+
+          <Dialog
+            open={Boolean(mfaResetTarget)}
+            onOpenChange={(open) => {
+              if (!open && !resetMfaMutation.isPending) {
+                setMfaResetTarget(null);
+                setMfaResetReason("");
+                setMfaResetCode("");
+              }
+            }}
+          >
+            <DialogContent>
+              <DialogHeader>
+                <DialogTitle>Reset team member 2FA?</DialogTitle>
+                <DialogDescription>
+                  This signs out {mfaResetTarget?.email}, revokes their current recovery codes,
+                  and requires new authenticator enrollment at their next login. The reset cannot
+                  reveal or restore old codes.
+                </DialogDescription>
+              </DialogHeader>
+              <div className="space-y-4">
+                <div className="space-y-2">
+                  <Label htmlFor="mfa-reset-reason">Reason</Label>
+                  <Select value={mfaResetReason} onValueChange={setMfaResetReason}>
+                    <SelectTrigger id="mfa-reset-reason">
+                      <SelectValue placeholder="Choose a reason" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="user_lost_authenticator">Authenticator lost</SelectItem>
+                      <SelectItem value="user_lost_backup_codes">Recovery codes lost</SelectItem>
+                      <SelectItem value="suspected_compromise">Possible compromise</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="mfa-reset-code">Your current SuperAdmin authenticator code</Label>
+                  <Input
+                    id="mfa-reset-code"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    value={mfaResetCode}
+                    onChange={(event) => setMfaResetCode(event.target.value.replace(/\D/g, "").slice(0, 6))}
+                    placeholder="000000"
+                    maxLength={6}
+                    className="text-center text-xl tracking-widest"
+                  />
+                </div>
+              </div>
+              <DialogFooter>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setMfaResetTarget(null)}
+                  disabled={resetMfaMutation.isPending}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="button"
+                  variant="destructive"
+                  onClick={() => resetMfaMutation.mutate()}
+                  disabled={
+                    resetMfaMutation.isPending ||
+                    !mfaResetReason ||
+                    mfaResetCode.length !== 6 ||
+                    !mfaResetTarget
+                  }
+                  data-testid="button-confirm-mfa-reset"
+                >
+                  {resetMfaMutation.isPending ? "Resetting…" : "Confirm reset and sign out"}
+                </Button>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
 
           <Card>
             <CardHeader>

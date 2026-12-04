@@ -52,6 +52,7 @@ const BrokerApi = lazy(() => import("@/pages/broker-api"));
 const Register = lazy(() => import("@/pages/register"));
 const Signup = lazy(() => import("@/pages/signup"));
 const TotpSetup = lazy(() => import("@/pages/totp-setup"));
+const TotpVerify = lazy(() => import("@/pages/totp-verify"));
 const UserManagement = lazy(() => import("@/pages/user-management"));
 const Settings = lazy(() => import("@/pages/settings"));
 
@@ -97,6 +98,9 @@ function Router() {
         </Route>
         <Route path="/totp-setup">
           <TotpSetup />
+        </Route>
+        <Route path="/totp-verify">
+          <TotpVerify />
         </Route>
         {protectedRoutes.map(({ path, page: Page, access }) => (
           <Route key={path} path={path}>
