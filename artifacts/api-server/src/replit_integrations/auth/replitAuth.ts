@@ -7,7 +7,7 @@ import type { Express, RequestHandler } from "express";
 import memoize from "memoizee";
 import connectPg from "connect-pg-simple";
 import { authStorage } from "./storage";
-import { hasLocalSuperAdminMfa } from "./local-mfa-session";
+import { hasLocalSuperAdminMfa, isReplitOidcSuperAdmin, SUPER_ADMIN_EMAIL } from "./local-mfa-session";
 import {
   clearLocalAuthSession,
   getEndSessionParameters,
@@ -125,6 +125,10 @@ export async function setupAuth(app: Express) {
     tokens: client.TokenEndpointResponse & client.TokenEndpointResponseHelpers,
     verified: passport.AuthenticateCallback
   ) => {
+    if (String(tokens.claims().email || "").toLowerCase() === SUPER_ADMIN_EMAIL) {
+      verified(null, false, { code: "LOCAL_SUPER_ADMIN_LOGIN_REQUIRED" });
+      return;
+    }
     const user = {};
     updateUserSession(user, tokens);
     await upsertUser(tokens.claims());
@@ -167,7 +171,7 @@ export async function setupAuth(app: Express) {
     ensureStrategy(req.hostname);
     passport.authenticate(`replitauth:${req.hostname}`, {
       successReturnToOrRedirect: "/",
-      failureRedirect: "/api/login",
+      failureRedirect: "/login?error=local_auth_required",
     })(req, res, next);
   });
 
@@ -212,19 +216,16 @@ export const isAuthenticated: RequestHandler = async (req, res, next) => {
     return res.status(401).json({ message: "Unauthorized" });
   }
 
+  if (isReplitOidcSuperAdmin(req)) {
+    res.status(403).json({
+      code: "LOCAL_SUPER_ADMIN_LOGIN_REQUIRED",
+      message: "Use the application password sign-in and required two-factor verification for this account",
+    });
+    return;
+  }
+
   const now = Math.floor(Date.now() / 1000);
   if (now <= user.expires_at) {
-    const claims = user.claims;
-    if (String(claims?.email || "").toLowerCase() === "webadmin@mentorsworld.org") {
-      const session = (req as any).session;
-      const verifiedAt = Number(session?.superAdminMfaVerifiedAt || 0);
-      const verifiedForUser = session?.superAdminMfaUserId === claims?.sub;
-      const isFresh = verifiedAt > 0 && Date.now() - verifiedAt <= 12 * 60 * 60 * 1000;
-      if (!verifiedForUser || !isFresh) {
-        res.status(403).json({ code: "MFA_REQUIRED", message: "SuperAdmin two-factor verification is required" });
-        return;
-      }
-    }
     return next();
   }
 
@@ -238,16 +239,12 @@ export const isAuthenticated: RequestHandler = async (req, res, next) => {
     const config = await getOidcConfig();
     const tokenResponse = await client.refreshTokenGrant(config, refreshToken);
     updateUserSession(user, tokenResponse);
-    const claims = user.claims;
-    if (String(claims?.email || "").toLowerCase() === "webadmin@mentorsworld.org") {
-      const session = (req as any).session;
-      const verifiedAt = Number(session?.superAdminMfaVerifiedAt || 0);
-      const verifiedForUser = session?.superAdminMfaUserId === claims?.sub;
-      const isFresh = verifiedAt > 0 && Date.now() - verifiedAt <= 12 * 60 * 60 * 1000;
-      if (!verifiedForUser || !isFresh) {
-        res.status(403).json({ code: "MFA_REQUIRED", message: "SuperAdmin two-factor verification is required" });
-        return;
-      }
+    if (isReplitOidcSuperAdmin(req)) {
+      res.status(403).json({
+        code: "LOCAL_SUPER_ADMIN_LOGIN_REQUIRED",
+        message: "Use the application password sign-in and required two-factor verification for this account",
+      });
+      return;
     }
     return next();
   } catch (error) {

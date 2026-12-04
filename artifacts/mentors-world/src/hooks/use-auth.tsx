@@ -8,9 +8,6 @@ interface AuthUser {
   firstName: string | null;
   lastName: string | null;
   role: "super_admin" | "team_member" | "customer";
-  mfaRequired?: boolean;
-  requiresTotpSetup?: boolean;
-  requiresTotpVerification?: boolean;
 }
 
 interface AuthContextType {
@@ -108,11 +105,6 @@ export function ProtectedRoute({ children, requiredRole, allowedRoles }: Protect
       return;
     }
 
-    if (user?.role === "super_admin" && user.mfaRequired) {
-      navigate(user.requiresTotpSetup ? "/totp-setup" : "/totp-verify");
-      return;
-    }
-
     if (requiredRole && user?.role !== requiredRole) {
       navigate("/");
       return;
@@ -136,10 +128,6 @@ export function ProtectedRoute({ children, requiredRole, allowedRoles }: Protect
   }
 
   if (!isAuthenticated) {
-    return null;
-  }
-
-  if (user?.role === "super_admin" && user.mfaRequired) {
     return null;
   }
 

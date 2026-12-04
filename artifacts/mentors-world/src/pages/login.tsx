@@ -45,6 +45,13 @@ export default function Login() {
         variant: "destructive",
       });
     }
+    if (params.get("error") === "local_auth_required") {
+      toast({
+        title: "Use the app sign-in form",
+        description: "This account signs in with its MentorsWorld password and required two-factor verification.",
+        variant: "destructive",
+      });
+    }
   }, []);
 
   const handleCredentialsSubmit = async (e: React.FormEvent) => {

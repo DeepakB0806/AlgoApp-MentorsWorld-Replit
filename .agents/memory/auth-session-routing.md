@@ -32,3 +32,9 @@ The designated SuperAdmin uses the same email/password form as existing users, w
 **Why:** The user explicitly chose to restore password-plus-2FA after an OIDC-only restriction locked the previously working SuperAdmin account out. Adding MFA must not silently replace its first factor.
 
 **How to apply:** Preserve password verification, session-bound enrollment/challenges, and MFA enforcement on protected APIs together. Existing password-only SuperAdmin sessions must not become valid merely because the account enrolls later. Keep OIDC support separate.
+
+Do not infer SuperAdmin privileges from a Replit OIDC email claim. The exact designated address must use its local password plus required TOTP; reject that address from OIDC while retaining OIDC for other accounts.
+
+**Why:** The user clarified that Replit OIDC is not the SuperAdmin identity provider and did not authorize it as a SuperAdmin first factor.
+
+**How to apply:** Block the designated address at OIDC callback and protected API boundaries, and ensure OIDC role helpers never return `super_admin` based on email.

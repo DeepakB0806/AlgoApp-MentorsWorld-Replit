@@ -1,3 +1,5 @@
+import { SUPER_ADMIN_EMAIL } from "../replit_integrations/auth/local-mfa-session";
+
 export function parseNumeric(value: unknown): number | undefined {
   if (value === null || value === undefined || value === "") return undefined;
   const num = typeof value === "number" ? value : parseFloat(String(value));
@@ -9,10 +11,8 @@ export function getUserFromRequest(req: any): { id: string; role: string } | nul
     return { id: req.teamUser.id, role: req.teamUser.role };
   }
   if (req.user?.claims?.sub) {
-    const role = String(req.user.claims.email || "").toLowerCase() === "webadmin@mentorsworld.org"
-      ? "super_admin"
-      : "customer";
-    return { id: req.user.claims.sub, role };
+    if (String(req.user.claims.email || "").toLowerCase() === SUPER_ADMIN_EMAIL) return null;
+    return { id: req.user.claims.sub, role: "customer" };
   }
   return null;
 }

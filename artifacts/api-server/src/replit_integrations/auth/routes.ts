@@ -9,7 +9,7 @@ import bcrypt from "bcryptjs";
 import speakeasy from "speakeasy";
 import QRCode from "qrcode";
 import crypto from "crypto";
-import { bindLocalSuperAdminMfa, hasLocalSuperAdminMfa, isDesignatedSuperAdmin } from "./local-mfa-session";
+import { bindLocalSuperAdminMfa, isDesignatedSuperAdmin, isReplitOidcSuperAdmin, SUPER_ADMIN_EMAIL } from "./local-mfa-session";
 import { sendVerificationEmail, sendTeamInvitationEmail, sendMfaResetNotice, getBaseUrlFromRequest } from "../../services/email";
 import {
   backfillLegacyBackupCodes,
@@ -23,9 +23,6 @@ import {
   reserveMfaAttempt,
 } from "./mfa";
 
-// Super Admin email - this email will have super admin privileges
-const SUPER_ADMIN_EMAIL = "webadmin@mentorsworld.org";
-
 // Helper to check if user is Super Admin
 function isSuperAdmin(userId: string, email?: string | null): boolean {
   // Super Admin is determined by email match
@@ -33,7 +30,7 @@ function isSuperAdmin(userId: string, email?: string | null): boolean {
   return email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase();
 }
 
-function toPublicAuthUser(user: typeof users.$inferSelect, mfaRequired = false, requiresTotpSetup = false) {
+function toPublicAuthUser(user: typeof users.$inferSelect) {
   return {
     id: user.id,
     email: user.email,
@@ -41,9 +38,6 @@ function toPublicAuthUser(user: typeof users.$inferSelect, mfaRequired = false, 
     lastName: user.lastName,
     profileImageUrl: user.profileImageUrl,
     role: user.role === "super_admin" && !isSuperAdmin(user.id, user.email) ? "customer" : user.role,
-    mfaRequired,
-    requiresTotpSetup,
-    requiresTotpVerification: mfaRequired && !requiresTotpSetup,
   };
 }
 
@@ -78,7 +72,6 @@ function generateTotpUri(email: string, secret: string): string {
 }
 
 const MFA_CHALLENGE_TTL_MS = 10 * 60 * 1000;
-const SUPER_ADMIN_MFA_TTL_MS = 12 * 60 * 60 * 1000;
 const MFA_RESET_REASONS = new Set([
   "user_lost_authenticator",
   "user_lost_backup_codes",
@@ -122,37 +115,12 @@ function getPendingMfaChallenge(
   return { userId: String(session.pendingMfaUserId), purpose: session.pendingMfaPurpose };
 }
 
-function isAuthenticatedSuperAdmin(req: any): boolean {
-  const claims = req.user?.claims;
-  return Boolean(
-    req.isAuthenticated?.() &&
-    claims?.sub &&
-    typeof claims?.email === "string" &&
-    claims.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase()
-  );
-}
-
-function isSuperAdminMfaVerified(req: any, userId: string): boolean {
-  const session = req.session;
-  const verifiedAt = Number(session?.superAdminMfaVerifiedAt || 0);
-  return session?.superAdminMfaUserId === userId &&
-    verifiedAt > 0 &&
-    Date.now() - verifiedAt <= SUPER_ADMIN_MFA_TTL_MS;
-}
-
 async function getMfaSetupAccount(req: any) {
-  let userId: string | null = null;
-  const oidcSuperAdmin = isAuthenticatedSuperAdmin(req);
-  if (oidcSuperAdmin) {
-    userId = String(req.user.claims.sub);
-  } else {
-    userId = getPendingMfaChallenge(req, "enroll")?.userId ?? null;
-  }
+  const userId = getPendingMfaChallenge(req, "enroll")?.userId ?? null;
   if (!userId) return null;
   const [user] = await db.select().from(users).where(eq(users.id, userId));
   if (!user || user.isActive === false) return null;
-  if (oidcSuperAdmin && !isSuperAdmin(user.id, user.email)) return null;
-  if (!oidcSuperAdmin && user.role !== "team_member" &&
+  if (user.role !== "team_member" &&
       !isDesignatedSuperAdmin(user) && !(user.role === "customer" && user.totpEnabled)) return null;
   return user;
 }
@@ -166,11 +134,6 @@ async function readAndUpgradeTotpSecret(user: typeof users.$inferSelect): Promis
       .where(eq(users.id, user.id));
   }
   return decoded.secret;
-}
-
-function markSuperAdminMfaVerified(req: any, userId: string) {
-  req.session.superAdminMfaUserId = userId;
-  req.session.superAdminMfaVerifiedAt = Date.now();
 }
 
 async function saveMfaSession(req: any): Promise<void> {
@@ -282,7 +245,7 @@ export function registerAuthRoutes(app: Express): void {
     return handleOidcLogout(req, res, returnTo);
   });
   
-  // Get current authenticated user (supports both Replit Auth and team member auth)
+  // Get current authenticated user (supports Replit OIDC users and local accounts)
   app.get("/api/auth/user", async (req: any, res) => {
     try {
       // First check for team member session
@@ -294,6 +257,7 @@ export function registerAuthRoutes(app: Express): void {
       if (!req.user?.claims?.sub) {
         return res.json(null);
       }
+      if (isReplitOidcSuperAdmin(req)) return res.json(null);
       
       const userId = req.user.claims.sub;
       const user = await authStorage.getUser(userId);
@@ -302,25 +266,7 @@ export function registerAuthRoutes(app: Express): void {
         return res.status(404).json({ message: "User not found" });
       }
       
-      // Check if this user should be super admin
-      const shouldBeSuperAdmin = isSuperAdmin(userId, user.email);
-      
-      // Update role if needed
-      if (shouldBeSuperAdmin && user.role !== "super_admin") {
-        const [updatedUser] = await db
-          .update(users)
-          .set({ role: "super_admin", updatedAt: new Date() })
-          .where(eq(users.id, userId))
-          .returning();
-        if (!updatedUser) return res.status(404).json({ message: "User not found" });
-        const mfaRequired = !isSuperAdminMfaVerified(req, userId);
-        const requiresTotpSetup = !updatedUser.totpEnabled || !updatedUser.totpVerified;
-        return res.json(toPublicAuthUser(updatedUser, mfaRequired, requiresTotpSetup));
-      }
-
-      const mfaRequired = shouldBeSuperAdmin && !isSuperAdminMfaVerified(req, userId);
-      const requiresTotpSetup = shouldBeSuperAdmin && (!user.totpEnabled || !user.totpVerified);
-      res.json(toPublicAuthUser(user, mfaRequired, requiresTotpSetup));
+      res.json(toPublicAuthUser(user));
     } catch (error) {
       console.error("Error fetching user:", error);
       res.status(500).json({ message: "Failed to fetch user" });
@@ -349,20 +295,6 @@ export function registerAuthRoutes(app: Express): void {
       
       if (!user) {
         return res.status(404).json({ message: "User not found" });
-      }
-      
-      // Check if this user should be super admin
-      const shouldBeSuperAdmin = isSuperAdmin(userId, user.email);
-      
-      // Update role if needed
-      if (shouldBeSuperAdmin && user.role !== "super_admin") {
-        const [updatedUser] = await db
-          .update(users)
-          .set({ role: "super_admin", updatedAt: new Date() })
-          .where(eq(users.id, userId))
-          .returning();
-        if (!updatedUser) return res.status(404).json({ message: "User not found" });
-        return res.json(toPublicAuthUser(updatedUser));
       }
       
       res.json(toPublicAuthUser(user));
@@ -711,12 +643,7 @@ export function registerAuthRoutes(app: Express): void {
         .set({ totpEnabled: true, totpVerified: true, updatedAt: new Date() })
         .where(eq(users.id, user.id));
 
-      if (isAuthenticatedSuperAdmin(req)) {
-        markSuperAdminMfaVerified(req, user.id);
-        await saveMfaSession(req);
-      } else {
-        await createTeamSession(req, res, { ...user, totpEnabled: true, totpVerified: true }, user.role === "customer" ? 7 : 1);
-      }
+      await createTeamSession(req, res, { ...user, totpEnabled: true, totpVerified: true }, user.role === "customer" ? 7 : 1);
 
       res.json({
         message: "TOTP setup complete. Save your backup codes securely - they will only be shown once!",
@@ -863,55 +790,6 @@ export function registerAuthRoutes(app: Express): void {
     }
   });
 
-  app.post("/api/auth/totp/verify-login", async (req: Request, res: Response) => {
-    try {
-      if (!isAuthenticatedSuperAdmin(req)) return res.status(401).json({ message: "SuperAdmin OIDC session required" });
-      const code = String(req.body?.code || "");
-      if (!/^\d{6}$/.test(code)) return res.status(400).json({ message: "Enter a six-digit code" });
-      const userId = String((req as any).user.claims.sub);
-      const [user] = await db.select().from(users).where(eq(users.id, userId));
-      if (!user || user.isActive === false || !isSuperAdmin(user.id, user.email) || !user.totpEnabled || !user.totpVerified || !user.totpSecret) {
-        return res.status(403).json({ message: "SuperAdmin MFA is not enrolled for this account" });
-      }
-      if (!await reserveMfaAttempt(user.id, "superadmin_login")) {
-        return res.status(429).json({ message: "Too many attempts. Try again later." });
-      }
-      const secret = await readAndUpgradeTotpSecret(user);
-      if (!verifyTotpCode(code, secret)) return res.status(401).json({ message: "Invalid TOTP code" });
-      await clearMfaAttempts(user.id, "superadmin_login");
-      markSuperAdminMfaVerified(req, user.id);
-      await saveMfaSession(req);
-      res.json({ success: true });
-    } catch (error) {
-      console.error("Error verifying SuperAdmin MFA:", error);
-      res.status(500).json({ message: "Failed to verify two-factor authentication" });
-    }
-  });
-
-  app.post("/api/auth/totp/verify-backup", async (req: Request, res: Response) => {
-    try {
-      if (!isAuthenticatedSuperAdmin(req)) return res.status(401).json({ message: "SuperAdmin OIDC session required" });
-      const code = String(req.body?.code || "");
-      const userId = String((req as any).user.claims.sub);
-      const [user] = await db.select().from(users).where(eq(users.id, userId));
-      if (!user || user.isActive === false || !isSuperAdmin(user.id, user.email) || !user.totpEnabled || !user.totpVerified) {
-        return res.status(403).json({ message: "SuperAdmin MFA is not enrolled for this account" });
-      }
-      if (!await reserveMfaAttempt(user.id, "superadmin_login")) {
-        return res.status(429).json({ message: "Too many attempts. Try again later." });
-      }
-      const result = await consumeBackupCode(user.id, code, user.backupCodes);
-      if (!result.valid) return res.status(401).json({ message: "Invalid backup code" });
-      await clearMfaAttempts(user.id, "superadmin_login");
-      markSuperAdminMfaVerified(req, user.id);
-      await saveMfaSession(req);
-      res.json({ success: true, remainingCodes: result.remaining });
-    } catch (error) {
-      console.error("Error verifying SuperAdmin backup code:", error);
-      res.status(500).json({ message: "Failed to verify recovery code" });
-    }
-  });
-  
   // Customer login (Email + Password, requires email verification)
   app.post("/api/auth/customer/login", async (req: Request, res: Response) => {
     try {

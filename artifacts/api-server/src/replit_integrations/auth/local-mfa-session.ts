@@ -1,8 +1,20 @@
 import { createHash } from "node:crypto";
 
+export const SUPER_ADMIN_EMAIL = "webadmin@mentorsworld.org";
+
 export function isDesignatedSuperAdmin(user: { email?: string | null; role?: string }) {
   return user.role === "super_admin" &&
-    user.email?.toLowerCase() === "webadmin@mentorsworld.org";
+    user.email?.toLowerCase() === SUPER_ADMIN_EMAIL;
+}
+
+export function isReplitOidcSuperAdmin(req: any) {
+  const claims = req.user?.claims;
+  return Boolean(
+    req.isAuthenticated?.() &&
+    claims?.sub &&
+    typeof claims.email === "string" &&
+    claims.email.toLowerCase() === SUPER_ADMIN_EMAIL
+  );
 }
 
 export function bindLocalSuperAdminMfa(req: any, userId: string, sessionToken: string) {

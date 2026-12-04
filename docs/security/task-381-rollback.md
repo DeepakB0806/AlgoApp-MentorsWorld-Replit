@@ -41,7 +41,7 @@ application rollback has been performed.
    code-only rollback insufficient.
 6. Use disposable fixtures to verify access and rollback compatibility for an
    enrolled team member, an unenrolled team member, a customer, and the
-   SuperAdmin password-plus-2FA flow and optional OIDC flow. Check that logout still invalidates the correct session
+   SuperAdmin password-plus-2FA flow; verify Replit OIDC rejects the designated SuperAdmin identity while other OIDC users remain unaffected. Check that logout still invalidates the correct session
    and that old or MFA-pending sessions cannot grant unintended access.
 7. Verify that a SuperAdmin recovery action only invalidates and initiates
    re-enrollment, is recorded without secrets, and cannot retrieve existing
@@ -85,7 +85,8 @@ of an incorrect password. No separate SuperAdmin login button is required.
 Local SuperAdmin access now requires the exact designated account, enabled and
 verified TOTP, and a browser-session MFA proof bound to its newly issued local
 session token. Previously issued password-only tokens cannot gain access just
-because enrollment completes later. OIDC retains its separate MFA gate.
+because enrollment completes later. Replit OIDC must not create, promote, or
+authenticate the designated SuperAdmin; other OIDC users remain supported.
 
 Regression verification uses session-local PostgreSQL temporary tables for the
 exact SuperAdmin identity; no real SuperAdmin password, seed, recovery codes, or

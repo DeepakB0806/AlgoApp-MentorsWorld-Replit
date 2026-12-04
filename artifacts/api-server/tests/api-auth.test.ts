@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { NextFunction, Request, Response } from "express";
 import { isPublicIntegrationRequest, requireApplicationApiAccess } from "../src/routes/api-auth";
-import { bindLocalSuperAdminMfa } from "../src/replit_integrations/auth/local-mfa-session";
+import { bindLocalSuperAdminMfa, isReplitOidcSuperAdmin } from "../src/replit_integrations/auth/local-mfa-session";
+import { getUserFromRequest } from "../src/routes/helpers";
 
 function responseRecorder() {
   const result: { statusCode?: number; body?: unknown } = {};
@@ -56,23 +57,20 @@ test("authenticated customers may read but cannot write application APIs", () =>
   assert.equal(write.nextCalled, false);
 });
 
-test("team and Replit-authenticated users may write application APIs", () => {
+test("verified local team and SuperAdmin sessions may write application APIs", () => {
   const team = runAccessCheck("POST", "/api/strategy-plans", {
     teamUser: { id: "team-1", role: "team_member", totpEnabled: true, totpVerified: true },
   });
   assert.equal(team.nextCalled, true);
 
-  const replit = runAccessCheck("POST", "/api/strategy-plans", {
-    user: {
-      claims: { sub: "replit-admin", email: "webadmin@mentorsworld.org" },
-      expires_at: Math.floor(Date.now() / 1000) + 60,
-    },
-    session: {
-      superAdminMfaUserId: "replit-admin",
-      superAdminMfaVerifiedAt: Date.now(),
-    },
-  });
-  assert.equal(replit.nextCalled, true);
+  const admin = {
+    id: "local-admin", email: "webadmin@mentorsworld.org", role: "super_admin",
+    totpEnabled: true, totpVerified: true, sessionToken: "valid-token",
+  };
+  const session = {};
+  bindLocalSuperAdminMfa({ session }, admin.id, admin.sessionToken);
+  const localAdmin = runAccessCheck("POST", "/api/strategy-plans", { teamUser: admin, session });
+  assert.equal(localAdmin.nextCalled, true);
 });
 
 test("team members without verified TOTP and non-admin OIDC users cannot write", () => {
@@ -92,15 +90,34 @@ test("team members without verified TOTP and non-admin OIDC users cannot write",
   assert.equal(otherOidcUser.nextCalled, false);
 });
 
-test("SuperAdmin OIDC sessions require recent MFA verification for protected APIs", () => {
-  const result = runAccessCheck("GET", "/api/strategy-plans", {
+test("Replit OIDC cannot authenticate the designated SuperAdmin; other identities remain customers", () => {
+  const identity = {
     user: {
       claims: { sub: "replit-admin", email: "webadmin@mentorsworld.org" },
       expires_at: Math.floor(Date.now() / 1000) + 60,
     },
-  });
-  assert.equal(result.statusCode, 403);
-  assert.equal(result.nextCalled, false);
+    isAuthenticated: () => true,
+  };
+  assert.equal(isReplitOidcSuperAdmin(identity), true);
+  assert.equal(getUserFromRequest(identity), null);
+  const deniedRead = runAccessCheck("GET", "/api/strategy-plans", identity);
+  assert.equal(deniedRead.statusCode, 403);
+  assert.equal(deniedRead.nextCalled, false);
+
+  const regularOidc = {
+    user: {
+      claims: { sub: "oidc-customer", email: "customer@example.invalid" },
+      expires_at: Math.floor(Date.now() / 1000) + 60,
+    },
+    isAuthenticated: () => true,
+  };
+  assert.equal(isReplitOidcSuperAdmin(regularOidc), false);
+  assert.deepEqual(getUserFromRequest(regularOidc), { id: "oidc-customer", role: "customer" });
+  const oidcRead = runAccessCheck("GET", "/api/strategy-plans", regularOidc);
+  assert.equal(oidcRead.nextCalled, true);
+  const oidcWrite = runAccessCheck("POST", "/api/strategy-plans", regularOidc);
+  assert.equal(oidcWrite.statusCode, 403);
+  assert.equal(oidcWrite.nextCalled, false);
 });
 
 test("local SuperAdmin access requires the exact identity and token-bound MFA proof", () => {

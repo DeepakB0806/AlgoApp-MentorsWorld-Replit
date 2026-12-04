@@ -1023,7 +1023,7 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 
 **Task:** #381 — Secure Team and SuperAdmin 2FA
 
-**What changed:** Added a session-bound SuperAdmin TOTP gate after Replit OIDC, strengthened Team Member enrollment/login challenges, and added database-backed one-time recovery codes, shared attempt throttling, and audited SuperAdmin reset/re-enrollment controls. The Development MFA tables already existed, so no schema push was needed; Production was not changed or published.
+**Initial implementation:** Added an OIDC-based SuperAdmin TOTP gate, strengthened Team Member enrollment/login challenges, and added database-backed one-time recovery codes, shared attempt throttling, and audited SuperAdmin reset/re-enrollment controls. The OIDC first-factor assumption was not requested by the user and was corrected in the later milestones below.
 
 **Key files:**
 - `artifacts/api-server/src/replit_integrations/auth/routes.ts` — binds enrollment and verification to the authenticated account, enforces the exact SuperAdmin identity, and adds guarded team recovery/reset flows.
@@ -1034,12 +1034,12 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 - `artifacts/mentors-world/src/pages/user-management.tsx` — gives the SuperAdmin an audited reset/re-enrollment action for another team member.
 - `docs/security/task-381-rollback.md` — records the current rollback limitation and the need for a compatible Development database checkpoint before real enrollment.
 
-**How it works:** The SuperAdmin must complete TOTP setup at the next OIDC login and verify TOTP on subsequent access; browser-supplied user IDs cannot identify MFA accounts. Team login uses short-lived session challenges. Recovery codes are hashed, consumed once, and cannot be retrieved; another team member's reset requires the SuperAdmin's fresh authenticator code, a fixed reason, session/code revocation, and notification. The setup page displays the MentorsWorld logo and issuer label, but TOTP QR standards cannot guarantee that an authenticator app will store a custom icon.
+**How the original version worked:** It required TOTP after OIDC for the SuperAdmin. The user later clarified that SuperAdmin must use the existing MentorsWorld password login instead; see the correction milestones below. Team login uses short-lived session challenges. Recovery codes are hashed, consumed once, and cannot be retrieved; another team member's reset requires the SuperAdmin's fresh authenticator code, a fixed reason, session/code revocation, and notification.
 
 **Diagnostic — if this breaks, check:**
 1. `pnpm --filter @workspace/api-server run build`, `pnpm --filter @workspace/api-server run test:auth`, `NODE_ENV=development MFA_DB_INTEGRATION=1 pnpm --filter @workspace/api-server exec tsx --test tests/mfa-persistence.integration.test.ts tests/mfa-team-auth.integration.test.ts`, `pnpm --filter @workspace/mentors-world run typecheck`, `pnpm --filter @workspace/mentors-world run test:layout`, and `pnpm run test:regression-gates` passed. The two disposable Development database tests passed and their test users/codes were confirmed removed.
 2. API strict typecheck still reports 112 diagnostics across existing project code; the new MFA reset handler has no typecheck diagnostic. The API build and configured regression gates pass.
-3. A signed-in SuperAdmin browser flow and real authenticator QR/logo scan were not tested; no test login or authenticator secret was used. Follow-up Tasks #382 and #383 cover those checks.
+3. The original OIDC SuperAdmin route has been removed by the correction milestone below. A signed-in real SuperAdmin browser flow and authenticator scan were not tested.
 4. No specific pre-change Agent checkpoint/database restore point was verified. The Git tag `task-381-pre-mfa-baseline` is code-only, not a database checkpoint. Do not enroll a real Development SuperAdmin until a suitable checkpoint with its Database restore option is confirmed; see `docs/security/task-381-rollback.md`.
 5. Only Development API and web workflows were restarted. Development Current v3 HSI and SFeed authenticated after restart. No Production schema, data, deployment, or publishing action was performed. Task #384 covers a separate Production rollout review.
 
@@ -1052,12 +1052,13 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 **Key files:**
 - `artifacts/api-server/src/replit_integrations/auth/routes.ts` — accepts the designated password account into short-lived enrollment/login challenges and issues a local session only after MFA.
 - `artifacts/api-server/src/replit_integrations/auth/local-mfa-session.ts` — requires the exact account, verified enrollment and a browser-session proof bound to the newly issued local token.
-- `artifacts/api-server/src/replit_integrations/auth/replitAuth.ts` — enforces the local proof on protected APIs while retaining the separate OIDC gate.
+- `artifacts/api-server/src/replit_integrations/auth/replitAuth.ts` — enforces the local proof and blocks the designated email from OIDC login.
+- `artifacts/api-server/src/routes/helpers.ts` — no longer maps Replit OIDC email claims to SuperAdmin privileges.
 - `artifacts/api-server/tests/mfa-superadmin.integration.test.ts` — verifies the real route handlers against connection-local temporary tables, without accessing or modifying the real SuperAdmin record.
 - `artifacts/mentors-world/src/pages/totp-setup.tsx` — uses a new-document navigation after enrollment, preventing a stale auth cache from returning a valid newly enrolled session to login.
 - `docs/security/task-381-rollback.md` — records the corrected first-factor behavior and unchanged checkpoint limitations.
 
-**How it works:** The ordinary form checks the existing password, binds a short-lived challenge to that account, and requires TOTP enrollment or verification. Recovery codes use the same challenge. Local SuperAdmin authorization requires both its local cookie and corresponding browser-session MFA proof, so an older password-only cookie cannot gain access when enrollment completes later.
+**How it works:** The ordinary form checks the existing password, binds a short-lived challenge to that account, and requires TOTP enrollment or verification. Recovery codes use the same challenge. Local SuperAdmin authorization requires both its local cookie and corresponding browser-session MFA proof, so an older password-only cookie cannot gain access when enrollment completes later. Replit OIDC now rejects the exact designated SuperAdmin email before creating/updating an OIDC user; any legacy OIDC session for that email is denied protected API access. Other OIDC identities remain customers and cannot claim SuperAdmin through their email.
 
 **Diagnostic — if this breaks, check:**
 1. API build and 19 auth tests passed; three Development integration tests passed separately, including SuperAdmin enrollment, protected read/write access, TOTP login, recovery replay denial, wrong password/account rejection, logout and deactivation. The SuperAdmin fixture uses temporary tables that drop automatically, never a real account mutation.
