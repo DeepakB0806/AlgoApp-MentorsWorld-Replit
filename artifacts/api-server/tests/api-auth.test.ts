@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { NextFunction, Request, Response } from "express";
 import { isPublicIntegrationRequest, requireApplicationApiAccess } from "../src/routes/api-auth";
+import { bindLocalSuperAdminMfa } from "../src/replit_integrations/auth/local-mfa-session";
 
 function responseRecorder() {
   const result: { statusCode?: number; body?: unknown } = {};
@@ -100,6 +101,26 @@ test("SuperAdmin OIDC sessions require recent MFA verification for protected API
   });
   assert.equal(result.statusCode, 403);
   assert.equal(result.nextCalled, false);
+});
+
+test("local SuperAdmin access requires the exact identity and token-bound MFA proof", () => {
+  const user = {
+    id: "local-admin", email: "webadmin@mentorsworld.org", role: "super_admin",
+    totpEnabled: true, totpVerified: true, sessionToken: "test-token",
+  };
+  const session = {};
+  assert.equal(runAccessCheck("POST", "/api/strategy-plans", { teamUser: user, session }).statusCode, 403);
+  bindLocalSuperAdminMfa({ session }, user.id, user.sessionToken);
+  assert.equal(runAccessCheck("POST", "/api/strategy-plans", { teamUser: user, session }).nextCalled, true);
+  assert.equal(runAccessCheck("GET", "/api/strategy-plans", {
+    teamUser: { ...user, sessionToken: "another-token" }, session,
+  }).statusCode, 403);
+  assert.equal(runAccessCheck("GET", "/api/strategy-plans", {
+    teamUser: { ...user, email: "not-admin@example.invalid" }, session,
+  }).statusCode, 403);
+  assert.equal(runAccessCheck("GET", "/api/strategy-plans", {
+    teamUser: { ...user, totpVerified: false }, session,
+  }).statusCode, 403);
 });
 
 test("only exact external integration routes bypass browser-session authentication", () => {

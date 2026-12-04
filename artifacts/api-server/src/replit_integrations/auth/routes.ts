@@ -9,6 +9,7 @@ import bcrypt from "bcryptjs";
 import speakeasy from "speakeasy";
 import QRCode from "qrcode";
 import crypto from "crypto";
+import { bindLocalSuperAdminMfa, hasLocalSuperAdminMfa, isDesignatedSuperAdmin } from "./local-mfa-session";
 import { sendVerificationEmail, sendTeamInvitationEmail, sendMfaResetNotice, getBaseUrlFromRequest } from "../../services/email";
 import {
   backfillLegacyBackupCodes,
@@ -151,7 +152,8 @@ async function getMfaSetupAccount(req: any) {
   const [user] = await db.select().from(users).where(eq(users.id, userId));
   if (!user || user.isActive === false) return null;
   if (oidcSuperAdmin && !isSuperAdmin(user.id, user.email)) return null;
-  if (!oidcSuperAdmin && user.role !== "team_member" && !(user.role === "customer" && user.totpEnabled)) return null;
+  if (!oidcSuperAdmin && user.role !== "team_member" &&
+      !isDesignatedSuperAdmin(user) && !(user.role === "customer" && user.totpEnabled)) return null;
   return user;
 }
 
@@ -182,6 +184,11 @@ async function createTeamSession(req: any, res: Response, user: typeof users.$in
   const sessionToken = crypto.randomBytes(32).toString("hex");
   const expiresMs = days * 24 * 60 * 60 * 1000;
   const sessionExpires = new Date(Date.now() + expiresMs);
+  if (isDesignatedSuperAdmin(user)) {
+    bindLocalSuperAdminMfa(req, user.id, sessionToken);
+    clearPendingMfaChallenge(req);
+    await saveMfaSession(req);
+  }
   await db.update(users)
     .set({ sessionToken, sessionExpires, lastLoginAt: new Date(), updatedAt: new Date() })
     .where(eq(users.id, user.id));
@@ -223,6 +230,11 @@ async function validateTeamSession(req: Request, res: Response, next: any) {
     if (!user.sessionExpires || new Date() > user.sessionExpires) {
       res.clearCookie("team_session");
       return next(); // Session expired
+    }
+
+    if (user.role === "super_admin" && !hasLocalSuperAdminMfa(req, user)) {
+      res.clearCookie("team_session");
+      return next();
     }
     
     // Attach team user to request
@@ -788,7 +800,8 @@ export function registerAuthRoutes(app: Express): void {
         !user.totpEnabled ||
         !user.totpVerified ||
         !user.totpSecret ||
-        (user.role !== "team_member" && !(user.role === "customer" && user.totpEnabled))
+        (user.role !== "team_member" && !isDesignatedSuperAdmin(user) &&
+          !(user.role === "customer" && user.totpEnabled))
       ) {
         clearPendingMfaChallenge(req);
         return res.status(401).json({ message: "This account cannot complete the MFA challenge" });
@@ -824,7 +837,7 @@ export function registerAuthRoutes(app: Express): void {
         user.isActive === false ||
         !user.totpEnabled ||
         !user.totpVerified ||
-        (user.role !== "team_member" && user.role !== "customer")
+        (user.role !== "team_member" && user.role !== "customer" && !isDesignatedSuperAdmin(user))
       ) {
         clearPendingMfaChallenge(req);
         return res.status(401).json({ message: "This account cannot complete the MFA challenge" });
@@ -921,10 +934,7 @@ export function registerAuthRoutes(app: Express): void {
         return res.status(401).json({ message: "Account is deactivated" });
       }
 
-      if (user.role === "super_admin" || isSuperAdmin(user.id, user.email)) {
-        return res.status(401).json({ message: "Use Replit sign-in for this account" });
-      }
-      if (user.role !== "customer" && user.role !== "team_member") {
+      if (user.role !== "customer" && user.role !== "team_member" && !isDesignatedSuperAdmin(user)) {
         return res.status(401).json({ message: "This account role cannot use password sign-in" });
       }
       
@@ -945,7 +955,7 @@ export function registerAuthRoutes(app: Express): void {
       //   });
       // }
       
-      if (user.role === "team_member" || user.totpEnabled) {
+      if (user.role === "team_member" || isDesignatedSuperAdmin(user) || user.totpEnabled) {
         if (!user.totpEnabled || !user.totpVerified) {
           const secret = user.totpSecret || encryptTotpSecret(generateTotpSecret());
           await db.update(users)

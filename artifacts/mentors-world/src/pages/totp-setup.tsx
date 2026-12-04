@@ -4,7 +4,6 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter }
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useToast } from "@/hooks/use-toast";
-import { useQueryClient } from "@tanstack/react-query";
 import { useLocation } from "wouter";
 import { Shield, CheckCircle, Copy, AlertCircle, Key, Download } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -25,7 +24,6 @@ export default function TotpSetup() {
   const [showBackupCodes, setShowBackupCodes] = useState(false);
   const [backupCodesCopied, setBackupCodesCopied] = useState(false);
   const { toast } = useToast();
-  const queryClient = useQueryClient();
   const [, navigate] = useLocation();
 
   useEffect(() => {
@@ -86,12 +84,11 @@ export default function TotpSetup() {
         setBackupCodes(data.backupCodes);
         setShowBackupCodes(true);
       } else {
-        await queryClient.invalidateQueries({ queryKey: ["/api/auth/user"] });
         toast({
           title: "TOTP Setup Complete",
           description: "Two-factor authentication is now enabled.",
         });
-        navigate("/user-home");
+        window.location.assign(`${import.meta.env.BASE_URL}user-home`);
       }
     } catch (error: any) {
       toast({
@@ -133,13 +130,14 @@ export default function TotpSetup() {
     });
   };
 
-  const handleContinueToLogin = async () => {
-    await queryClient.invalidateQueries({ queryKey: ["/api/auth/user"] });
+  const handleContinueToLogin = () => {
     toast({
       title: "TOTP Setup Complete",
       description: "Two-factor authentication is enabled. You can continue to the app.",
     });
-    navigate("/user-home");
+    // Start a new document, just like ordinary password/TOTP login. Invalidating
+    // the auth query can resolve before React commits it, racing ProtectedRoute.
+    window.location.assign(`${import.meta.env.BASE_URL}user-home`);
   };
 
   if (isLoading) {

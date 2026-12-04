@@ -41,7 +41,7 @@ application rollback has been performed.
    code-only rollback insufficient.
 6. Use disposable fixtures to verify access and rollback compatibility for an
    enrolled team member, an unenrolled team member, a customer, and the
-   SuperAdmin OIDC flow. Check that logout still invalidates the correct session
+   SuperAdmin password-plus-2FA flow and optional OIDC flow. Check that logout still invalidates the correct session
    and that old or MFA-pending sessions cannot grant unintended access.
 7. Verify that a SuperAdmin recovery action only invalidates and initiates
    re-enrollment, is recorded without secrets, and cannot retrieve existing
@@ -74,6 +74,24 @@ attempt a real SuperAdmin enrollment until a suitable checkpoint is confirmed.
 
 Team Member 2FA was explicitly confirmed working by the user. Preserve its
 authenticator seeds, backup-code hashes, and login behavior during this work.
+
+## Corrected SuperAdmin first factor
+
+The user authorized restoring the designated SuperAdmin's existing password
+sign-in through the normal login form, followed by mandatory enrollment or
+verification. The earlier OIDC-only rejection was a regression, not evidence
+of an incorrect password. No separate SuperAdmin login button is required.
+
+Local SuperAdmin access now requires the exact designated account, enabled and
+verified TOTP, and a browser-session MFA proof bound to its newly issued local
+session token. Previously issued password-only tokens cannot gain access just
+because enrollment completes later. OIDC retains its separate MFA gate.
+
+Regression verification uses session-local PostgreSQL temporary tables for the
+exact SuperAdmin identity; no real SuperAdmin password, seed, recovery codes, or
+account row is read or changed by that test. The temporary tables drop at
+transaction end. The prior checkpoint limitation still applies; these tests
+do not create a database backup or prove that a recovery checkpoint exists.
 
 ## Trigger
 

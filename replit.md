@@ -1042,3 +1042,25 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 3. A signed-in SuperAdmin browser flow and real authenticator QR/logo scan were not tested; no test login or authenticator secret was used. Follow-up Tasks #382 and #383 cover those checks.
 4. No specific pre-change Agent checkpoint/database restore point was verified. The Git tag `task-381-pre-mfa-baseline` is code-only, not a database checkpoint. Do not enroll a real Development SuperAdmin until a suitable checkpoint with its Database restore option is confirmed; see `docs/security/task-381-rollback.md`.
 5. Only Development API and web workflows were restarted. Development Current v3 HSI and SFeed authenticated after restart. No Production schema, data, deployment, or publishing action was performed. Task #384 covers a separate Production rollout review.
+
+### [MILESTONE] Restore the existing SuperAdmin password login with required 2FA — verified 2026-12-04
+
+**Related task:** #381 — correction explicitly authorized by the user after the previously working password login was blocked.
+
+**What changed:** Removed the OIDC-only rejection from the standard password endpoint for the exact designated SuperAdmin. Password verification now leads to required enrollment or verification through the existing login form; no separate SuperAdmin button was added. Existing local password-only SuperAdmin sessions remain invalid.
+
+**Key files:**
+- `artifacts/api-server/src/replit_integrations/auth/routes.ts` — accepts the designated password account into short-lived enrollment/login challenges and issues a local session only after MFA.
+- `artifacts/api-server/src/replit_integrations/auth/local-mfa-session.ts` — requires the exact account, verified enrollment and a browser-session proof bound to the newly issued local token.
+- `artifacts/api-server/src/replit_integrations/auth/replitAuth.ts` — enforces the local proof on protected APIs while retaining the separate OIDC gate.
+- `artifacts/api-server/tests/mfa-superadmin.integration.test.ts` — verifies the real route handlers against connection-local temporary tables, without accessing or modifying the real SuperAdmin record.
+- `artifacts/mentors-world/src/pages/totp-setup.tsx` — uses a new-document navigation after enrollment, preventing a stale auth cache from returning a valid newly enrolled session to login.
+- `docs/security/task-381-rollback.md` — records the corrected first-factor behavior and unchanged checkpoint limitations.
+
+**How it works:** The ordinary form checks the existing password, binds a short-lived challenge to that account, and requires TOTP enrollment or verification. Recovery codes use the same challenge. Local SuperAdmin authorization requires both its local cookie and corresponding browser-session MFA proof, so an older password-only cookie cannot gain access when enrollment completes later.
+
+**Diagnostic — if this breaks, check:**
+1. API build and 19 auth tests passed; three Development integration tests passed separately, including SuperAdmin enrollment, protected read/write access, TOTP login, recovery replay denial, wrong password/account rejection, logout and deactivation. The SuperAdmin fixture uses temporary tables that drop automatically, never a real account mutation.
+2. Frontend typecheck, configured frontend build and 18 UI source tests passed. The optional storage-state layout/logout scripts skipped without configured session state. Full API strict typecheck retains 112 pre-existing diagnostics.
+3. Browser verification with a disposable team account passed password-to-enrollment, pre-MFA API denial, TOTP re-login and logout. It found a post-enrollment navigation race, corrected by document navigation. A targeted follow-up confirmed that clicking Continue to App now reaches the authenticated `/user-home` without manual navigation. Browser fixtures were removed. The real SuperAdmin's credentials and browser login were not exercised.
+4. No password reset, real-account enrollment reset, schema migration or Production publish was performed. The pre-existing Development checkpoint limitation remains documented; do not describe the code-only Git tag as a database backup.

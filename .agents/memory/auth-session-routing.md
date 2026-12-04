@@ -26,3 +26,9 @@ Keep the existing customer/team cookie sessions and Replit OIDC sign-in; do not 
 **Why:** The app has two working session types with different logout and access behavior, and the user explicitly chose to keep the current sign-in system when extending API protection.
 
 **How to apply:** Add the shared API gate after auth routes are registered. Keep the service-route exceptions exact and review their independent credentials separately; do not make a broad `/api` exception.
+
+The designated SuperAdmin uses the same email/password form as existing users, with mandatory 2FA afterward. Do not require an OIDC-only login or add a separate SuperAdmin button.
+
+**Why:** The user explicitly chose to restore password-plus-2FA after an OIDC-only restriction locked the previously working SuperAdmin account out. Adding MFA must not silently replace its first factor.
+
+**How to apply:** Preserve password verification, session-bound enrollment/challenges, and MFA enforcement on protected APIs together. Existing password-only SuperAdmin sessions must not become valid merely because the account enrolls later. Keep OIDC support separate.

@@ -89,6 +89,12 @@ test("TOTP setup shows MentorsWorld branding and uses only the standard issuer l
   assert.doesNotMatch(authRoutes, /TOTP_LOGO_URL|[?&]image=/);
 });
 
+test("continuing after enrollment reloads auth before protected navigation", async () => {
+  const ui = await readSource("pages/totp-setup.tsx");
+  assert.match(ui, /window\.location\.assign\(`\$\{import\.meta\.env\.BASE_URL\}user-home`\)/);
+  assert.doesNotMatch(ui, /navigate\("\/user-home"\)/);
+});
+
 test("Archived broker profiles moved from Broker API to the Kotak archive section", async () => {
   const source = await readSource("pages/broker-api.tsx");
   const settings = await readSource("pages/settings.tsx");

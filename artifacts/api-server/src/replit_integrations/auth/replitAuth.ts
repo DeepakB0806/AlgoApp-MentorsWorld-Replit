@@ -7,6 +7,7 @@ import type { Express, RequestHandler } from "express";
 import memoize from "memoizee";
 import connectPg from "connect-pg-simple";
 import { authStorage } from "./storage";
+import { hasLocalSuperAdminMfa } from "./local-mfa-session";
 import {
   clearLocalAuthSession,
   getEndSessionParameters,
@@ -179,7 +180,11 @@ export const isAuthenticated: RequestHandler = async (req, res, next) => {
   // First check for team member session (set by validateTeamSession middleware)
   if ((req as any).teamUser) {
     const teamUser = (req as any).teamUser;
-    if (!["team_member", "customer"].includes(teamUser.role)) {
+    if (teamUser.role === "super_admin" && !hasLocalSuperAdminMfa(req, teamUser)) {
+      res.status(403).json({ code: "MFA_REQUIRED", message: "SuperAdmin two-factor verification is required" });
+      return;
+    }
+    if (!["team_member", "customer", "super_admin"].includes(teamUser.role)) {
       res.status(403).json({ message: "This account role cannot use a local session" });
       return;
     }
