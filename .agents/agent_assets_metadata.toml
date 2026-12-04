@@ -21,3 +21,17 @@ mtime_ms = 1791210513107
 storage_uri = "gcs://replit-rams-assets-pike/rams/assets/repl:6c51663f-a3ae-44b5-ad50-685912196dd4/6f2d6fa8-5ae4-4906-a249-e45ea9d6bc89/8b7b61ac-082b-48e5-b886-5cc8752d70b5"
 storage_version_token = "1791210520787814"
 content_type = "text/html"
+
+[[outputs]]
+id = "eMkpx4xvpuZYE5tSOn1uZ"
+uri = "file://artifacts/mentors-world/src/assets/images/mw-logo.png"
+type = "image"
+title = "MentorsWorld logo used on the TOTP setup page"
+description = "This is the PNG asset currently imported by the setup page. It appears beside the page title; it is not embedded in the QR code."
+logical_id = "47243b93-4557-4689-9234-527314396abf"
+content_hash = "sha256:393a26520f4b35db146e2587f182354596a8b9dfc76c86a120b98cb25badf72c"
+size = 435964
+mtime_ms = 1778324686577
+storage_uri = "gcs://replit-rams-assets-pike/rams/assets/repl:6c51663f-a3ae-44b5-ad50-685912196dd4/47243b93-4557-4689-9234-527314396abf/bb710a65-4139-4979-a270-de5fd3dd9a04"
+storage_version_token = "1796383838413699"
+content_type = "image/png"
