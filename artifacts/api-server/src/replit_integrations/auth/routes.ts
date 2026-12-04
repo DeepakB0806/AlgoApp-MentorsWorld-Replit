@@ -3,8 +3,8 @@ import { authStorage } from "./storage";
 import { handleOidcLogout, isAuthenticated } from "./replitAuth";
 import { getSafeReturnTo, sendLogoutDestination } from "./logout";
 import { db } from "../../db";
-import { users, invitations, authMfaBackupCodes, authMfaRecoveryEvents } from "../../models/auth";
-import { eq, and, isNull, sql } from "drizzle-orm";
+import { users, invitations, authMfaBackupCodes, authMfaRecoveryEvents, authAuditEvents, AUTH_AUDIT_EVENT_CATEGORIES } from "../../models/auth";
+import { eq, and, isNull, sql, desc } from "drizzle-orm";
 import bcrypt from "bcryptjs";
 import speakeasy from "speakeasy";
 import QRCode from "qrcode";
@@ -23,6 +23,13 @@ import {
   persistBackupCodeHashes,
   reserveMfaAttempt,
 } from "./mfa";
+import {
+  recordAuthAuditEvent,
+  recordMfaRecoveryEvent,
+  trustedIpAddress,
+  AuthAuditUnavailableError,
+  type AuthAuditEventInput,
+} from "./audit";
 
 // Helper to check if user is Super Admin
 function isSuperAdmin(userId: string, email?: string | null): boolean {
@@ -66,6 +73,24 @@ const MFA_RESET_REASONS = new Set([
   "user_lost_backup_codes",
   "suspected_compromise",
 ]);
+
+function recordRequestAuditEvent(
+  req: Request,
+  event: Omit<AuthAuditEventInput, "ipAddress">,
+): Promise<void> {
+  return recordAuthAuditEvent({
+    ...event,
+    ipAddress: trustedIpAddress(req),
+  });
+}
+
+function respondToAuthAuditFailure(res: Response, error: unknown): boolean {
+  if (!(error instanceof AuthAuditUnavailableError)) return false;
+  res.status(503).json({
+    message: "Authentication is temporarily unavailable. Please try again shortly.",
+  });
+  return true;
+}
 
 async function setPendingMfaChallenge(req: any, userId: string, purpose: "login" | "enroll") {
   if (!req.session?.regenerate) throw new Error("Authentication session is unavailable");
@@ -132,7 +157,13 @@ async function saveMfaSession(req: any): Promise<void> {
   });
 }
 
-async function createTeamSession(req: any, res: Response, user: typeof users.$inferSelect, days = 1) {
+async function createTeamSession(
+  req: any,
+  res: Response,
+  user: typeof users.$inferSelect,
+  days = 1,
+  authMethod = "password_totp",
+) {
   const sessionToken = crypto.randomBytes(32).toString("hex");
   const expiresMs = days * 24 * 60 * 60 * 1000;
   const sessionExpires = new Date(Date.now() + expiresMs);
@@ -141,9 +172,21 @@ async function createTeamSession(req: any, res: Response, user: typeof users.$in
     clearPendingMfaChallenge(req);
     await saveMfaSession(req);
   }
-  await db.update(users)
-    .set({ sessionToken, sessionExpires, lastLoginAt: new Date(), updatedAt: new Date() })
-    .where(eq(users.id, user.id));
+  const now = new Date();
+  await db.transaction(async (tx) => {
+    await tx.update(users)
+      .set({ sessionToken, sessionExpires, lastLoginAt: now, updatedAt: now })
+      .where(eq(users.id, user.id));
+    await recordAuthAuditEvent({
+      subjectUserId: user.id,
+      eventCategory: "login_attempt",
+      eventType: "login_completed",
+      outcome: "success",
+      authMethod,
+      ipAddress: trustedIpAddress(req),
+      reasonCode: "authentication_complete",
+    }, tx);
+  });
   res.cookie("team_session", sessionToken, {
     httpOnly: true,
     secure: process.env.NODE_ENV === "production",
@@ -347,27 +390,37 @@ export function registerAuthRoutes(app: Express): void {
       const totpSecret = encryptTotpSecret(generateTotpSecret());
       
       // Create user - email is verified since they received the invitation email
-      const [newUser] = await db
-        .insert(users)
-        .values({
-          email: invitation.email,
-          role: invitation.role as any,
-          password: hashedPassword,
-          invitedBy: invitation.invitedBy,
-          emailVerificationToken,
-          emailVerificationExpires,
-          totpSecret,
-          totpEnabled: true, // TOTP is required for team members
-          totpVerified: false,
-          emailVerified: true, // Email verified via invitation link
-          isActive: true,
-        })
-        .returning();
-      
-      // Mark invitation as accepted
-      await db.update(invitations)
-        .set({ status: "accepted", acceptedAt: new Date() })
-        .where(eq(invitations.id, invitation.id));
+      const newUser = await db.transaction(async (tx) => {
+        const [created] = await tx.insert(users)
+          .values({
+            email: invitation.email,
+            role: invitation.role as any,
+            password: hashedPassword,
+            invitedBy: invitation.invitedBy,
+            emailVerificationToken,
+            emailVerificationExpires,
+            totpSecret,
+            totpEnabled: true,
+            totpVerified: false,
+            emailVerified: true,
+            isActive: true,
+          })
+          .returning();
+        await tx.update(invitations)
+          .set({ status: "accepted", acceptedAt: new Date() })
+          .where(eq(invitations.id, invitation.id));
+        await recordAuthAuditEvent({
+          subjectUserId: created.id,
+          actorUserId: created.id,
+          eventCategory: "password_lifecycle",
+          eventType: "password_set",
+          outcome: "success",
+          authMethod: "local_password",
+          ipAddress: trustedIpAddress(req),
+          reasonCode: "invitation_registration",
+        }, tx);
+        return created;
+      });
 
       await setPendingMfaChallenge(req, newUser.id, "enroll");
       
@@ -376,6 +429,7 @@ export function registerAuthRoutes(app: Express): void {
         requiresTotpSetup: true,
       });
     } catch (error: any) {
+      if (respondToAuthAuditFailure(res, error)) return;
       console.error("Error registering team member:", error);
       if (error.code === "23505") {
         return res.status(400).json({ message: "Email already registered" });
@@ -419,22 +473,34 @@ export function registerAuthRoutes(app: Express): void {
       
       // Create user with customer role (or super_admin if email matches)
       // Email verification bypassed - set emailVerified to true
-      const [newUser] = await db
-        .insert(users)
-        .values({
-          email: email.toLowerCase(),
-          role: shouldBeSuperAdmin ? "super_admin" : "customer",
-          password: hashedPassword,
-          firstName: firstName || null,
-          lastName: lastName || null,
-          emailVerified: true, // Bypassed - auto-verify for now
-          emailVerificationToken,
-          emailVerificationExpires,
-          isActive: true,
-          totpEnabled: false,
-          totpVerified: false,
-        })
-        .returning();
+      const newUser = await db.transaction(async (tx) => {
+        const [created] = await tx.insert(users)
+          .values({
+            email: email.toLowerCase(),
+            role: shouldBeSuperAdmin ? "super_admin" : "customer",
+            password: hashedPassword,
+            firstName: firstName || null,
+            lastName: lastName || null,
+            emailVerified: true,
+            emailVerificationToken,
+            emailVerificationExpires,
+            isActive: true,
+            totpEnabled: false,
+            totpVerified: false,
+          })
+          .returning();
+        await recordAuthAuditEvent({
+          subjectUserId: created.id,
+          actorUserId: created.id,
+          eventCategory: "password_lifecycle",
+          eventType: "password_set",
+          outcome: "success",
+          authMethod: "local_password",
+          ipAddress: trustedIpAddress(req),
+          reasonCode: "account_registration",
+        }, tx);
+        return created;
+      });
       
       // Email verification bypassed - skip sending verification email
       // const emailSent = await sendVerificationEmail(
@@ -453,6 +519,7 @@ export function registerAuthRoutes(app: Express): void {
         requiresEmailVerification: false, // Bypassed
       });
     } catch (error: any) {
+      if (respondToAuthAuditFailure(res, error)) return;
       console.error("Error in customer signup:", error);
       if (error.code === "23505") {
         return res.status(400).json({ message: "Email already registered" });
@@ -498,9 +565,21 @@ export function registerAuthRoutes(app: Express): void {
 
       const sessionToken = crypto.randomBytes(32).toString("hex");
       const sessionExpires = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
-      await db.update(users)
-        .set({ sessionToken, sessionExpires, lastLoginAt: new Date(), updatedAt: new Date() })
-        .where(eq(users.id, user.id));
+      const now = new Date();
+      await db.transaction(async (tx) => {
+        await tx.update(users)
+          .set({ sessionToken, sessionExpires, lastLoginAt: now, updatedAt: now })
+          .where(eq(users.id, user.id));
+        await recordAuthAuditEvent({
+          subjectUserId: user.id,
+          eventCategory: "login_attempt",
+          eventType: "login_completed",
+          outcome: "success",
+          authMethod: "email_verification",
+          ipAddress: trustedIpAddress(req),
+          reasonCode: "email_verification_signin",
+        }, tx);
+      });
       res.cookie("team_session", sessionToken, {
         httpOnly: true,
         secure: process.env.NODE_ENV === "production",
@@ -510,6 +589,7 @@ export function registerAuthRoutes(app: Express): void {
       });
       res.redirect("/user-home?verified=true");
     } catch (error) {
+      if (respondToAuthAuditFailure(res, error)) return;
       console.error("Error verifying email:", error);
       res.redirect("/login?error=verification_failed");
     }
@@ -593,6 +673,15 @@ export function registerAuthRoutes(app: Express): void {
 
       const otpauth = generateTotpUri(user.email || "user", secret, getBaseUrlFromRequest(req));
       const qrCode = await QRCode.toDataURL(otpauth, { errorCorrectionLevel: "H", margin: 2 });
+      await recordRequestAuditEvent(req, {
+        subjectUserId: user.id,
+        actorUserId: user.id,
+        eventCategory: "mfa_lifecycle",
+        eventType: "totp_enrollment_qr_viewed",
+        outcome: "success",
+        authMethod: "totp",
+        reasonCode: "enrollment_setup",
+      });
       res.json({
         qrCode,
         secret,
@@ -601,6 +690,7 @@ export function registerAuthRoutes(app: Express): void {
         user: toPublicAuthUser(user),
       });
     } catch (error) {
+      if (respondToAuthAuditFailure(res, error)) return;
       console.error("Error getting TOTP setup:", error);
       res.status(500).json({ message: "Failed to get TOTP setup" });
     }
@@ -638,28 +728,95 @@ export function registerAuthRoutes(app: Express): void {
     try {
       const code = String(req.body?.code || "");
       const user = await getMfaSetupAccount(req);
-      if (!user) return res.status(403).json({ message: "A valid enrollment session is required" });
+      if (!user) {
+        await recordRequestAuditEvent(req, {
+          subjectUserId: null,
+          eventCategory: "mfa_lifecycle",
+          eventType: "totp_enrollment_verification",
+          outcome: "failure",
+          authMethod: "totp",
+          reasonCode: "invalid_enrollment_session",
+        });
+        return res.status(403).json({ message: "A valid enrollment session is required" });
+      }
       if (user.totpVerified) return res.status(409).json({ message: "TOTP is already enabled" });
       if (!user.totpSecret) return res.status(400).json({ message: "Start setup before verifying a code" });
-      if (!/^\d{6}$/.test(code)) return res.status(400).json({ message: "Enter a six-digit code" });
+      if (!/^\d{6}$/.test(code)) {
+        await recordRequestAuditEvent(req, {
+          subjectUserId: user.id,
+          actorUserId: user.id,
+          eventCategory: "mfa_lifecycle",
+          eventType: "totp_enrollment_verification",
+          outcome: "failure",
+          authMethod: "totp",
+          reasonCode: "invalid_code_format",
+        });
+        return res.status(400).json({ message: "Enter a six-digit code" });
+      }
       const purpose = "enroll";
       if (!await reserveMfaAttempt(user.id, purpose)) {
+        await recordRequestAuditEvent(req, {
+          subjectUserId: user.id,
+          actorUserId: user.id,
+          eventCategory: "mfa_lifecycle",
+          eventType: "totp_enrollment_verification",
+          outcome: "blocked",
+          authMethod: "totp",
+          reasonCode: "rate_limited",
+        });
         return res.status(429).json({ message: "Too many attempts. Try again later." });
       }
       const secret = await readAndUpgradeTotpSecret(user);
       if (!verifyTotpCode(code, secret)) {
+        await recordRequestAuditEvent(req, {
+          subjectUserId: user.id,
+          actorUserId: user.id,
+          eventCategory: "mfa_lifecycle",
+          eventType: "totp_enrollment_verification",
+          outcome: "failure",
+          authMethod: "totp",
+          reasonCode: "code_rejected",
+        });
         return res.status(401).json({ message: "Invalid TOTP code" });
       }
       await clearMfaAttempts(user.id, purpose);
 
       const backupCodes = generateRecoveryCodes();
       const hashedBackupCodes = await hashRecoveryCodes(backupCodes);
-      await persistBackupCodeHashes(user.id, hashedBackupCodes);
-      await db.update(users)
-        .set({ totpEnabled: true, totpVerified: true, updatedAt: new Date() })
-        .where(eq(users.id, user.id));
+      await db.transaction(async (tx) => {
+        await persistBackupCodeHashes(user.id, hashedBackupCodes, tx);
+        await tx.update(users)
+          .set({ totpEnabled: true, totpVerified: true, updatedAt: new Date() })
+          .where(eq(users.id, user.id));
+        await recordAuthAuditEvent({
+          subjectUserId: user.id,
+          actorUserId: user.id,
+          eventCategory: "mfa_lifecycle",
+          eventType: "totp_enrollment_completed",
+          outcome: "success",
+          authMethod: "totp",
+          ipAddress: trustedIpAddress(req),
+          reasonCode: "enrollment_verified",
+        }, tx);
+        await recordAuthAuditEvent({
+          subjectUserId: user.id,
+          actorUserId: user.id,
+          eventCategory: "backup_code",
+          eventType: "backup_codes_generated",
+          outcome: "success",
+          authMethod: "totp_enrollment",
+          ipAddress: trustedIpAddress(req),
+          reasonCode: "enrollment_completed",
+        }, tx);
+      });
 
-      await createTeamSession(req, res, { ...user, totpEnabled: true, totpVerified: true }, user.role === "customer" ? 7 : 1);
+      await createTeamSession(
+        req,
+        res,
+        { ...user, totpEnabled: true, totpVerified: true },
+        user.role === "customer" ? 7 : 1,
+        "password_totp_setup",
+      );
 
       res.json({
         message: "TOTP setup complete. Save your backup codes securely - they will only be shown once!",
@@ -667,6 +824,7 @@ export function registerAuthRoutes(app: Express): void {
         user: toPublicAuthUser({ ...user, totpEnabled: true, totpVerified: true }),
       });
     } catch (error) {
+      if (respondToAuthAuditFailure(res, error)) return;
       console.error("Error verifying TOTP setup:", error);
       res.status(500).json({ message: "Failed to verify TOTP" });
     }
@@ -678,6 +836,14 @@ export function registerAuthRoutes(app: Express): void {
       const { email, password } = req.body;
       
       if (!email || !password) {
+        await recordRequestAuditEvent(req, {
+          subjectUserId: null,
+          eventCategory: "login_attempt",
+          eventType: "team_password_login",
+          outcome: "failure",
+          authMethod: "local_password",
+          reasonCode: "missing_credentials",
+        });
         return res.status(400).json({ message: "Email and password are required" });
       }
       
@@ -687,10 +853,26 @@ export function registerAuthRoutes(app: Express): void {
         .where(eq(users.email, email));
       
       if (!user || !user.password) {
+        await recordRequestAuditEvent(req, {
+          subjectUserId: null,
+          eventCategory: "login_attempt",
+          eventType: "team_password_login",
+          outcome: "failure",
+          authMethod: "local_password",
+          reasonCode: "account_not_found",
+        });
         return res.status(401).json({ message: "Invalid email or password" });
       }
       
       if (user.role !== "team_member") {
+        await recordRequestAuditEvent(req, {
+          subjectUserId: user.id,
+          eventCategory: "login_attempt",
+          eventType: "team_password_login",
+          outcome: "failure",
+          authMethod: "local_password",
+          reasonCode: "wrong_account_type",
+        });
         return res.status(401).json({ message: "Use the standard login for this account" });
       }
       
@@ -701,14 +883,39 @@ export function registerAuthRoutes(app: Express): void {
       // }
       
       if (!user.isActive) {
+        await recordRequestAuditEvent(req, {
+          subjectUserId: user.id,
+          eventCategory: "login_attempt",
+          eventType: "team_password_login",
+          outcome: "blocked",
+          authMethod: "local_password",
+          reasonCode: "account_disabled",
+        });
         return res.status(401).json({ message: "Account is deactivated" });
       }
       
       // Verify password
       const isValidPassword = await bcrypt.compare(password, user.password);
       if (!isValidPassword) {
+        await recordRequestAuditEvent(req, {
+          subjectUserId: user.id,
+          eventCategory: "login_attempt",
+          eventType: "team_password_login",
+          outcome: "failure",
+          authMethod: "local_password",
+          reasonCode: "password_rejected",
+        });
         return res.status(401).json({ message: "Invalid email or password" });
       }
+
+      await recordRequestAuditEvent(req, {
+        subjectUserId: user.id,
+        eventCategory: "login_attempt",
+        eventType: "password_factor",
+        outcome: "success",
+        authMethod: "local_password",
+        reasonCode: "password_accepted",
+      });
 
       await clearTeamSession(req, res);
       
@@ -724,6 +931,7 @@ export function registerAuthRoutes(app: Express): void {
       await setPendingMfaChallenge(req, user.id, "login");
       return res.json({ requiresTotp: true, message: "TOTP verification required" });
     } catch (error) {
+      if (respondToAuthAuditFailure(res, error)) return;
       console.error("Error during team login:", error);
       res.status(500).json({ message: "Failed to log in" });
     }
@@ -734,8 +942,28 @@ export function registerAuthRoutes(app: Express): void {
     try {
       const code = String(req.body?.code || "");
       const challenge = getPendingMfaChallenge(req, "login");
-      if (!challenge) return res.status(401).json({ message: "Login challenge is missing or expired" });
-      if (!/^\d{6}$/.test(code)) return res.status(400).json({ message: "Enter a six-digit code" });
+      if (!challenge) {
+        await recordRequestAuditEvent(req, {
+          subjectUserId: null,
+          eventCategory: "login_attempt",
+          eventType: "totp_challenge",
+          outcome: "failure",
+          authMethod: "totp",
+          reasonCode: "missing_or_expired_challenge",
+        });
+        return res.status(401).json({ message: "Login challenge is missing or expired" });
+      }
+      if (!/^\d{6}$/.test(code)) {
+        await recordRequestAuditEvent(req, {
+          subjectUserId: challenge.userId,
+          eventCategory: "login_attempt",
+          eventType: "totp_challenge",
+          outcome: "failure",
+          authMethod: "totp",
+          reasonCode: "invalid_code_format",
+        });
+        return res.status(400).json({ message: "Enter a six-digit code" });
+      }
       const [user] = await db.select().from(users).where(eq(users.id, challenge.userId));
       if (
         !user ||
@@ -747,22 +975,55 @@ export function registerAuthRoutes(app: Express): void {
           !(user.role === "customer" && user.totpEnabled))
       ) {
         clearPendingMfaChallenge(req);
+        await recordRequestAuditEvent(req, {
+          subjectUserId: challenge.userId,
+          eventCategory: "login_attempt",
+          eventType: "totp_challenge",
+          outcome: "blocked",
+          authMethod: "totp",
+          reasonCode: "account_cannot_complete_mfa",
+        });
         return res.status(401).json({ message: "This account cannot complete the MFA challenge" });
       }
       if (!await reserveMfaAttempt(user.id, "login")) {
+        await recordRequestAuditEvent(req, {
+          subjectUserId: user.id,
+          eventCategory: "login_attempt",
+          eventType: "totp_challenge",
+          outcome: "blocked",
+          authMethod: "totp",
+          reasonCode: "rate_limited",
+        });
         return res.status(429).json({ message: "Too many attempts. Try again later." });
       }
       const secret = await readAndUpgradeTotpSecret(user);
       if (!verifyTotpCode(code, secret)) {
+        await recordRequestAuditEvent(req, {
+          subjectUserId: user.id,
+          eventCategory: "login_attempt",
+          eventType: "totp_challenge",
+          outcome: "failure",
+          authMethod: "totp",
+          reasonCode: "code_rejected",
+        });
         return res.status(401).json({ message: "Invalid TOTP code" });
       }
       await clearMfaAttempts(user.id, "login");
-      await createTeamSession(req, res, user, user.role === "customer" ? 7 : 1);
+      await recordRequestAuditEvent(req, {
+        subjectUserId: user.id,
+        eventCategory: "login_attempt",
+        eventType: "totp_challenge",
+        outcome: "success",
+        authMethod: "totp",
+        reasonCode: "code_accepted",
+      });
+      await createTeamSession(req, res, user, user.role === "customer" ? 7 : 1, "password_totp");
       res.json({
         success: true,
         user: toPublicAuthUser(user),
       });
     } catch (error) {
+      if (respondToAuthAuditFailure(res, error)) return;
       console.error("Error verifying TOTP:", error);
       res.status(500).json({ message: "Failed to verify TOTP" });
     }
@@ -773,7 +1034,17 @@ export function registerAuthRoutes(app: Express): void {
     try {
       const code = String(req.body?.code || "");
       const challenge = getPendingMfaChallenge(req, "login");
-      if (!challenge) return res.status(401).json({ message: "Login challenge is missing or expired" });
+      if (!challenge) {
+        await recordRequestAuditEvent(req, {
+          subjectUserId: null,
+          eventCategory: "backup_code",
+          eventType: "backup_code_login",
+          outcome: "failure",
+          authMethod: "backup_code",
+          reasonCode: "missing_or_expired_challenge",
+        });
+        return res.status(401).json({ message: "Login challenge is missing or expired" });
+      }
       const [user] = await db.select().from(users).where(eq(users.id, challenge.userId));
       if (
         !user ||
@@ -783,17 +1054,33 @@ export function registerAuthRoutes(app: Express): void {
         (user.role !== "team_member" && user.role !== "customer" && !isDesignatedSuperAdmin(user))
       ) {
         clearPendingMfaChallenge(req);
+        await recordRequestAuditEvent(req, {
+          subjectUserId: challenge.userId,
+          eventCategory: "backup_code",
+          eventType: "backup_code_login",
+          outcome: "blocked",
+          authMethod: "backup_code",
+          reasonCode: "account_cannot_complete_mfa",
+        });
         return res.status(401).json({ message: "This account cannot complete the MFA challenge" });
       }
       if (!await reserveMfaAttempt(user.id, "login")) {
+        await recordRequestAuditEvent(req, {
+          subjectUserId: user.id,
+          eventCategory: "backup_code",
+          eventType: "backup_code_login",
+          outcome: "blocked",
+          authMethod: "backup_code",
+          reasonCode: "rate_limited",
+        });
         return res.status(429).json({ message: "Too many attempts. Try again later." });
       }
-      const result = await consumeBackupCode(user.id, code, user.backupCodes);
+      const result = await consumeBackupCode(user.id, code, user.backupCodes, trustedIpAddress(req));
       if (!result.valid) {
         return res.status(401).json({ message: "Invalid backup code" });
       }
       await clearMfaAttempts(user.id, "login");
-      await createTeamSession(req, res, user, user.role === "customer" ? 7 : 1);
+      await createTeamSession(req, res, user, user.role === "customer" ? 7 : 1, "password_backup_code");
       res.json({
         success: true,
         message: `Login successful. You have ${result.remaining} backup codes remaining.`,
@@ -801,6 +1088,7 @@ export function registerAuthRoutes(app: Express): void {
         user: toPublicAuthUser(user),
       });
     } catch (error) {
+      if (respondToAuthAuditFailure(res, error)) return;
       console.error("Error verifying backup code:", error);
       res.status(500).json({ message: "Failed to verify backup code" });
     }
@@ -812,6 +1100,14 @@ export function registerAuthRoutes(app: Express): void {
       const { email, password } = req.body;
       
       if (!email || !password) {
+        await recordRequestAuditEvent(req, {
+          subjectUserId: null,
+          eventCategory: "login_attempt",
+          eventType: "customer_password_login",
+          outcome: "failure",
+          authMethod: "local_password",
+          reasonCode: "missing_credentials",
+        });
         return res.status(400).json({ message: "Email and password are required" });
       }
       
@@ -821,22 +1117,63 @@ export function registerAuthRoutes(app: Express): void {
         .where(eq(users.email, email.toLowerCase()));
       
       if (!user || !user.password) {
+        await recordRequestAuditEvent(req, {
+          subjectUserId: null,
+          eventCategory: "login_attempt",
+          eventType: "customer_password_login",
+          outcome: "failure",
+          authMethod: "local_password",
+          reasonCode: "account_not_found",
+        });
         return res.status(401).json({ message: "Invalid email or password" });
       }
       
       if (!user.isActive) {
+        await recordRequestAuditEvent(req, {
+          subjectUserId: user.id,
+          eventCategory: "login_attempt",
+          eventType: "customer_password_login",
+          outcome: "blocked",
+          authMethod: "local_password",
+          reasonCode: "account_disabled",
+        });
         return res.status(401).json({ message: "Account is deactivated" });
       }
 
       if (user.role !== "customer" && user.role !== "team_member" && !isDesignatedSuperAdmin(user)) {
+        await recordRequestAuditEvent(req, {
+          subjectUserId: user.id,
+          eventCategory: "login_attempt",
+          eventType: "customer_password_login",
+          outcome: "blocked",
+          authMethod: "local_password",
+          reasonCode: "account_role_blocked",
+        });
         return res.status(401).json({ message: "This account role cannot use password sign-in" });
       }
       
       // Verify password
       const isValidPassword = await bcrypt.compare(password, user.password);
       if (!isValidPassword) {
+        await recordRequestAuditEvent(req, {
+          subjectUserId: user.id,
+          eventCategory: "login_attempt",
+          eventType: "customer_password_login",
+          outcome: "failure",
+          authMethod: "local_password",
+          reasonCode: "password_rejected",
+        });
         return res.status(401).json({ message: "Invalid email or password" });
       }
+
+      await recordRequestAuditEvent(req, {
+        subjectUserId: user.id,
+        eventCategory: "login_attempt",
+        eventType: "password_factor",
+        outcome: "success",
+        authMethod: "local_password",
+        reasonCode: "password_accepted",
+      });
 
       await clearTeamSession(req, res);
       
@@ -867,14 +1204,26 @@ export function registerAuthRoutes(app: Express): void {
       const sessionExpires = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000); // 7 days
       
       // Store session token in database
-      await db.update(users)
-        .set({ 
-          sessionToken, 
-          sessionExpires,
-          lastLoginAt: new Date(),
-          updatedAt: new Date() 
-        })
-        .where(eq(users.id, user.id));
+      const now = new Date();
+      await db.transaction(async (tx) => {
+        await tx.update(users)
+          .set({
+            sessionToken,
+            sessionExpires,
+            lastLoginAt: now,
+            updatedAt: now,
+          })
+          .where(eq(users.id, user.id));
+        await recordAuthAuditEvent({
+          subjectUserId: user.id,
+          eventCategory: "login_attempt",
+          eventType: "login_completed",
+          outcome: "success",
+          authMethod: "local_password",
+          ipAddress: trustedIpAddress(req),
+          reasonCode: "authentication_complete",
+        }, tx);
+      });
       
       // Set HTTP-only cookie with session token
       res.cookie("team_session", sessionToken, {
@@ -896,6 +1245,7 @@ export function registerAuthRoutes(app: Express): void {
         },
       });
     } catch (error) {
+      if (respondToAuthAuditFailure(res, error)) return;
       console.error("Error during customer login:", error);
       res.status(500).json({ message: "Failed to log in" });
     }
@@ -1125,6 +1475,7 @@ export function registerAuthRoutes(app: Express): void {
           emailVerified: users.emailVerified,
           totpVerified: users.totpVerified,
           isActive: users.isActive,
+           reactivatedAt: users.reactivatedAt,
           createdAt: users.createdAt,
         })
         .from(users)
@@ -1137,7 +1488,7 @@ export function registerAuthRoutes(app: Express): void {
     }
   });
   
-  // Deactivate/activate team member (Super Admin only)
+  // Enable/disable team member and audit actual status transitions.
   app.patch("/api/auth/team-members/:id/status", isAuthenticated, async (req: any, res: Response) => {
     try {
       const adminId = req.user.claims.sub;
@@ -1153,27 +1504,159 @@ export function registerAuthRoutes(app: Express): void {
         return res.status(400).json({ message: "isActive must be a boolean" });
       }
       
-      const [updated] = await db
-        .update(users)
-        .set({
-          isActive,
-          ...(isActive ? {} : { sessionToken: null, sessionExpires: null }),
-          updatedAt: new Date(),
-        })
-        .where(and(eq(users.id, id), eq(users.role, "team_member")))
-        .returning();
-      
-      if (!updated) {
+      const result = await db.transaction(async (tx) => {
+        const [current] = await tx.select().from(users).where(and(
+          eq(users.id, id),
+          eq(users.role, "team_member"),
+        )).for("update");
+        if (!current) return null;
+
+        const wasActive = current.isActive === true;
+        if (wasActive === isActive) {
+          return { updated: current, changed: false };
+        }
+
+        const now = new Date();
+        const [updated] = await tx.update(users)
+          .set({
+            isActive,
+            ...(isActive
+              ? { reactivatedAt: now }
+              : { sessionToken: null, sessionExpires: null }),
+            updatedAt: now,
+          })
+          .where(eq(users.id, current.id))
+          .returning();
+
+        await recordAuthAuditEvent({
+          subjectUserId: current.id,
+          actorUserId: admin.id,
+          eventCategory: "account_status",
+          eventType: isActive ? "account_enabled" : "account_disabled",
+          outcome: "success",
+          authMethod: "superadmin_action",
+          ipAddress: trustedIpAddress(req),
+          reasonCode: "admin_status_toggle",
+        }, tx);
+        return { updated, changed: true };
+      });
+
+      if (!result) {
         return res.status(404).json({ message: "User not found" });
       }
       
       res.json({
         message: `User ${isActive ? "activated" : "deactivated"}`,
-        user: { id: updated.id, email: updated.email, isActive: updated.isActive },
+        user: {
+          id: result.updated.id,
+          email: result.updated.email,
+          isActive: result.updated.isActive === true,
+          reactivatedAt: result.updated.reactivatedAt,
+          statusChanged: result.changed,
+        },
       });
     } catch (error) {
+      if (respondToAuthAuditFailure(res, error)) return;
       console.error("Error updating team member status:", error);
       res.status(500).json({ message: "Failed to update team member status" });
+    }
+  });
+
+  app.get("/api/auth/team-members/:id/audit", isAuthenticated, async (req: any, res: Response) => {
+    try {
+      const adminId = req.user?.claims?.sub;
+      const admin = adminId ? await authStorage.getUser(adminId) : null;
+      if (!admin || admin.role !== "super_admin" || !isSuperAdmin(admin.id, admin.email)) {
+        res.status(403).json({ message: "Only Super Admin can view authentication history" });
+        return;
+      }
+
+      const targetId = String(req.params.id || "");
+      const [target] = await db.select({
+        id: users.id,
+        email: users.email,
+        reactivatedAt: users.reactivatedAt,
+      }).from(users).where(and(
+        eq(users.id, targetId),
+        eq(users.role, "team_member"),
+      ));
+      if (!target) {
+        res.status(404).json({ message: "Team member not found" });
+        return;
+      }
+
+      const requestedCategory = typeof req.query.category === "string"
+        ? req.query.category
+        : "all";
+      const allowedCategories = ["all", "mfa_recovery", ...AUTH_AUDIT_EVENT_CATEGORIES];
+      if (!allowedCategories.includes(requestedCategory)) {
+        res.status(400).json({ message: "Choose a valid audit category" });
+        return;
+      }
+
+      const categories = requestedCategory === "all"
+        ? AUTH_AUDIT_EVENT_CATEGORIES
+        : AUTH_AUDIT_EVENT_CATEGORIES.filter((category) => category === requestedCategory);
+      const categorizedEvents = await Promise.all(categories.map(async (category) =>
+        db.select({
+          id: authAuditEvents.id,
+          eventCategory: authAuditEvents.eventCategory,
+          eventType: authAuditEvents.eventType,
+          outcome: authAuditEvents.outcome,
+          authMethod: authAuditEvents.authMethod,
+          occurredAt: authAuditEvents.occurredAt,
+          ipAddress: authAuditEvents.ipAddress,
+          reasonCode: authAuditEvents.reasonCode,
+          actorEmail: users.email,
+        })
+          .from(authAuditEvents)
+          .leftJoin(users, eq(users.id, authAuditEvents.actorUserId))
+          .where(and(
+            eq(authAuditEvents.subjectUserId, target.id),
+            eq(authAuditEvents.eventCategory, category),
+          ))
+          .orderBy(desc(authAuditEvents.occurredAt), desc(authAuditEvents.id))
+          .limit(10)
+      ));
+
+      const recoveryEvents = requestedCategory === "all" || requestedCategory === "mfa_recovery"
+        ? await db.select({
+            id: authMfaRecoveryEvents.id,
+            action: authMfaRecoveryEvents.action,
+            reasonCode: authMfaRecoveryEvents.reasonCode,
+            occurredAt: authMfaRecoveryEvents.occurredAt,
+            ipAddress: authMfaRecoveryEvents.ipAddress,
+            actorEmail: users.email,
+          })
+            .from(authMfaRecoveryEvents)
+            .leftJoin(users, eq(users.id, authMfaRecoveryEvents.actorUserId))
+            .where(and(
+              eq(authMfaRecoveryEvents.targetUserId, target.id),
+              eq(authMfaRecoveryEvents.action, "admin_reset"),
+            ))
+            .orderBy(desc(authMfaRecoveryEvents.occurredAt), desc(authMfaRecoveryEvents.id))
+            .limit(10)
+        : [];
+
+      const events = [
+        ...categorizedEvents.flat(),
+        ...recoveryEvents.map((event) => ({
+          id: event.id,
+          eventCategory: "mfa_recovery",
+          eventType: event.action,
+          outcome: "success",
+          authMethod: "superadmin_totp",
+          occurredAt: event.occurredAt,
+          ipAddress: event.ipAddress,
+          reasonCode: event.reasonCode,
+          actorEmail: event.actorEmail,
+        })),
+      ].sort((a, b) => b.occurredAt.getTime() - a.occurredAt.getTime());
+
+      res.json({ target, events });
+    } catch (error) {
+      console.error("Error fetching team member audit history:", error);
+      res.status(500).json({ message: "Failed to fetch authentication history" });
     }
   });
 
@@ -1199,6 +1682,15 @@ export function registerAuthRoutes(app: Express): void {
         return;
       }
       if (!/^\d{6}$/.test(code)) {
+        await recordRequestAuditEvent(req, {
+          subjectUserId: actor.id,
+          actorUserId: actor.id,
+          eventCategory: "mfa_lifecycle",
+          eventType: "superadmin_reset_stepup",
+          outcome: "failure",
+          authMethod: "totp",
+          reasonCode: "invalid_code_format",
+        });
         res.status(400).json({ message: "Enter your current six-digit authenticator code" });
         return;
       }
@@ -1223,11 +1715,29 @@ export function registerAuthRoutes(app: Express): void {
         return;
       }
       if (!await reserveMfaAttempt(admin.id, "admin_reset")) {
+        await recordRequestAuditEvent(req, {
+          subjectUserId: admin.id,
+          actorUserId: admin.id,
+          eventCategory: "mfa_lifecycle",
+          eventType: "superadmin_reset_stepup",
+          outcome: "blocked",
+          authMethod: "totp",
+          reasonCode: "rate_limited",
+        });
         res.status(429).json({ message: "Too many attempts. Try again later." });
         return;
       }
       const adminSecret = await readAndUpgradeTotpSecret(admin);
       if (!verifyTotpCode(code, adminSecret)) {
+        await recordRequestAuditEvent(req, {
+          subjectUserId: admin.id,
+          actorUserId: admin.id,
+          eventCategory: "mfa_lifecycle",
+          eventType: "superadmin_reset_stepup",
+          outcome: "failure",
+          authMethod: "totp",
+          reasonCode: "code_rejected",
+        });
         res.status(401).json({ message: "The authenticator code is incorrect" });
         return;
       }
@@ -1235,6 +1745,16 @@ export function registerAuthRoutes(app: Express): void {
 
       const now = new Date();
       await db.transaction(async (tx) => {
+        await recordAuthAuditEvent({
+          subjectUserId: admin.id,
+          actorUserId: admin.id,
+          eventCategory: "mfa_lifecycle",
+          eventType: "superadmin_reset_stepup",
+          outcome: "success",
+          authMethod: "totp",
+          ipAddress: trustedIpAddress(req),
+          reasonCode: "reset_authorized",
+        }, tx);
         await tx.update(authMfaBackupCodes)
           .set({ revokedAt: now })
           .where(and(
@@ -1242,6 +1762,16 @@ export function registerAuthRoutes(app: Express): void {
             isNull(authMfaBackupCodes.usedAt),
             isNull(authMfaBackupCodes.revokedAt),
           ));
+        await recordAuthAuditEvent({
+          subjectUserId: target.id,
+          actorUserId: actor.id,
+          eventCategory: "backup_code",
+          eventType: "backup_codes_revoked",
+          outcome: "success",
+          authMethod: "superadmin_totp",
+          ipAddress: trustedIpAddress(req),
+          reasonCode: "mfa_admin_reset",
+        }, tx);
         await tx.update(users)
           .set({
             totpEnabled: true,
@@ -1253,13 +1783,14 @@ export function registerAuthRoutes(app: Express): void {
             updatedAt: now,
           })
           .where(eq(users.id, target.id));
-        await tx.insert(authMfaRecoveryEvents).values({
+        await recordMfaRecoveryEvent({
           actorUserId: actor.id,
           targetUserId: target.id,
           action: "admin_reset",
           reasonCode,
           occurredAt: now,
-        });
+          ipAddress: trustedIpAddress(req),
+        }, tx);
       });
 
       const notificationSent = await sendMfaResetNotice(
@@ -1273,6 +1804,7 @@ export function registerAuthRoutes(app: Express): void {
         notificationSent,
       });
     } catch (error) {
+      if (respondToAuthAuditFailure(res, error)) return;
       console.error("Error resetting team member MFA:", error);
       res.status(500).json({ message: "Failed to reset MFA" });
     }

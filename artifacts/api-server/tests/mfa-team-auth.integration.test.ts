@@ -126,6 +126,10 @@ test("team login requires its session-bound TOTP challenge and safe recovery cod
       body: JSON.stringify({ reasonCode: "user_lost_authenticator", totpCode: "123456" }),
     });
     assert.equal(unauthorizedReset.status, 403, "a team member cannot reset another account's MFA");
+    const unauthorizedAudit = await fetch(`${baseUrl}/api/auth/team-members/${ids[1]}/audit`, {
+      headers: { Cookie: `${sessionCookie}; ${teamCookie}` },
+    });
+    assert.equal(unauthorizedAudit.status, 403, "a team member cannot read another account's audit history");
     await db.update(users)
       .set({ isActive: false, sessionToken: null, sessionExpires: null })
       .where(eq(users.id, ids[0]));

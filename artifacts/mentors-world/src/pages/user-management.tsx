@@ -10,7 +10,7 @@ import { queryClient, apiRequest } from "@/lib/queryClient";
 import { 
   UserPlus, Users, Mail, Shield, CheckCircle, XCircle, 
   Clock, Copy, Trash2, ToggleLeft, ToggleRight, ArrowLeft, Home,
-  Send, RefreshCw, MailCheck, MailX
+  Send, RefreshCw, MailCheck, MailX, History
 } from "lucide-react";
 import { Link } from "wouter";
 import { PageBreadcrumbs } from "@/components/page-breadcrumbs";
@@ -54,8 +54,36 @@ interface TeamMember {
   emailVerified: boolean;
   totpVerified: boolean;
   isActive: boolean;
+  reactivatedAt: string | null;
   createdAt: string;
 }
+
+interface AuthAuditEvent {
+  id: string;
+  eventCategory: string;
+  eventType: string;
+  outcome: string;
+  authMethod: string | null;
+  occurredAt: string;
+  ipAddress: string | null;
+  reasonCode: string | null;
+  actorEmail: string | null;
+}
+
+interface AuthAuditResponse {
+  target: { id: string; email: string | null; reactivatedAt: string | null };
+  events: AuthAuditEvent[];
+}
+
+const AUDIT_CATEGORY_OPTIONS = [
+  { value: "all", label: "All categories" },
+  { value: "login_attempt", label: "Login attempts" },
+  { value: "password_lifecycle", label: "Password lifecycle" },
+  { value: "mfa_lifecycle", label: "Authenticator setup" },
+  { value: "backup_code", label: "Backup codes" },
+  { value: "account_status", label: "Account status" },
+  { value: "mfa_recovery", label: "MFA recovery" },
+];
 
 export default function UserManagement() {
   const [inviteEmail, setInviteEmail] = useState("");
@@ -66,6 +94,8 @@ export default function UserManagement() {
   const [mfaResetTarget, setMfaResetTarget] = useState<TeamMember | null>(null);
   const [mfaResetReason, setMfaResetReason] = useState("");
   const [mfaResetCode, setMfaResetCode] = useState("");
+  const [auditTarget, setAuditTarget] = useState<TeamMember | null>(null);
+  const [auditCategory, setAuditCategory] = useState("all");
   const { toast } = useToast();
 
   const { data: invitations = [], isLoading: loadingInvitations } = useQuery<Invitation[]>({
@@ -74,6 +104,23 @@ export default function UserManagement() {
 
   const { data: teamMembers = [], isLoading: loadingTeamMembers } = useQuery<TeamMember[]>({
     queryKey: ["/api/auth/team-members"],
+  });
+
+  const {
+    data: auditData,
+    isLoading: loadingAudit,
+    isError: auditError,
+  } = useQuery<AuthAuditResponse>({
+    queryKey: ["/api/auth/team-members", auditTarget?.id, "audit", auditCategory],
+    enabled: Boolean(auditTarget),
+    queryFn: async () => {
+      if (!auditTarget) throw new Error("Choose a team member");
+      const response = await apiRequest(
+        "GET",
+        `/api/auth/team-members/${auditTarget.id}/audit?category=${encodeURIComponent(auditCategory)}`,
+      );
+      return response.json() as Promise<AuthAuditResponse>;
+    },
   });
 
   const createInviteMutation = useMutation({
@@ -354,6 +401,9 @@ export default function UserManagement() {
                       </div>
                       <div className="flex items-center gap-2 flex-wrap">
                         <div className="flex gap-2 flex-wrap">
+                          <Badge variant={member.isActive ? "secondary" : "outline"} data-testid={`status-member-${member.id}`}>
+                            {member.isActive ? "Active" : "Disabled"}
+                          </Badge>
                           {member.emailVerified ? (
                             <Badge variant="secondary">
                               <CheckCircle className="w-3 h-3 mr-1" /> Email Verified
@@ -369,6 +419,18 @@ export default function UserManagement() {
                             <Badge variant="outline">TOTP Pending</Badge>
                           )}
                         </div>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => {
+                            setAuditTarget(member);
+                            setAuditCategory("all");
+                          }}
+                          data-testid={`button-audit-${member.id}`}
+                        >
+                          <History className="mr-2 h-4 w-4" />
+                          Audit history
+                        </Button>
                         <Button
                           variant="outline"
                           size="sm"
@@ -403,6 +465,98 @@ export default function UserManagement() {
               )}
             </CardContent>
           </Card>
+
+          <Dialog
+            open={Boolean(auditTarget)}
+            onOpenChange={(open) => {
+              if (!open) setAuditTarget(null);
+            }}
+          >
+            <DialogContent className="max-h-[85vh] max-w-4xl overflow-y-auto">
+              <DialogHeader>
+                <DialogTitle>Authentication audit history</DialogTitle>
+                <DialogDescription>
+                  Read-only account events. Passwords, authenticator secrets, and recovery-code values are never shown.
+                </DialogDescription>
+              </DialogHeader>
+              <div className="space-y-4">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="min-w-0">
+                    <p className="font-medium truncate" data-testid="text-audit-account-email">
+                      {auditData?.target.email || auditTarget?.email}
+                    </p>
+                    <p className="text-sm text-muted-foreground" data-testid="text-audit-reactivated-at">
+                      Last reactivated: {auditData?.target.reactivatedAt
+                        ? new Date(auditData.target.reactivatedAt).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })
+                        : "Never recorded"}
+                    </p>
+                  </div>
+                  <div className="w-full sm:max-w-xs space-y-1">
+                    <Label htmlFor="audit-category">Category</Label>
+                    <Select value={auditCategory} onValueChange={setAuditCategory}>
+                      <SelectTrigger id="audit-category" data-testid="select-audit-category">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {AUDIT_CATEGORY_OPTIONS.map((option) => (
+                          <SelectItem key={option.value} value={option.value}>
+                            {option.label}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
+
+                {loadingAudit ? (
+                  <div className="py-8 text-center text-muted-foreground" data-testid="status-audit-loading">
+                    Loading audit history…
+                  </div>
+                ) : auditError ? (
+                  <div className="py-8 text-center text-destructive" data-testid="status-audit-error">
+                    Audit history could not be loaded.
+                  </div>
+                ) : (auditData?.events ?? []).length === 0 ? (
+                  <div className="py-8 text-center text-muted-foreground" data-testid="status-audit-empty">
+                    No retained events in this category.
+                  </div>
+                ) : (
+                  <div className="divide-y rounded-md border" data-testid="list-audit-events">
+                    {auditData?.events.map((event) => (
+                      <div
+                        key={event.id}
+                        className="grid gap-2 p-3 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-start"
+                        data-testid={`row-audit-event-${event.id}`}
+                      >
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-medium capitalize" data-testid={`text-audit-event-${event.id}`}>
+                              {event.eventType.replaceAll("_", " ")}
+                            </span>
+                            <Badge variant={event.outcome === "success" ? "secondary" : "outline"}>
+                              {event.outcome}
+                            </Badge>
+                            <Badge variant="outline">
+                              {event.eventCategory.replaceAll("_", " ")}
+                            </Badge>
+                          </div>
+                          <p className="text-sm text-muted-foreground">
+                            {new Date(event.occurredAt).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })}
+                            {" · "}Method: {event.authMethod?.replaceAll("_", " ") || "not recorded"}
+                          </p>
+                          <p className="text-sm text-muted-foreground break-all">
+                            IP: {event.ipAddress || "cleared or not captured"}
+                            {event.actorEmail ? ` · Actor: ${event.actorEmail}` : ""}
+                            {event.reasonCode ? ` · Reason: ${event.reasonCode.replaceAll("_", " ")}` : ""}
+                          </p>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </DialogContent>
+          </Dialog>
 
           <Dialog
             open={Boolean(mfaResetTarget)}

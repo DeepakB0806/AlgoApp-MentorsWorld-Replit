@@ -16,7 +16,7 @@ test("SuperAdmin password, enrollment, TOTP, recovery and logout on isolated tem
   skip: !enabled ? "Set MFA_DB_INTEGRATION=1 in Development for temporary-table integration tests" : false,
 }, async (t) => {
   const { db, pool } = await import("../src/db");
-  const { users } = await import("../src/models/auth");
+  const { users, authAuditEvents } = await import("../src/models/auth");
   const { registerAuthRoutes } = await import("../src/replit_integrations/auth/routes");
   const { requireApplicationApiAccess } = await import("../src/routes/api-auth");
   const { isAuthenticated } = await import("../src/replit_integrations/auth/replitAuth");
@@ -25,11 +25,12 @@ test("SuperAdmin password, enrollment, TOTP, recovery and logout on isolated tem
     await db.transaction(async (tx) => {
       // Session-local shadows: the real designated account is never selected or changed.
       await tx.execute(sql.raw("CREATE TEMP TABLE users (LIKE public.users INCLUDING ALL) ON COMMIT DROP"));
-      for (const name of ["auth_mfa_attempts", "auth_mfa_backup_codes", "auth_mfa_recovery_events"]) {
+      for (const name of ["auth_mfa_attempts", "auth_mfa_backup_codes", "auth_mfa_recovery_events", "auth_audit_events"]) {
         await tx.execute(sql.raw(`CREATE TEMP TABLE ${name} (LIKE public.${name} INCLUDING ALL) ON COMMIT DROP`));
       }
       const id = randomUUID();
       const impostorId = randomUUID();
+      const memberId = randomUUID();
       const password = randomUUID();
       const passwordHash = await bcrypt.hash(password, 4);
       await tx.insert(users).values([
@@ -37,7 +38,19 @@ test("SuperAdmin password, enrollment, TOTP, recovery and logout on isolated tem
           isActive: true, totpEnabled: false, totpVerified: false },
         { id: impostorId, email: "impostor@example.invalid", role: "super_admin", password: passwordHash,
           isActive: true },
+        { id: memberId, email: "audit-member@example.invalid", role: "team_member", password: passwordHash,
+          isActive: true, totpEnabled: true, totpVerified: true },
       ]);
+      await tx.insert(authAuditEvents).values({
+        subjectUserId: memberId,
+        actorUserId: memberId,
+        eventCategory: "login_attempt",
+        eventType: "test_member_login",
+        outcome: "success",
+        authMethod: "local_password",
+        ipAddress: "203.0.113.10",
+        reasonCode: "test_event",
+      });
       // Pin all route/helper database operations to this one isolated connection.
       t.mock.method(db, "select", tx.select.bind(tx));
       t.mock.method(db, "update", tx.update.bind(tx));
@@ -57,9 +70,9 @@ test("SuperAdmin password, enrollment, TOTP, recovery and logout on isolated tem
       assert.ok(address && typeof address !== "string");
       const base = `http://127.0.0.1:${address.port}`;
       const cookies = new Map<string, string>();
-      async function request(path: string, body?: object, jar = cookies) {
+      async function request(path: string, body?: object, jar = cookies, method?: string) {
         const response = await fetch(base + path, {
-          method: body ? "POST" : "GET", redirect: "manual",
+          method: method ?? (body ? "POST" : "GET"), redirect: "manual",
           headers: { "Content-Type": "application/json", Cookie: [...jar].map(([k, v]) => `${k}=${v}`).join("; ") },
           ...(body ? { body: JSON.stringify(body) } : {}),
         });
@@ -96,6 +109,36 @@ test("SuperAdmin password, enrollment, TOTP, recovery and logout on isolated tem
       assert.equal(authUser.role, "super_admin");
       assert.equal("totpSecret" in authUser, false);
       assert.equal("backupCodes" in authUser, false);
+      const auditResponse = await request(`/api/auth/team-members/${memberId}/audit`);
+      assert.equal(auditResponse.status, 200);
+      const auditHistory = await auditResponse.json();
+      assert.equal(auditHistory.target.id, memberId);
+      assert.equal(auditHistory.events.length, 1);
+      assert.equal(auditHistory.events[0].ipAddress, "203.0.113.10");
+      assert.equal("password" in auditHistory.events[0], false);
+      assert.equal("secret" in auditHistory.events[0], false);
+
+      assert.equal((await request(`/api/auth/team-members/${memberId}/status`, { isActive: false }, cookies, "PATCH")).status, 200);
+      const [disabledMember] = await tx.select().from(users).where(eq(users.id, memberId));
+      assert.equal(disabledMember.reactivatedAt, null, "newly created accounts have no reactivation timestamp");
+      assert.equal((await request(`/api/auth/team-members/${memberId}/status`, { isActive: true }, cookies, "PATCH")).status, 200);
+      const [reactivatedMember] = await tx.select().from(users).where(eq(users.id, memberId));
+      assert.ok(reactivatedMember.reactivatedAt instanceof Date, "inactive-to-active sets the latest reactivation time");
+      const reactivatedAt = reactivatedMember.reactivatedAt?.toISOString();
+      assert.equal((await request(`/api/auth/team-members/${memberId}/status`, { isActive: true }, cookies, "PATCH")).status, 200);
+      const [repeatedlyEnabledMember] = await tx.select().from(users).where(eq(users.id, memberId));
+      assert.equal(
+        repeatedlyEnabledMember.reactivatedAt?.toISOString(),
+        reactivatedAt,
+        "repeated activation does not refresh the reactivation timestamp",
+      );
+
+      const refreshedAudit = await (await request(`/api/auth/team-members/${memberId}/audit`)).json();
+      assert.equal(refreshedAudit.events.length, 3, "one login and two actual status transitions are retained");
+      assert.equal(
+        refreshedAudit.events.filter((event: { eventCategory: string }) => event.eventCategory === "account_status").length,
+        2,
+      );
       const tokenOnly = new Map([["team_session", cookies.get("team_session")!]]);
       assert.equal((await request("/test/protected", undefined, tokenOnly)).status, 401,
         "a token without its MFA-bound browser session must not authorize SuperAdmin");

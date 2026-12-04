@@ -3,6 +3,7 @@ import bcrypt from "bcryptjs";
 import { and, eq, isNull, isNotNull, sql } from "drizzle-orm";
 import { db } from "../../db";
 import { authMfaAttempts, authMfaBackupCodes, users } from "../../models/auth";
+import { recordAuthAuditEvent } from "./audit";
 
 const ATTEMPT_LIMIT = 5;
 const ATTEMPT_WINDOW_MS = 10 * 60 * 1000;
@@ -125,9 +126,13 @@ export async function backfillLegacyBackupCodes(): Promise<{ accounts: number; c
   return { accounts, codes };
 }
 
-export async function persistBackupCodeHashes(userId: string, hashes: string[]): Promise<void> {
+export async function persistBackupCodeHashes(
+  userId: string,
+  hashes: string[],
+  transaction?: any,
+): Promise<void> {
   const generationId = crypto.randomUUID();
-  await db.transaction(async (tx) => {
+  const persist = async (tx: any) => {
     await tx
       .update(authMfaBackupCodes)
       .set({ revokedAt: new Date() })
@@ -143,13 +148,19 @@ export async function persistBackupCodeHashes(userId: string, hashes: string[]):
         .onConflictDoNothing();
     }
     await tx.update(users).set({ backupCodes: JSON.stringify(hashes), updatedAt: new Date() }).where(eq(users.id, userId));
-  });
+  };
+  if (transaction) {
+    await persist(transaction);
+  } else {
+    await db.transaction(persist);
+  }
 }
 
 export async function consumeBackupCode(
   userId: string,
   inputCode: string,
   legacyBackupCodes: string | null,
+  ipAddress: string | null = null,
 ): Promise<{ valid: boolean; remaining: number }> {
   return db.transaction(async (tx) => {
     let active = await tx
@@ -217,6 +228,16 @@ export async function consumeBackupCode(
       .update(users)
       .set({ backupCodes: JSON.stringify(remaining.map((record) => record.codeHash)), updatedAt: new Date() })
       .where(eq(users.id, userId));
+
+    await recordAuthAuditEvent({
+      subjectUserId: userId,
+      eventCategory: "backup_code",
+      eventType: "backup_code_login",
+      outcome: matchedId ? "success" : "failure",
+      authMethod: "backup_code",
+      ipAddress,
+      reasonCode: matchedId ? "code_accepted" : "code_rejected",
+    }, tx);
 
     return { valid: Boolean(matchedId), remaining: remaining.length };
   });

@@ -148,6 +148,7 @@ export const authMfaRecoveryEvents = pgTable(
     action: varchar("action", { length: 40 }).notNull(),
     reasonCode: varchar("reason_code", { length: 40 }).notNull(),
     occurredAt: timestamp("occurred_at", { withTimezone: true }).notNull().defaultNow(),
+    ipAddress: varchar("ip_address", { length: 45 }),
   },
   (table) => [
     index("idx_auth_mfa_recovery_events_actor_time").on(table.actorUserId, table.occurredAt),

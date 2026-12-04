@@ -1,5 +1,5 @@
 import * as client from "openid-client";
-import { Strategy, type VerifyFunction } from "openid-client/passport";
+import { Strategy, type VerifyFunctionWithRequest } from "openid-client/passport";
 
 import passport from "passport";
 import session from "express-session";
@@ -7,6 +7,7 @@ import type { Express, RequestHandler } from "express";
 import memoize from "memoizee";
 import connectPg from "connect-pg-simple";
 import { authStorage } from "./storage";
+import { recordAuthAuditEvent, trustedIpAddress } from "./audit";
 import { hasLocalSuperAdminMfa, isDesignatedSuperAdminEmail, isReplitOidcSuperAdmin } from "./local-mfa-session";
 import {
   clearLocalAuthSession,
@@ -121,18 +122,52 @@ export async function setupAuth(app: Express) {
 
   const config = await getOidcConfig();
 
-  const verify: VerifyFunction = async (
+  const verify: VerifyFunctionWithRequest = async (
+    req,
     tokens: client.TokenEndpointResponse & client.TokenEndpointResponseHelpers,
     verified: passport.AuthenticateCallback
   ) => {
-    if (isDesignatedSuperAdminEmail(tokens.claims().email)) {
+    const claims = tokens.claims();
+    if (!claims) {
+      verified(new Error("OIDC token response is missing verified claims"));
+      return;
+    }
+    if (isDesignatedSuperAdminEmail(claims.email)) {
+      try {
+        const knownUser = claims.sub ? await authStorage.getUser(claims.sub) : undefined;
+        await recordAuthAuditEvent({
+          subjectUserId: knownUser?.id ?? null,
+          eventCategory: "login_attempt",
+          eventType: "oidc_login",
+          outcome: "blocked",
+          authMethod: "replit_oidc",
+          ipAddress: trustedIpAddress(req),
+          reasonCode: "local_superadmin_login_required",
+        });
+      } catch (error) {
+        verified(error as Error);
+        return;
+      }
       verified(null, false, { code: "LOCAL_SUPER_ADMIN_LOGIN_REQUIRED" });
       return;
     }
     const user = {};
     updateUserSession(user, tokens);
-    await upsertUser(tokens.claims());
-    verified(null, user);
+    try {
+      await upsertUser(claims);
+      await recordAuthAuditEvent({
+        subjectUserId: claims.sub,
+        eventCategory: "login_attempt",
+        eventType: "oidc_login",
+        outcome: "success",
+        authMethod: "replit_oidc",
+        ipAddress: trustedIpAddress(req),
+        reasonCode: "authentication_complete",
+      });
+      verified(null, user);
+    } catch (error) {
+      verified(error as Error);
+    }
   };
 
   // Keep track of registered strategies
@@ -148,6 +183,7 @@ export async function setupAuth(app: Express) {
           config,
           scope: "openid email profile offline_access",
           callbackURL: `https://${domain}/api/callback`,
+          passReqToCallback: true,
         },
         verify
       );

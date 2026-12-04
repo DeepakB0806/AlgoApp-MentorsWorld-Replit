@@ -34,6 +34,7 @@ import {
   type BrokerCapitalSnapshot, type InsertBrokerCapitalSnapshot,
   type Position, type Order, type Holding, type PortfolioSummary
 } from "@workspace/db";
+import { authAuditEvents, authMfaRecoveryEvents } from "./models/auth";
 
 // Generate a short unique code for webhooks (6 alphanumeric chars)
 function generateUniqueCode(): string {
@@ -221,6 +222,9 @@ export interface IStorage {
   updateBrokerErrorEvent(id: string, patch: Partial<InsertBrokerErrorEvent>): Promise<void>;
   getBrokerErrorEvents(limit?: number): Promise<BrokerErrorEvent[]>;
   deleteBrokerErrorEventsOlderThan(days: number): Promise<number>;
+  deleteAuthAuditEventsOlderThan(days: number, subjectUserId?: string): Promise<number>;
+  deleteAuthMfaRecoveryEventsOlderThan(days: number, targetUserId?: string): Promise<number>;
+  clearAuthAuditIpsOlderThan(days: number, userId?: string): Promise<number>;
 
   // Market Calendar — Exchange Settings
   getExchangeSettings(): Promise<ExchangeSetting[]>;
@@ -1888,6 +1892,63 @@ export class DatabaseStorage implements IStorage {
         ),
       )).returning({ id: brokerErrorEvents.id });
     return result.length;
+  }
+
+  async deleteAuthAuditEventsOlderThan(days: number, subjectUserId?: string): Promise<number> {
+    const result = await db.delete(authAuditEvents)
+      .where(subjectUserId
+        ? and(
+            lt(authAuditEvents.occurredAt, new Date(Date.now() - days * 86400_000)),
+            eq(authAuditEvents.subjectUserId, subjectUserId),
+          )
+        : lt(authAuditEvents.occurredAt, new Date(Date.now() - days * 86400_000)))
+      .returning({ id: authAuditEvents.id });
+    return result.length;
+  }
+
+  async deleteAuthMfaRecoveryEventsOlderThan(days: number, targetUserId?: string): Promise<number> {
+    const result = await db.delete(authMfaRecoveryEvents)
+      .where(targetUserId
+        ? and(
+            lt(authMfaRecoveryEvents.occurredAt, new Date(Date.now() - days * 86400_000)),
+            eq(authMfaRecoveryEvents.targetUserId, targetUserId),
+          )
+        : lt(authMfaRecoveryEvents.occurredAt, new Date(Date.now() - days * 86400_000)))
+      .returning({ id: authMfaRecoveryEvents.id });
+    return result.length;
+  }
+
+  async clearAuthAuditIpsOlderThan(days: number, userId?: string): Promise<number> {
+    const cutoff = new Date(Date.now() - days * 86400_000);
+    const [auditRows, recoveryRows] = await Promise.all([
+      db.update(authAuditEvents)
+        .set({ ipAddress: null })
+        .where(userId
+          ? and(
+              lt(authAuditEvents.occurredAt, cutoff),
+              isNotNull(authAuditEvents.ipAddress),
+              eq(authAuditEvents.subjectUserId, userId),
+            )
+          : and(
+              lt(authAuditEvents.occurredAt, cutoff),
+              isNotNull(authAuditEvents.ipAddress),
+            ))
+        .returning({ id: authAuditEvents.id }),
+      db.update(authMfaRecoveryEvents)
+        .set({ ipAddress: null })
+        .where(userId
+          ? and(
+              lt(authMfaRecoveryEvents.occurredAt, cutoff),
+              isNotNull(authMfaRecoveryEvents.ipAddress),
+              eq(authMfaRecoveryEvents.targetUserId, userId),
+            )
+          : and(
+              lt(authMfaRecoveryEvents.occurredAt, cutoff),
+              isNotNull(authMfaRecoveryEvents.ipAddress),
+            ))
+        .returning({ id: authMfaRecoveryEvents.id }),
+    ]);
+    return auditRows.length + recoveryRows.length;
   }
 
   // ── Market Calendar ───────────────────────────────────────────────────────

@@ -1,6 +1,7 @@
 import fs from "fs";
 import path from "path";
 import type { IStorage } from "./storage";
+import { authAuditPruningEnabled } from "./replit_integrations/auth/audit-policy";
 
 // ─── Default Retention Windows ───────────────────────────────────────────────
 // These are the out-of-the-box values. Each one has a matching setting key
@@ -15,6 +16,8 @@ const DEFAULTS: Record<string, number> = {
 };
 
 const SCRIP_MASTER_RETENTION_DAYS = 2;
+const AUTH_AUDIT_RETENTION_DAYS = 365;
+const AUTH_AUDIT_IP_RETENTION_DAYS = 90;
 const SCRIP_MASTER_PATTERN = /^scrip_master_[a-z]+_(\d{4}-\d{2}-\d{2})\.csv$/i;
 
 async function readSettings(storage: IStorage): Promise<Record<string, number>> {
@@ -94,14 +97,28 @@ async function runRetentionCleanup(storage: IStorage) {
       { name: "broker_error_events",   fn: () => storage.deleteBrokerErrorEventsOlderThan(30) },
     ];
 
+    if (authAuditPruningEnabled()) {
+      jobs.push(
+        { name: "auth_audit_events", fn: () => storage.deleteAuthAuditEventsOlderThan(AUTH_AUDIT_RETENTION_DAYS) },
+        { name: "auth_mfa_recovery_events", fn: () => storage.deleteAuthMfaRecoveryEventsOlderThan(AUTH_AUDIT_RETENTION_DAYS) },
+        { name: "auth_audit_ips", fn: () => storage.clearAuthAuditIpsOlderThan(AUTH_AUDIT_IP_RETENTION_DAYS) },
+      );
+    } else {
+      log("Authentication-audit pruning is paused in Production until separately approved");
+    }
+
     const results = await Promise.allSettled(jobs.map((j) => j.fn()));
 
     let anyDeleted = false;
     results.forEach((r, i) => {
       if (r.status === "fulfilled") {
         if (r.value > 0) {
-          const days = s[`retention_${jobs[i].name}_days`] ?? "?";
-          log(`Pruned ${r.value} rows from ${jobs[i].name} (keep last ${days}d)`);
+          const days = jobs[i].name === "auth_audit_events" || jobs[i].name === "auth_mfa_recovery_events"
+            ? AUTH_AUDIT_RETENTION_DAYS
+            : jobs[i].name === "auth_audit_ips"
+              ? AUTH_AUDIT_IP_RETENTION_DAYS
+              : s[`retention_${jobs[i].name}_days`] ?? "?";
+          log(`Pruned ${r.value} rows from ${jobs[i].name} (retention ${days}d)`);
           anyDeleted = true;
         }
       } else {
