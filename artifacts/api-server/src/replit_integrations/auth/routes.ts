@@ -3,22 +3,13 @@ import { authStorage } from "./storage";
 import { handleOidcLogout, isAuthenticated } from "./replitAuth";
 import { getSafeReturnTo, sendLogoutDestination } from "./logout";
 import { db } from "../../db";
-import { users, invitations, authMfaBackupCodes, authMfaRecoveryEvents } from "../../models/auth";
-import { eq, and, isNull, sql } from "drizzle-orm";
+import { users, invitations } from "../../models/auth";
+import { eq, and } from "drizzle-orm";
 import bcrypt from "bcryptjs";
 import speakeasy from "speakeasy";
 import QRCode from "qrcode";
 import crypto from "crypto";
-import { sendVerificationEmail, sendTeamInvitationEmail, sendMfaResetNotice, getBaseUrlFromRequest } from "../../services/email";
-import {
-  clearMfaAttempts,
-  consumeBackupCode,
-  decryptTotpSecret,
-  encryptTotpSecret,
-  getOrMigrateBackupCodeHashes,
-  persistBackupCodeHashes,
-  reserveMfaAttempt,
-} from "./mfa";
+import { sendVerificationEmail, sendTeamInvitationEmail, getBaseUrlFromRequest } from "../../services/email";
 
 // Super Admin email - this email will have super admin privileges
 const SUPER_ADMIN_EMAIL = "webadmin@mentorsworld.org";
@@ -28,20 +19,6 @@ function isSuperAdmin(userId: string, email?: string | null): boolean {
   // Super Admin is determined by email match
   if (!email) return false;
   return email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase();
-}
-
-function toPublicAuthUser(user: typeof users.$inferSelect, mfaRequired = false, requiresTotpSetup = false) {
-  return {
-    id: user.id,
-    email: user.email,
-    firstName: user.firstName,
-    lastName: user.lastName,
-    profileImageUrl: user.profileImageUrl,
-    role: user.role,
-    mfaRequired,
-    requiresTotpSetup,
-    requiresTotpVerification: mfaRequired && !requiresTotpSetup,
-  };
 }
 
 // MentorsWorld branding for TOTP
@@ -67,12 +44,15 @@ function verifyTotpCode(token: string, secret: string): boolean {
 }
 
 function generateTotpUri(email: string, secret: string): string {
-  return speakeasy.otpauthURL({
+  // Generate base otpauth URL
+  const baseUri = speakeasy.otpauthURL({
     secret,
     label: email,
     issuer: TOTP_ISSUER,
     encoding: "base32",
   });
+  // Add image parameter for authenticator apps that support branding (Authy, Microsoft Authenticator)
+  return `${baseUri}&image=${encodeURIComponent(TOTP_LOGO_URL)}`;
 }
 
 // Backup recovery codes functions
@@ -81,121 +61,29 @@ const BACKUP_CODE_COUNT = 8; // Number of backup codes to generate
 function generateBackupCodes(): string[] {
   const codes: string[] = [];
   for (let i = 0; i < BACKUP_CODE_COUNT; i++) {
-    // 64 bits per code, formatted in four readable groups.
-    const code = crypto.randomBytes(8).toString("hex").toUpperCase();
-    codes.push(code.match(/.{1,4}/g)!.join("-"));
+    // Generate 8-character alphanumeric code (easy to read/type)
+    const code = crypto.randomBytes(4).toString("hex").toUpperCase();
+    // Format as XXXX-XXXX for readability
+    codes.push(`${code.slice(0, 4)}-${code.slice(4)}`);
   }
   return codes;
 }
 
 async function hashBackupCodes(codes: string[]): Promise<string[]> {
   const hashed = await Promise.all(
-    codes.map(code => bcrypt.hash(code.replace(/-/g, ""), 10))
+    codes.map(code => bcrypt.hash(code.replace("-", ""), 10))
   );
   return hashed;
 }
 
-const MFA_CHALLENGE_TTL_MS = 10 * 60 * 1000;
-const SUPER_ADMIN_MFA_TTL_MS = 12 * 60 * 60 * 1000;
-const MFA_RESET_REASONS = new Set([
-  "user_lost_authenticator",
-  "user_lost_backup_codes",
-  "suspected_compromise",
-]);
-
-function setPendingMfaChallenge(req: any, userId: string, purpose: "login" | "enroll") {
-  if (!req.session) throw new Error("Authentication session is unavailable");
-  req.session.pendingMfaUserId = userId;
-  req.session.pendingMfaPurpose = purpose;
-  req.session.pendingMfaExpiresAt = Date.now() + MFA_CHALLENGE_TTL_MS;
-}
-
-function clearPendingMfaChallenge(req: any) {
-  if (!req.session) return;
-  delete req.session.pendingMfaUserId;
-  delete req.session.pendingMfaPurpose;
-  delete req.session.pendingMfaExpiresAt;
-}
-
-function getPendingMfaChallenge(req: any, expectedPurpose?: "login" | "enroll"): { userId: string; purpose: "login" | "enroll" } | null {
-  const session = req.session;
-  if (
-    !session?.pendingMfaUserId ||
-    !session?.pendingMfaPurpose ||
-    !session?.pendingMfaExpiresAt ||
-    Date.now() > Number(session.pendingMfaExpiresAt) ||
-    (expectedPurpose && session.pendingMfaPurpose !== expectedPurpose) ||
-    !["login", "enroll"].includes(session.pendingMfaPurpose)
-  ) {
-    clearPendingMfaChallenge(req);
-    return null;
+async function verifyBackupCode(inputCode: string, hashedCodes: string[]): Promise<{ valid: boolean; index: number }> {
+  const normalizedInput = inputCode.replace("-", "").toUpperCase();
+  for (let i = 0; i < hashedCodes.length; i++) {
+    if (await bcrypt.compare(normalizedInput, hashedCodes[i])) {
+      return { valid: true, index: i };
+    }
   }
-  return { userId: String(session.pendingMfaUserId), purpose: session.pendingMfaPurpose };
-}
-
-function isAuthenticatedSuperAdmin(req: any): boolean {
-  const claims = req.user?.claims;
-  return Boolean(
-    req.isAuthenticated?.() &&
-    claims?.sub &&
-    typeof claims?.email === "string" &&
-    claims.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase()
-  );
-}
-
-async function getMfaSetupAccount(req: any) {
-  let userId: string | null = null;
-  if (isAuthenticatedSuperAdmin(req)) {
-    userId = String(req.user.claims.sub);
-  } else {
-    const challenge = getPendingMfaChallenge(req, "enroll");
-    userId = challenge?.userId ?? null;
-  }
-  if (!userId) return null;
-  const [user] = await db.select().from(users).where(eq(users.id, userId));
-  if (!user || user.isActive === false) return null;
-  if (isAuthenticatedSuperAdmin(req) && !isSuperAdmin(user.id, user.email)) return null;
-  if (!isAuthenticatedSuperAdmin(req) && user.role !== "team_member") return null;
-  return user;
-}
-
-async function ensureEncryptedTotpSecret(userId: string, storedValue: string): Promise<string> {
-  const decoded = decryptTotpSecret(storedValue);
-  if (decoded.needsEncryption) {
-    await db.update(users)
-      .set({ totpSecret: encryptTotpSecret(decoded.secret), updatedAt: new Date() })
-      .where(eq(users.id, userId));
-  }
-  return decoded.secret;
-}
-
-function setSuperAdminMfaVerified(req: any, userId: string) {
-  req.session.superAdminMfaUserId = userId;
-  req.session.superAdminMfaVerifiedAt = Date.now();
-}
-
-function isSuperAdminMfaVerified(req: any, userId: string): boolean {
-  const session = req.session;
-  const verifiedAt = Number(session?.superAdminMfaVerifiedAt || 0);
-  return session?.superAdminMfaUserId === userId &&
-    verifiedAt > 0 &&
-    Date.now() - verifiedAt <= SUPER_ADMIN_MFA_TTL_MS;
-}
-
-async function createTeamSession(req: any, res: Response, user: typeof users.$inferSelect, days = 1) {
-  const sessionToken = crypto.randomBytes(32).toString("hex");
-  const sessionExpires = new Date(Date.now() + days * 24 * 60 * 60 * 1000);
-  await db.update(users)
-    .set({ sessionToken, sessionExpires, lastLoginAt: new Date(), updatedAt: new Date() })
-    .where(eq(users.id, user.id));
-  res.cookie("team_session", sessionToken, {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: "strict",
-    maxAge: days * 24 * 60 * 60 * 1000,
-    path: "/",
-  });
-  clearPendingMfaChallenge(req);
+  return { valid: false, index: -1 };
 }
 
 // Middleware to validate team member session
@@ -284,9 +172,6 @@ export function registerAuthRoutes(app: Express): void {
           firstName: req.teamUser.firstName,
           lastName: req.teamUser.lastName,
           role: req.teamUser.role,
-          mfaRequired: false,
-          requiresTotpSetup: false,
-          requiresTotpVerification: false,
         });
       }
       
@@ -312,16 +197,10 @@ export function registerAuthRoutes(app: Express): void {
           .set({ role: "super_admin", updatedAt: new Date() })
           .where(eq(users.id, userId))
           .returning();
-        if (!updatedUser) return res.status(404).json({ message: "User not found" });
-        const mfaRequired = !isSuperAdminMfaVerified(req, userId);
-        return res.json(toPublicAuthUser(updatedUser, mfaRequired, !updatedUser.totpVerified));
+        return res.json(updatedUser);
       }
-      const mfaRequired = shouldBeSuperAdmin && !isSuperAdminMfaVerified(req, userId);
-      res.json(toPublicAuthUser(
-        user,
-        mfaRequired,
-        shouldBeSuperAdmin && !user.totpVerified,
-      ));
+
+      res.json(user);
     } catch (error) {
       console.error("Error fetching user:", error);
       res.status(500).json({ message: "Failed to fetch user" });
@@ -362,11 +241,10 @@ export function registerAuthRoutes(app: Express): void {
           .set({ role: "super_admin", updatedAt: new Date() })
           .where(eq(users.id, userId))
           .returning();
-        if (!updatedUser) return res.status(404).json({ message: "User not found" });
-        return res.json(toPublicAuthUser(updatedUser));
+        return res.json(updatedUser);
       }
       
-      res.json(toPublicAuthUser(user));
+      res.json(user);
     } catch (error) {
       console.error("Error fetching user:", error);
       res.status(500).json({ message: "Failed to fetch user" });

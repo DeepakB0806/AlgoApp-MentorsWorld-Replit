@@ -49,6 +49,21 @@ application rollback has been performed.
 
 These checks are prerequisites, not tests claimed to have passed.
 
+## Current safeguard status
+
+Replit documentation states that Agent checkpoints are created automatically at
+development milestones. No manual checkpoint-creation callback is available in
+this session, and no restorable Agent checkpoint/database restore point has been
+verified. Do not describe the Git tag above as a substitute.
+
+The incomplete runtime authentication edits were removed pending that verification.
+The original login behavior remains in place. Development has three additive MFA
+tables and a unique user/hash index; no existing enrollment records were rewritten.
+Production was not changed or published.
+
+Team Member 2FA was explicitly confirmed working by the user. Preserve its
+authenticator seeds, backup-code hashes, and login behavior during this work.
+
 ## Trigger
 
 Begin rollback review if any of the following occurs:

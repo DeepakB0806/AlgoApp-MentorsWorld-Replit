@@ -178,17 +178,11 @@ export async function setupAuth(app: Express) {
 export const isAuthenticated: RequestHandler = async (req, res, next) => {
   // First check for team member session (set by validateTeamSession middleware)
   if ((req as any).teamUser) {
-    const teamUser = (req as any).teamUser;
-    if (teamUser.role !== "team_member" || !teamUser.totpEnabled || !teamUser.totpVerified) {
-      res.status(401).json({ message: "A completed team-member MFA session is required" });
-      return;
-    }
     // Team member is authenticated via HTTP-only session cookie
     // Set req.user.claims.sub for compatibility with downstream handlers
     (req as any).user = {
       claims: {
-        sub: teamUser.id,
-        email: teamUser.email,
+        sub: (req as any).teamUser.id,
       },
     };
     return next();
@@ -203,17 +197,6 @@ export const isAuthenticated: RequestHandler = async (req, res, next) => {
 
   const now = Math.floor(Date.now() / 1000);
   if (now <= user.expires_at) {
-    const claims = user.claims;
-    if (String(claims?.email || "").toLowerCase() === "webadmin@mentorsworld.org".toLowerCase()) {
-      const session = (req as any).session;
-      const verifiedAt = Number(session?.superAdminMfaVerifiedAt || 0);
-      const verifiedForUser = session?.superAdminMfaUserId === claims?.sub;
-      const isFresh = verifiedAt > 0 && Date.now() - verifiedAt <= 12 * 60 * 60 * 1000;
-      if (!verifiedForUser || !isFresh) {
-        res.status(403).json({ code: "MFA_REQUIRED", message: "SuperAdmin two-factor verification is required" });
-        return;
-      }
-    }
     return next();
   }
 
@@ -227,17 +210,6 @@ export const isAuthenticated: RequestHandler = async (req, res, next) => {
     const config = await getOidcConfig();
     const tokenResponse = await client.refreshTokenGrant(config, refreshToken);
     updateUserSession(user, tokenResponse);
-    const claims = user.claims;
-    if (String(claims?.email || "").toLowerCase() === "webadmin@mentorsworld.org".toLowerCase()) {
-      const session = (req as any).session;
-      const verifiedAt = Number(session?.superAdminMfaVerifiedAt || 0);
-      const verifiedForUser = session?.superAdminMfaUserId === claims?.sub;
-      const isFresh = verifiedAt > 0 && Date.now() - verifiedAt <= 12 * 60 * 60 * 1000;
-      if (!verifiedForUser || !isFresh) {
-        res.status(403).json({ code: "MFA_REQUIRED", message: "SuperAdmin two-factor verification is required" });
-        return;
-      }
-    }
     return next();
   } catch (error) {
     res.status(401).json({ message: "Unauthorized" });
