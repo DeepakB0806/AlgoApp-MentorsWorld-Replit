@@ -94,6 +94,21 @@ test("TOTP setup explains the experimental logo URL parameter", async () => {
   assert.match(totpUri, /new URL\("\/mw-logo\.png", base\)/);
 });
 
+test("dummy logo QR test is exposed only in Development and is clearly disposable", async () => {
+  const app = await readSource("App.tsx");
+  const page = await readSource("pages/totp-logo-test.tsx");
+  const authRoutes = await readFile(
+    join(here, "../../../artifacts/api-server/src/replit_integrations/auth/routes.ts"),
+    "utf8",
+  );
+
+  assert.match(app, /import\.meta\.env\.DEV && \([\s\S]*path="\/totp-logo-test"/);
+  assert.match(page, /This QR is not an app account/);
+  assert.match(page, /Delete the test token/);
+  assert.match(authRoutes, /if \(process\.env\.NODE_ENV === "development"\) \{\s*app\.get\("\/api\/dev\/totp-logo-test"/);
+  assert.match(authRoutes, /const dummySecret = "JBSWY3DPEHPK3PXP"/);
+});
+
 test("login explains that the designated SuperAdmin must use local sign-in", async () => {
   const ui = await readSource("pages/login.tsx");
   assert.match(ui, /local_auth_required/);

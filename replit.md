@@ -1081,3 +1081,9 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 **Why:** The user explicitly chose to try the non-standard field after being told that standard TOTP and Authy/Google Authenticator documentation do not guarantee support. This supersedes Task #381's original instruction not to add unsupported URI fields for this scoped experiment only.
 
 **Safety:** No schema field or migration is involved; the image URL is calculated from the current request origin and the static public logo path. The TOTP secret and issuer are unchanged. Authy/Google behavior still requires the user to scan a fresh QR; this code change cannot prove either app will render the logo. No Production publish or account-factor reset is included.
+
+### [MILESTONE] Add a Development-only disposable TOTP logo test — verified 2026-12-04
+
+**What changed:** Added a public Development-only test page and API route that display a QR using a fixed, non-account dummy TOTP key and the experimental logo URL parameter. The dummy token cannot authenticate to MentorsWorld, is not stored, and the route is not registered when the API runs outside Development. The UI tells the user to delete the token after testing.
+
+**Verification:** API auth/URI tests passed, the SuperAdmin route integration test passed, frontend typecheck and 20 UI tests passed, and both builds completed. The preview-host API returned the QR and the same-origin `/mw-logo.png` returned HTTP 200 with `image/png`. No real account, database record, SuperAdmin factor, or Production deployment was changed.

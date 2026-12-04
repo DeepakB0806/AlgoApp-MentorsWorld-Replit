@@ -605,6 +605,29 @@ export function registerAuthRoutes(app: Express): void {
       res.status(500).json({ message: "Failed to get TOTP setup" });
     }
   });
+
+  if (process.env.NODE_ENV === "development") {
+    app.get("/api/dev/totp-logo-test", async (req: Request, res: Response): Promise<void> => {
+      try {
+        const account = "logo-preview-only";
+        const dummySecret = "JBSWY3DPEHPK3PXP";
+        const otpauth = generateTotpUri(account, dummySecret, getBaseUrlFromRequest(req));
+        const qrCode = await QRCode.toDataURL(otpauth, { errorCorrectionLevel: "H", margin: 2 });
+        const logoUrl = new URL("/mw-logo.png", getBaseUrlFromRequest(req)).toString();
+
+        res.setHeader("Cache-Control", "no-store");
+        res.json({
+          qrCode,
+          logoUrl,
+          issuer: TOTP_ISSUER,
+          account,
+          testOnly: true,
+        });
+      } catch {
+        res.status(500).json({ message: "Could not generate the Development logo test QR" });
+      }
+    });
+  }
   
   // Verify and complete TOTP setup
   app.post("/api/auth/totp/verify-setup", async (req: Request, res: Response) => {
