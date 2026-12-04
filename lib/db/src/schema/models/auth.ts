@@ -48,6 +48,7 @@ export const users = pgTable("users", {
   
   // Status and metadata
   isActive: boolean("is_active").default(true),
+  reactivatedAt: timestamp("reactivated_at", { withTimezone: true }),
   invitedBy: varchar("invited_by"), // User ID who invited this team member
   
   // Session management for team members
@@ -151,9 +152,44 @@ export const authMfaRecoveryEvents = pgTable(
   (table) => [
     index("idx_auth_mfa_recovery_events_actor_time").on(table.actorUserId, table.occurredAt),
     index("idx_auth_mfa_recovery_events_target_time").on(table.targetUserId, table.occurredAt),
+    index("idx_auth_mfa_recovery_events_target_action_time").on(table.targetUserId, table.action, table.occurredAt),
   ],
 );
 
 export const insertAuthMfaRecoveryEventSchema = createInsertSchema(authMfaRecoveryEvents).omit({ id: true, occurredAt: true });
 export type AuthMfaRecoveryEvent = typeof authMfaRecoveryEvents.$inferSelect;
 export type InsertAuthMfaRecoveryEvent = z.infer<typeof insertAuthMfaRecoveryEventSchema>;
+
+export const AUTH_AUDIT_EVENT_CATEGORIES = [
+  "login_attempt",
+  "password_lifecycle",
+  "mfa_lifecycle",
+  "backup_code",
+  "account_status",
+] as const;
+export type AuthAuditEventCategory = typeof AUTH_AUDIT_EVENT_CATEGORIES[number];
+
+export const authAuditEvents = pgTable(
+  "auth_audit_events",
+  {
+    id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+    subjectUserId: varchar("subject_user_id").references(() => users.id, { onDelete: "set null" }),
+    actorUserId: varchar("actor_user_id").references(() => users.id, { onDelete: "set null" }),
+    eventCategory: varchar("event_category", { length: 32 }).notNull(),
+    eventType: varchar("event_type", { length: 40 }).notNull(),
+    outcome: varchar("outcome", { length: 16 }).notNull(),
+    authMethod: varchar("auth_method", { length: 24 }),
+    occurredAt: timestamp("occurred_at", { withTimezone: true }).notNull().defaultNow(),
+    ipAddress: varchar("ip_address", { length: 45 }),
+    reasonCode: varchar("reason_code", { length: 40 }),
+  },
+  (table) => [
+    index("idx_auth_audit_subject_category_time").on(table.subjectUserId, table.eventCategory, table.occurredAt),
+    index("idx_auth_audit_actor_time").on(table.actorUserId, table.occurredAt),
+    index("idx_auth_audit_type_time").on(table.eventType, table.occurredAt),
+  ],
+);
+
+export const insertAuthAuditEventSchema = createInsertSchema(authAuditEvents).omit({ id: true, occurredAt: true });
+export type AuthAuditEvent = typeof authAuditEvents.$inferSelect;
+export type InsertAuthAuditEvent = z.infer<typeof insertAuthAuditEventSchema>;
