@@ -35,3 +35,17 @@ mtime_ms = 1778324686577
 storage_uri = "gcs://replit-rams-assets-pike/rams/assets/repl:6c51663f-a3ae-44b5-ad50-685912196dd4/47243b93-4557-4689-9234-527314396abf/bb710a65-4139-4979-a270-de5fd3dd9a04"
 storage_version_token = "1796383838413699"
 content_type = "image/png"
+
+[[outputs]]
+id = "_ujyFmv_SOFKv8DvhDUMq"
+uri = "file://generated-artifacts/totp-logo-test-qr.png"
+type = "image"
+title = "Disposable Authenticator Logo Test QR"
+description = "Development-only dummy TOTP QR. It cannot sign into MentorsWorld. Delete the test token after scanning."
+logical_id = "58a3e33c-90c6-41dc-bba3-69027f07a2a3"
+content_hash = "sha256:b3f9ea2c62e39bc4cdee28b318f542dbc03dba3720138a38cf79bd7e5e59ae0a"
+size = 6380
+mtime_ms = 1796385866122
+storage_uri = "gcs://replit-rams-assets-pike/rams/assets/repl:6c51663f-a3ae-44b5-ad50-685912196dd4/58a3e33c-90c6-41dc-bba3-69027f07a2a3/b710dec4-22b9-4208-8236-9efda2894523"
+storage_version_token = "1796385881447691"
+content_type = "image/png"

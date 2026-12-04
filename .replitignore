@@ -3,3 +3,6 @@
 
 # No need to store the pnpm store twice.
 .local
+
+# Temporary downloadable QR and other generated test assets.
+/generated-artifacts/
