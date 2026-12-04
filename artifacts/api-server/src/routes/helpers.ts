@@ -9,7 +9,10 @@ export function getUserFromRequest(req: any): { id: string; role: string } | nul
     return { id: req.teamUser.id, role: req.teamUser.role };
   }
   if (req.user?.claims?.sub) {
-    return { id: req.user.claims.sub, role: "super_admin" };
+    const role = String(req.user.claims.email || "").toLowerCase() === "webadmin@mentorsworld.org"
+      ? "super_admin"
+      : "customer";
+    return { id: req.user.claims.sub, role };
   }
   return null;
 }
