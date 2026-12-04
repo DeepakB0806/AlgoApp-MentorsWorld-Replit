@@ -105,6 +105,8 @@ test("dummy logo QR test is exposed only in Development and is clearly disposabl
   assert.match(app, /import\.meta\.env\.DEV && \([\s\S]*path="\/totp-logo-test"/);
   assert.match(page, /This QR is not an app account/);
   assert.match(page, /Delete the test token/);
+  assert.match(page, /payload\.variants\.map/);
+  assert.match(authRoutes, /const issuers = \[TOTP_ISSUER, "mentorsworld\.org"\]/);
   assert.match(authRoutes, /if \(process\.env\.NODE_ENV === "development"\) \{\s*app\.get\("\/api\/dev\/totp-logo-test"/);
   assert.match(authRoutes, /const dummySecret = "JBSWY3DPEHPK3PXP"/);
 });

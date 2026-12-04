@@ -6,9 +6,8 @@ import { AlertTriangle, ExternalLink } from "lucide-react";
 import mwLogo from "@/assets/images/mw-logo.png";
 
 type TotpLogoTestPayload = {
-  qrCode: string;
+  variants: Array<{ issuer: string; qrCode: string }>;
   logoUrl: string;
-  issuer: string;
   account: string;
   testOnly: true;
 };
@@ -73,17 +72,20 @@ export default function TotpLogoTest() {
               <p role="alert" className="text-sm text-destructive">{error}</p>
             ) : payload ? (
               <>
-                <div className="flex justify-center">
-                  <img
-                    src={payload.qrCode}
-                    alt="Disposable Development TOTP test QR code"
-                    className="h-64 w-64 rounded-lg border bg-white p-2"
-                    data-testid="img-dummy-totp-qr"
-                  />
+                <div className="grid gap-4 sm:grid-cols-2">
+                  {payload.variants.map((variant) => (
+                    <section key={variant.issuer} className="rounded-lg border p-3 text-center">
+                      <h3 className="mb-3 font-medium">Issuer: {variant.issuer}</h3>
+                      <img
+                        src={variant.qrCode}
+                        alt={`Disposable TOTP test QR for ${variant.issuer}`}
+                        className="mx-auto aspect-square w-full max-w-56 rounded-lg border bg-white p-2"
+                        data-testid={`img-dummy-totp-qr-${variant.issuer}`}
+                      />
+                    </section>
+                  ))}
                 </div>
                 <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-sm">
-                  <dt className="text-muted-foreground">Issuer</dt>
-                  <dd>{payload.issuer}</dd>
                   <dt className="text-muted-foreground">Account label</dt>
                   <dd className="break-all">{payload.account}</dd>
                   <dt className="text-muted-foreground">Logo URL</dt>

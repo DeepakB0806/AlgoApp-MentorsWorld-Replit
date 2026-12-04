@@ -12,6 +12,16 @@ test("TOTP enrollment URI carries the same-origin MentorsWorld logo URL experime
   assert.equal(uri.searchParams.get("secret"), "JBSWY3DPEHPK3PXP");
 });
 
+test("a test-only issuer override changes the label without changing the logo URL", () => {
+  const uri = new URL(
+    generateTotpUri("logo-preview-only", "JBSWY3DPEHPK3PXP", "https://preview.example.test", "mentorsworld.org"),
+  );
+
+  assert.equal(uri.searchParams.get("issuer"), "mentorsworld.org");
+  assert.equal(uri.searchParams.get("image"), "https://preview.example.test/mw-logo.png");
+  assert.equal(uri.searchParams.get("secret"), "JBSWY3DPEHPK3PXP");
+});
+
 test("TOTP logo URL allows local HTTP only in Development", () => {
   const originalNodeEnv = process.env.NODE_ENV;
   process.env.NODE_ENV = "development";

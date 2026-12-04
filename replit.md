@@ -1087,3 +1087,5 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 **What changed:** Added a public Development-only test page and API route that display a QR using a fixed, non-account dummy TOTP key and the experimental logo URL parameter. The dummy token cannot authenticate to MentorsWorld, is not stored, and the route is not registered when the API runs outside Development. The UI tells the user to delete the token after testing.
 
 **Verification:** API auth/URI tests passed, the SuperAdmin route integration test passed, frontend typecheck and 20 UI tests passed, and both builds completed. The preview-host API returned the QR and the same-origin `/mw-logo.png` returned HTTP 200 with `image/png`. No real account, database record, SuperAdmin factor, or Production deployment was changed.
+
+**Follow-up experiment:** After Authy still selected PrepExpert for issuer `MentorsWorld`, the user chose a second disposable QR with issuer `mentorsworld.org`. Both variants share the public dummy secret and image URL; this tests Authy's issuer lookup only and does not change the real account issuer.

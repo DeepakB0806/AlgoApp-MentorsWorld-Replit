@@ -22,12 +22,17 @@ export function getTotpLogoUrl(baseUrl: string): string {
   return new URL("/mw-logo.png", base).toString();
 }
 
-export function generateTotpUri(email: string, secret: string, baseUrl: string): string {
+export function generateTotpUri(
+  email: string,
+  secret: string,
+  baseUrl: string,
+  issuer: string = TOTP_ISSUER,
+): string {
   const uri = new URL(
     speakeasy.otpauthURL({
       secret,
       label: email,
-      issuer: TOTP_ISSUER,
+      issuer,
       encoding: "base32",
     }),
   );

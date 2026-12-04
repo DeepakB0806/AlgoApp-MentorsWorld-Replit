@@ -49,3 +49,17 @@ mtime_ms = 1796385866122
 storage_uri = "gcs://replit-rams-assets-pike/rams/assets/repl:6c51663f-a3ae-44b5-ad50-685912196dd4/58a3e33c-90c6-41dc-bba3-69027f07a2a3/b710dec4-22b9-4208-8236-9efda2894523"
 storage_version_token = "1796385881447691"
 content_type = "image/png"
+
+[[outputs]]
+id = "Rf1Rz96LrzVBnPQz6bwTi"
+uri = "file://generated-artifacts/totp-logo-domain-issuer-test.png"
+type = "image"
+title = "MentorsWorld.org Issuer Test QR"
+description = "Disposable Development-only TOTP QR using the mentorsworld.org issuer. It cannot sign into any account. Remove earlier dummy test entries before scanning to avoid duplicates."
+logical_id = "1aa19695-707e-4d6f-8ed9-cd0c2db2b105"
+content_hash = "sha256:cde985f1007e70146760da73e3d05554cef5753ede153c6a29a4664bb322c7f1"
+size = 6400
+mtime_ms = 1796386225478
+storage_uri = "gcs://replit-rams-assets-pike/rams/assets/repl:6c51663f-a3ae-44b5-ad50-685912196dd4/1aa19695-707e-4d6f-8ed9-cd0c2db2b105/4f08306f-f8f1-48c8-a73c-46c28f7bebf2"
+storage_version_token = "1796386236711410"
+content_type = "image/png"

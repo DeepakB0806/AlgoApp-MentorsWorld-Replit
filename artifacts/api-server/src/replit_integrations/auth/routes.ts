@@ -11,7 +11,7 @@ import QRCode from "qrcode";
 import crypto from "crypto";
 import { bindLocalSuperAdminMfa, hasLocalSuperAdminMfa, isDesignatedSuperAdmin, isReplitOidcSuperAdmin, SUPER_ADMIN_EMAIL } from "./local-mfa-session";
 import { sendVerificationEmail, sendTeamInvitationEmail, sendMfaResetNotice, getBaseUrlFromRequest } from "../../services/email";
-import { generateTotpUri, TOTP_ISSUER } from "./totp-uri";
+import { generateTotpUri, getTotpLogoUrl, TOTP_ISSUER } from "./totp-uri";
 import {
   backfillLegacyBackupCodes,
   clearMfaAttempts,
@@ -611,15 +611,19 @@ export function registerAuthRoutes(app: Express): void {
       try {
         const account = "logo-preview-only";
         const dummySecret = "JBSWY3DPEHPK3PXP";
-        const otpauth = generateTotpUri(account, dummySecret, getBaseUrlFromRequest(req));
-        const qrCode = await QRCode.toDataURL(otpauth, { errorCorrectionLevel: "H", margin: 2 });
-        const logoUrl = new URL("/mw-logo.png", getBaseUrlFromRequest(req)).toString();
+        const baseUrl = getBaseUrlFromRequest(req);
+        const logoUrl = getTotpLogoUrl(baseUrl);
+        const issuers = [TOTP_ISSUER, "mentorsworld.org"];
+        const variants = await Promise.all(issuers.map(async (issuer) => {
+          const otpauth = generateTotpUri(account, dummySecret, baseUrl, issuer);
+          const qrCode = await QRCode.toDataURL(otpauth, { errorCorrectionLevel: "H", margin: 2 });
+          return { issuer, qrCode };
+        }));
 
         res.setHeader("Cache-Control", "no-store");
         res.json({
-          qrCode,
+          variants,
           logoUrl,
-          issuer: TOTP_ISSUER,
           account,
           testOnly: true,
         });
