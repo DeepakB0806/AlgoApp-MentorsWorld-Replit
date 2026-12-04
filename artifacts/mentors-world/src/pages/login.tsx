@@ -245,7 +245,29 @@ export default function Login() {
 
           <CardContent>
             {step === "credentials" && (
-              <form onSubmit={handleCredentialsSubmit} className="space-y-4">
+              <>
+                <div className="space-y-3 mb-6">
+                  <Button
+                    asChild
+                    type="button"
+                    variant="outline"
+                    className="w-full"
+                    data-testid="button-superadmin-sign-in"
+                  >
+                    <a href="/api/login">
+                      <Shield className="w-4 h-4" />
+                      SuperAdmin Sign In
+                    </a>
+                  </Button>
+                  <p className="text-xs text-muted-foreground text-center">
+                    Use this for the SuperAdmin account. Team members sign in below.
+                  </p>
+                  <div className="relative text-center text-xs text-muted-foreground">
+                    <span className="relative z-10 bg-card px-2">Team member sign in</span>
+                    <div className="absolute inset-x-0 top-1/2 border-t border-border" />
+                  </div>
+                </div>
+                <form onSubmit={handleCredentialsSubmit} className="space-y-4">
                 <div className="space-y-2">
                   <Label htmlFor="email">Email</Label>
                   <div className="relative">
@@ -311,6 +333,7 @@ export default function Login() {
                   </Link>
                 </div>
               </form>
+              </>
             )}
 
             {step === "totp" && (

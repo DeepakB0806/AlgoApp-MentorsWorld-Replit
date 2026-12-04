@@ -89,6 +89,13 @@ test("TOTP setup shows MentorsWorld branding and uses only the standard issuer l
   assert.doesNotMatch(authRoutes, /TOTP_LOGO_URL|[?&]image=/);
 });
 
+test("login page separates SuperAdmin OIDC sign-in from local member sign-in", async () => {
+  const source = await readSource("pages/login.tsx");
+  assert.match(source, /href="\/api\/login"[\s\S]*?SuperAdmin Sign In/);
+  assert.match(source, /Team members sign in below/);
+  assert.match(source, /fetch\("\/api\/auth\/customer\/login"/);
+});
+
 test("Archived broker profiles moved from Broker API to the Kotak archive section", async () => {
   const source = await readSource("pages/broker-api.tsx");
   const settings = await readSource("pages/settings.tsx");
