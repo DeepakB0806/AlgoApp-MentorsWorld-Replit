@@ -1112,3 +1112,28 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 2. The API-wide strict typecheck still reports 110 legacy diagnostics across unrelated existing files; it reports no new error in the audit implementation. Authenticated browser checks were skipped because no disposable signed-in browser state was configured.
 3. Drizzle push stalled on its pre-existing `error_routing_match_scope_unique` prompt. To avoid truncating existing error-routing rows, only additive Development DDL was applied and verified; no existing audit or recovery rows were pruned. Production schema/data were not changed or published.
 4. Before enabling Production pruning, perform and review a dry-run count, then obtain separate approval. Production DDL remains Publish-only; do not set `AUTH_AUDIT_PRODUCTION_PRUNING_APPROVED=true` as part of an unrelated release.
+
+### [MILESTONE] Add verified account recovery and reversible archiving — verified 2026-12-04
+
+**Task:** #386 — Secure Account Recovery, Audit Retention, and Archiving
+
+**What changed:** Added designated-SuperAdmin-only, fresh-TOTP controls to disable/reactivate, archive/restore, and reset another team member's MFA after an explicit identity-vetting attestation. Added a reversible nullable `users.archived_at` field, separate archived-member UI, safe lifecycle email notices, and audit events through the existing Task #385 schema.
+
+**Key files:**
+- `lib/db/src/schema/models/auth.ts`, `artifacts/api-server/src/models/auth.ts`, and `artifacts/mentors-world/src/shared/models/auth.ts` — nullable archive timestamp in schema mirrors.
+- `artifacts/api-server/src/replit_integrations/auth/routes.ts` — SuperAdmin authorization, fresh TOTP, controlled reasons, session/code revocation, audit events, and archive-aware login checks.
+- `artifacts/api-server/src/services/email.ts` — account lifecycle notices; test-only email mock prevents provider calls in integration tests.
+- `artifacts/mentors-world/src/pages/user-management.tsx` — account status, recovery attestation, and archived-member controls.
+- `artifacts/api-server/tests/mfa-superadmin.integration.test.ts` and `mfa-team-auth.integration.test.ts` — lifecycle, recovery, authorization, audit, and team-member restriction coverage.
+
+**How it works:** Recovery preserves the existing account ID, login email, role, and password, revokes sessions and unused backup codes, clears the old TOTP secret, and requires re-enrollment. Archive disables the account; restore clears the archive marker but leaves it disabled. Both paths require a controlled reason and a fresh SuperAdmin TOTP, and use the existing audit categories.
+
+**Follow-up tasks proposed:** #389 reviews the Production schema rollout before any publish; #390 verifies the authenticated account-control UI with a disposable browser session.
+
+**Production read-only review — 2026-12-04 20:12 IST:** `users` exists, but Production does not have `reactivated_at`, `archived_at`, `auth_audit_events`, `auth_mfa_recovery_events`, or `auth_mfa_backup_codes`. It contains seven users in aggregate: 3 active customers, 1 active SuperAdmin, 2 active team members, and 1 disabled team member. Category/action counts, rows over ten or 365 days, and IPs older than 90 days are unavailable because the audit tables are absent; this is not a zero-count result. No Production rows/schema were changed, and nothing was published.
+
+**Verification and diagnostics:**
+1. Development auth integration tests passed (27/27); the UI source/layout tests passed (20/20); the regression gate passed; API and frontend builds and frontend typecheck passed.
+2. Authenticated browser checks were skipped because no disposable signed-in browser state was available. The public preview loaded, but the signed-in User Management screen was not visually verified.
+3. API-wide typecheck still reports existing TS7030 return-path diagnostics in unrelated handlers; the changed account handlers produced no new type errors.
+4. Review the Publish schema diff before any Production rollout. Do not publish, prune Production history, or enable Production pruning without separate approval.
