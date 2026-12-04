@@ -1073,3 +1073,11 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 **Why:** The user clarified that Replit OIDC was never requested as the SuperAdmin's identity provider. The OIDC first-factor instruction had been introduced by the agent into Task #381 based on an incorrect assumption about the existing account flow.
 
 **Verification:** The shared API middleware test confirms the exact email is denied and ordinary OIDC users remain non-admin. API auth unit tests passed (19); the three isolated Development MFA integration tests passed. Frontend typecheck, build, and 19 UI tests passed. The app was not republished, and no Production account, data, or deployment was changed. The actual external OIDC provider callback was not manually exercised.
+
+### [MILESTONE] Add user-authorized experimental logo URL to TOTP QR — verified 2026-12-04
+
+**What changed:** The TOTP enrollment URL now includes an experimental `image` parameter pointing to the same-origin public `mw-logo.png`. The setup page states that compatible authenticators may use it but others may ignore it.
+
+**Why:** The user explicitly chose to try the non-standard field after being told that standard TOTP and Authy/Google Authenticator documentation do not guarantee support. This supersedes Task #381's original instruction not to add unsupported URI fields for this scoped experiment only.
+
+**Safety:** No schema field or migration is involved; the image URL is calculated from the current request origin and the static public logo path. The TOTP secret and issuer are unchanged. Authy/Google behavior still requires the user to scan a fresh QR; this code change cannot prove either app will render the logo. No Production publish or account-factor reset is included.

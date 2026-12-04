@@ -76,17 +76,22 @@ test("Broker API keeps its scroll-container marker", async () => {
   assert.match(source, /<AuthenticatedPageShell testId="broker-api-scroll-container">/);
 });
 
-test("TOTP setup shows MentorsWorld branding and uses only the standard issuer label", async () => {
+test("TOTP setup explains the experimental logo URL parameter", async () => {
   const ui = await readSource("pages/totp-setup.tsx");
   const authRoutes = await readFile(
     join(here, "../../../artifacts/api-server/src/replit_integrations/auth/routes.ts"),
     "utf8",
   );
+  const totpUri = await readFile(
+    join(here, "../../../artifacts/api-server/src/replit_integrations/auth/totp-uri.ts"),
+    "utf8",
+  );
 
   assert.match(ui, /@\/assets\/images\/mw-logo\.png/);
-  assert.match(ui, /Authenticator apps choose their own account icons/);
-  assert.match(authRoutes, /const TOTP_ISSUER = "MentorsWorld"/);
-  assert.doesNotMatch(authRoutes, /TOTP_LOGO_URL|[?&]image=/);
+  assert.match(ui, /experimental link to the MentorsWorld logo/);
+  assert.match(authRoutes, /generateTotpUri\(user\.email \|\| "user", secret, getBaseUrlFromRequest\(req\)\)/);
+  assert.match(totpUri, /uri\.searchParams\.set\("image", logoUrl\)/);
+  assert.match(totpUri, /new URL\("\/mw-logo\.png", base\)/);
 });
 
 test("login explains that the designated SuperAdmin must use local sign-in", async () => {

@@ -308,9 +308,8 @@ export default function TotpSetup() {
               )}
             </div>
             <p className="text-xs text-muted-foreground text-center">
-              The MentorsWorld logo is shown here and the issuer label is embedded in the standard
-              authenticator record. Authenticator apps choose their own account icons; the QR
-              standard does not guarantee a custom logo inside those apps.
+              This QR includes an experimental link to the MentorsWorld logo. Authenticator apps
+              may ignore it and choose their own account icon.
             </p>
 
             <div className="space-y-2">

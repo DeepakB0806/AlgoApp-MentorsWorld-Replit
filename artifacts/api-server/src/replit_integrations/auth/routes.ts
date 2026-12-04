@@ -11,6 +11,7 @@ import QRCode from "qrcode";
 import crypto from "crypto";
 import { bindLocalSuperAdminMfa, hasLocalSuperAdminMfa, isDesignatedSuperAdmin, isReplitOidcSuperAdmin, SUPER_ADMIN_EMAIL } from "./local-mfa-session";
 import { sendVerificationEmail, sendTeamInvitationEmail, sendMfaResetNotice, getBaseUrlFromRequest } from "../../services/email";
+import { generateTotpUri, TOTP_ISSUER } from "./totp-uri";
 import {
   backfillLegacyBackupCodes,
   clearMfaAttempts,
@@ -41,9 +42,6 @@ function toPublicAuthUser(user: typeof users.$inferSelect) {
   };
 }
 
-// MentorsWorld branding for TOTP
-const TOTP_ISSUER = "MentorsWorld";
-
 // TOTP helper functions using speakeasy
 function generateTotpSecret(): string {
   const secret = speakeasy.generateSecret({
@@ -59,15 +57,6 @@ function verifyTotpCode(token: string, secret: string): boolean {
     encoding: "base32",
     token,
     window: 1, // Allow 1 step before/after for clock skew
-  });
-}
-
-function generateTotpUri(email: string, secret: string): string {
-  return speakeasy.otpauthURL({
-    secret,
-    label: email,
-    issuer: TOTP_ISSUER,
-    encoding: "base32",
   });
 }
 
@@ -602,7 +591,7 @@ export function registerAuthRoutes(app: Express): void {
         }
       }
 
-      const otpauth = generateTotpUri(user.email || "user", secret);
+      const otpauth = generateTotpUri(user.email || "user", secret, getBaseUrlFromRequest(req));
       const qrCode = await QRCode.toDataURL(otpauth, { errorCorrectionLevel: "H", margin: 2 });
       res.json({
         qrCode,
