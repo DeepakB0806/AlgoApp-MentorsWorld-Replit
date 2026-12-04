@@ -6,3 +6,4 @@
 - [SFeed profile card labels](sfeed-profile-card-labels.md) — distinguish Sandbox and Production using each database-stored profile name, not the shared API version.
 - [Kotak sandbox usage](kotak-sandbox-usage.md) — archive the unused UAT profile reversibly; checkpoints do not restore Production data.
 - [Exchange scheduling scope](exchange-scheduling-scope.md) — reduce compute per exchange outside configured sessions; never pause the whole site or infer exchanges from brokers.
+- [Team MFA baseline](team-mfa-baseline.md) — Team Member 2FA is confirmed working; preserve it while adding SuperAdmin MFA.

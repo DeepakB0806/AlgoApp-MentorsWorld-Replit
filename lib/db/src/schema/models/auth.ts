@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { index, jsonb, pgTable, timestamp, varchar, text, boolean, integer, primaryKey } from "drizzle-orm/pg-core";
+import { index, jsonb, pgTable, timestamp, varchar, text, boolean, integer, primaryKey, uniqueIndex } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod/v4";
 
@@ -129,6 +129,7 @@ export const authMfaBackupCodes = pgTable(
   (table) => [
     index("idx_auth_mfa_backup_codes_user_status").on(table.userId, table.usedAt, table.revokedAt),
     index("idx_auth_mfa_backup_codes_generation").on(table.userId, table.generationId),
+    uniqueIndex("uq_auth_mfa_backup_codes_user_hash").on(table.userId, table.codeHash),
   ],
 );
 
