@@ -338,6 +338,9 @@ export function registerAuthRoutes(app: Express): void {
   
   // ============ TEAM MEMBER AUTHENTICATION ============
   
+  // Password lifecycle coverage currently consists of invitation registration and customer signup.
+  // Any future password-change or password-reset route must write its matching password_lifecycle
+  // event in the same transaction; never include the submitted password or its hash in the event.
   // Register a team member (via invitation)
   app.post("/api/auth/team/register", async (req: Request, res: Response) => {
     try {

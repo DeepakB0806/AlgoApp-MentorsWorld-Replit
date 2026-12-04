@@ -1089,3 +1089,26 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 **Verification:** API auth/URI tests passed, the SuperAdmin route integration test passed, frontend typecheck and 20 UI tests passed, and both builds completed. The preview-host API returned the QR and the same-origin `/mw-logo.png` returned HTTP 200 with `image/png`. No real account, database record, SuperAdmin factor, or Production deployment was changed.
 
 **Follow-up experiment:** After Authy still selected PrepExpert for issuer `MentorsWorld`, the user chose a second disposable QR with issuer `mentorsworld.org`. Both variants share the public dummy secret and image URL; this tests Authy's issuer lookup only and does not change the real account issuer.
+
+### [MILESTONE] Add database-backed authentication audit history — verified 2026-12-04
+
+**Task:** #385 — Authentication Audit Trail
+
+**What changed:** Added nullable `users.reactivated_at` and the categorized `auth_audit_events` ledger, including password-set, local/OIDC login, TOTP, backup-code, and account-status outcomes. Added recovery-event IP capture, latest-10 retention per account/category, 365-day event retention, 90-day IP clearing, and a SuperAdmin-only read-only history view. Audit failures are explicit HTTP 503 responses for affected authentication operations; backup-code use and its audit row commit atomically.
+
+**Key files:**
+- `lib/db/src/schema/models/auth.ts` — source schema for reactivation and authentication audit history.
+- `artifacts/api-server/src/models/auth.ts` and `artifacts/mentors-world/src/shared/models/auth.ts` — runtime and frontend schema mirrors.
+- `artifacts/api-server/src/replit_integrations/auth/audit.ts` and `audit-policy.ts` — safe-IP capture, transactional writes, per-category cap, and Production pruning gate.
+- `artifacts/api-server/src/replit_integrations/auth/routes.ts` and `mfa.ts` — audit event wiring, SuperAdmin history authorization, and atomic recovery-code use.
+- `artifacts/api-server/src/storage.ts` and `data-retention.ts` — 365-day deletion and 90-day IP clearing.
+- `artifacts/mentors-world/src/pages/user-management.tsx` — read-only per-member audit history.
+- `artifacts/api-server/tests/auth-audit.integration.test.ts`, `mfa-persistence.integration.test.ts`, `mfa-team-auth.integration.test.ts`, and `mfa-superadmin.integration.test.ts` — privacy, limits, retention, authorization, reactivation, fail-closed and recovery atomicity checks.
+
+**How it works:** Writes take a transaction-scoped advisory lock for the account/category partition, insert the event, and trim older records after the ten newest. Only Express's resolved `req.ip` is stored; forwarding headers, passwords, hashes, TOTP secrets, and recovery codes are excluded. Development retention is enabled. Production deletion remains disabled until a separate dry-run and approval.
+
+**Diagnostic — if this breaks, check:**
+1. Development database integration tests passed for audit caps, unknown-account retention, 365/90-day cleanup, audit failure behavior, recovery-code atomicity, SuperAdmin-only history, and reactivation timestamps. Auth tests, regression gates, frontend typecheck, UI layout checks, and API/frontend builds passed.
+2. The API-wide strict typecheck still reports 110 legacy diagnostics across unrelated existing files; it reports no new error in the audit implementation. Authenticated browser checks were skipped because no disposable signed-in browser state was configured.
+3. Drizzle push stalled on its pre-existing `error_routing_match_scope_unique` prompt. To avoid truncating existing error-routing rows, only additive Development DDL was applied and verified; no existing audit or recovery rows were pruned. Production schema/data were not changed or published.
+4. Before enabling Production pruning, perform and review a dry-run count, then obtain separate approval. Production DDL remains Publish-only; do not set `AUTH_AUDIT_PRODUCTION_PRUNING_APPROVED=true` as part of an unrelated release.

@@ -10,5 +10,6 @@ export function authAuditPruningEnabled(
   nodeEnv = process.env.NODE_ENV,
   productionApproval = process.env.AUTH_AUDIT_PRODUCTION_PRUNING_APPROVED,
 ): boolean {
+  // Production deletion stays paused until a separate dry-run review and approval.
   return nodeEnv !== "production" || productionApproval === "true";
 }

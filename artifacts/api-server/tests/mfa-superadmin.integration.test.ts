@@ -103,6 +103,16 @@ test("SuperAdmin password, enrollment, TOTP, recovery and logout on isolated tem
       const result = await completed.json();
       assert.equal(result.user.id, id);
       assert.equal(result.backupCodes.length, 8);
+      const enrollmentEvents = await tx.select()
+        .from(authAuditEvents)
+        .where(eq(authAuditEvents.subjectUserId, id));
+      const enrollmentEventTypes = new Set(enrollmentEvents.map((event) => event.eventType));
+      assert.ok(enrollmentEventTypes.has("totp_enrollment_qr_viewed"));
+      assert.ok(enrollmentEventTypes.has("totp_enrollment_completed"));
+      assert.ok(enrollmentEventTypes.has("backup_codes_generated"));
+      assert.equal(JSON.stringify(enrollmentEvents).includes(password), false);
+      assert.equal(JSON.stringify(enrollmentEvents).includes(enrollment.secret), false);
+      assert.equal(JSON.stringify(enrollmentEvents).includes(result.backupCodes[0]), false);
       assert.equal((await request("/test/protected")).status, 200);
       assert.equal((await request("/test/write", {})).status, 200);
       const authUser = await (await request("/api/auth/user")).json();
@@ -139,6 +149,22 @@ test("SuperAdmin password, enrollment, TOTP, recovery and logout on isolated tem
         refreshedAudit.events.filter((event: { eventCategory: string }) => event.eventCategory === "account_status").length,
         2,
       );
+      const signupPassword = randomUUID();
+      const signupResponse = await request("/api/auth/customer/signup", {
+        email: `audit-lifecycle-${randomUUID()}@example.invalid`,
+        password: signupPassword,
+        firstName: "Audit",
+      });
+      assert.equal(signupResponse.status, 201);
+      const signup = await signupResponse.json();
+      const passwordEvents = await tx.select()
+        .from(authAuditEvents)
+        .where(eq(authAuditEvents.subjectUserId, signup.userId));
+      assert.equal(passwordEvents.length, 1);
+      assert.equal(passwordEvents[0].eventCategory, "password_lifecycle");
+      assert.equal(passwordEvents[0].eventType, "password_set");
+      assert.equal(JSON.stringify(passwordEvents).includes(signupPassword), false);
+
       const tokenOnly = new Map([["team_session", cookies.get("team_session")!]]);
       assert.equal((await request("/test/protected", undefined, tokenOnly)).status, 401,
         "a token without its MFA-bound browser session must not authorize SuperAdmin");
@@ -155,6 +181,15 @@ test("SuperAdmin password, enrollment, TOTP, recovery and logout on isolated tem
       await request("/api/auth/team/logout", {});
       await login();
       assert.equal((await request("/api/auth/team/verify-backup-code", { code: result.backupCodes[0] })).status, 401);
+      await request("/api/auth/team/logout", {});
+      await tx.execute(sql.raw(
+        "ALTER TABLE auth_audit_events ADD CONSTRAINT reject_audit_test_password_factor CHECK (event_type <> 'password_factor') NOT VALID",
+      ));
+      assert.equal((await login()).status, 503, "audit persistence failure is explicit and fail-closed");
+      assert.equal((await request("/test/protected")).status, 401, "failed audit writes must not create a login session");
+      await tx.execute(sql.raw(
+        "ALTER TABLE auth_audit_events DROP CONSTRAINT reject_audit_test_password_factor",
+      ));
       await tx.update(users).set({ isActive: false }).where(eq(users.id, id));
       assert.equal((await login()).status, 401);
       t.mock.restoreAll();
