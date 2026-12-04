@@ -49,6 +49,7 @@ export const users = pgTable("users", {
   // Status and metadata
   isActive: boolean("is_active").default(true),
   reactivatedAt: timestamp("reactivated_at", { withTimezone: true }),
+  archivedAt: timestamp("archived_at", { withTimezone: true }),
   invitedBy: varchar("invited_by"), // User ID who invited this team member
   
   // Session management for team members
@@ -63,7 +64,8 @@ export const users = pgTable("users", {
 export const insertUserSchema = createInsertSchema(users).omit({ 
   id: true, 
   createdAt: true, 
-  updatedAt: true 
+  updatedAt: true,
+  archivedAt: true,
 });
 
 export type UpsertUser = typeof users.$inferInsert;

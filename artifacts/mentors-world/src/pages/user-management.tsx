@@ -9,7 +9,7 @@ import { useQuery, useMutation } from "@tanstack/react-query";
 import { queryClient, apiRequest } from "@/lib/queryClient";
 import { 
   UserPlus, Users, Mail, Shield, CheckCircle, XCircle, 
-  Clock, Copy, Trash2, ToggleLeft, ToggleRight, ArrowLeft, Home,
+  Clock, Copy, Trash2, ArrowLeft, Home, Archive, RotateCcw,
   Send, RefreshCw, MailCheck, MailX, History
 } from "lucide-react";
 import { Link } from "wouter";
@@ -32,6 +32,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { Checkbox } from "@/components/ui/checkbox";
 
 interface Invitation {
   id: string;
@@ -55,6 +56,18 @@ interface TeamMember {
   totpVerified: boolean;
   isActive: boolean;
   reactivatedAt: string | null;
+  archivedAt: string | null;
+  lastStatusEvent: {
+    eventType: string;
+    outcome: string;
+    occurredAt: string;
+    reasonCode: string | null;
+  } | null;
+  lastRecoveryEvent: {
+    action: string;
+    occurredAt: string;
+    reasonCode: string;
+  } | null;
   createdAt: string;
 }
 
@@ -71,9 +84,17 @@ interface AuthAuditEvent {
 }
 
 interface AuthAuditResponse {
-  target: { id: string; email: string | null; reactivatedAt: string | null };
+  target: {
+    id: string;
+    email: string | null;
+    reactivatedAt: string | null;
+    archivedAt: string | null;
+    isActive: boolean | null;
+  };
   events: AuthAuditEvent[];
 }
+
+type AccountAction = "disable" | "reactivate" | "archive" | "restore";
 
 const AUDIT_CATEGORY_OPTIONS = [
   { value: "all", label: "All categories" },
@@ -85,6 +106,35 @@ const AUDIT_CATEGORY_OPTIONS = [
   { value: "mfa_recovery", label: "MFA recovery" },
 ];
 
+const ACCOUNT_ACTION_REASON_OPTIONS: Record<AccountAction, { value: string; label: string }[]> = {
+  disable: [
+    { value: "temporary_suspension", label: "Temporary suspension" },
+    { value: "suspected_compromise", label: "Possible account compromise" },
+    { value: "policy_review", label: "Policy review" },
+  ],
+  reactivate: [
+    { value: "review_completed", label: "Review completed" },
+    { value: "suspension_lifted", label: "Suspension lifted" },
+    { value: "access_restored", label: "Access restored" },
+  ],
+  archive: [
+    { value: "user_departed", label: "User no longer needs access" },
+    { value: "duplicate_account", label: "Duplicate account" },
+    { value: "administrative_cleanup", label: "Administrative cleanup" },
+  ],
+  restore: [
+    { value: "archive_reversed", label: "Archive reversed" },
+    { value: "user_reinstated", label: "User reinstated" },
+    { value: "incorrect_archive", label: "Archived in error" },
+  ],
+};
+
+function formatAccountDate(value: string | Date | null | undefined): string {
+  return value
+    ? new Date(value).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })
+    : "Never recorded";
+}
+
 export default function UserManagement() {
   const [inviteEmail, setInviteEmail] = useState("");
   const [inviteRole, setInviteRole] = useState("team_member");
@@ -94,6 +144,10 @@ export default function UserManagement() {
   const [mfaResetTarget, setMfaResetTarget] = useState<TeamMember | null>(null);
   const [mfaResetReason, setMfaResetReason] = useState("");
   const [mfaResetCode, setMfaResetCode] = useState("");
+  const [mfaResetIdentityVetted, setMfaResetIdentityVetted] = useState(false);
+  const [accountAction, setAccountAction] = useState<{ member: TeamMember; action: AccountAction } | null>(null);
+  const [accountActionReason, setAccountActionReason] = useState("");
+  const [accountActionCode, setAccountActionCode] = useState("");
   const [auditTarget, setAuditTarget] = useState<TeamMember | null>(null);
   const [auditCategory, setAuditCategory] = useState("all");
   const { toast } = useToast();
@@ -104,6 +158,10 @@ export default function UserManagement() {
 
   const { data: teamMembers = [], isLoading: loadingTeamMembers } = useQuery<TeamMember[]>({
     queryKey: ["/api/auth/team-members"],
+  });
+
+  const { data: archivedTeamMembers = [], isLoading: loadingArchivedMembers } = useQuery<TeamMember[]>({
+    queryKey: ["/api/auth/team-members/archived"],
   });
 
   const {
@@ -166,20 +224,49 @@ export default function UserManagement() {
     },
   });
 
-  const toggleUserStatusMutation = useMutation({
-    mutationFn: async ({ id, isActive }: { id: string; isActive: boolean }) => {
-      return apiRequest("PATCH", `/api/auth/team-members/${id}/status`, { isActive });
+  const accountLifecycleMutation = useMutation({
+    mutationFn: async () => {
+      if (!accountAction) throw new Error("Choose a team member");
+      const { member, action } = accountAction;
+      const body = {
+        reasonCode: accountActionReason,
+        totpCode: accountActionCode,
+        ...(action === "disable" || action === "reactivate" ? { isActive: action === "reactivate" } : {}),
+      };
+      const method = action === "disable" || action === "reactivate" ? "PATCH" : "POST";
+      const endpoint = action === "disable" || action === "reactivate"
+        ? "status"
+        : action;
+      const response = await apiRequest(method, `/api/auth/team-members/${member.id}/${endpoint}`, body);
+      return response.json() as Promise<{ message: string; notificationSent: boolean | null }>;
     },
-    onSuccess: (_, variables) => {
+    onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ["/api/auth/team-members"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/auth/team-members/archived"] });
+      if (accountAction) {
+        queryClient.invalidateQueries({ queryKey: ["/api/auth/team-members", accountAction.member.id, "audit"] });
+      }
       toast({
-        title: variables.isActive ? "User Activated" : "User Deactivated",
-        description: `The user has been ${variables.isActive ? "activated" : "deactivated"}`,
+        title: accountAction?.action === "archive"
+          ? "Account archived"
+          : accountAction?.action === "restore"
+            ? "Account restored"
+            : accountAction?.action === "reactivate"
+              ? "Account reactivated"
+              : "Account disabled",
+        description: data.notificationSent === true
+          ? `${data.message}. An email notice was sent to the registered login address.`
+          : data.notificationSent === false
+            ? `${data.message}. The email notice could not be sent.`
+            : data.message,
       });
+      setAccountAction(null);
+      setAccountActionReason("");
+      setAccountActionCode("");
     },
     onError: (error: any) => {
       toast({
-        title: "Failed to Update User",
+        title: "Could not update account",
         description: error.message,
         variant: "destructive",
       });
@@ -192,12 +279,17 @@ export default function UserManagement() {
       const response = await apiRequest(
         "POST",
         `/api/auth/team-members/${mfaResetTarget.id}/mfa-reset`,
-        { reasonCode: mfaResetReason, totpCode: mfaResetCode },
+        {
+          reasonCode: mfaResetReason,
+          totpCode: mfaResetCode,
+          identityVetted: mfaResetIdentityVetted,
+        },
       );
       return response.json() as Promise<{ message: string; notificationSent: boolean }>;
     },
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ["/api/auth/team-members"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/auth/team-members/archived"] });
       toast({
         title: "Two-factor authentication reset",
         description: data.notificationSent
@@ -207,6 +299,7 @@ export default function UserManagement() {
       setMfaResetTarget(null);
       setMfaResetReason("");
       setMfaResetCode("");
+      setMfaResetIdentityVetted(false);
     },
     onError: (error: any) => {
       toast({
@@ -368,7 +461,7 @@ export default function UserManagement() {
                 Team Members
               </CardTitle>
               <CardDescription>
-                Active team members with platform access
+                Non-archived accounts. Disabled accounts remain here until they are restored or archived.
               </CardDescription>
             </CardHeader>
             <CardContent>
@@ -390,13 +483,26 @@ export default function UserManagement() {
                         <div className="w-10 h-10 bg-primary/10 rounded-full flex items-center justify-center shrink-0">
                           <Shield className="w-5 h-5 text-primary" />
                         </div>
-                        <div className="min-w-0">
+                        <div className="min-w-0 space-y-1">
                           <p className="font-medium truncate">
                             {member.firstName && member.lastName
                               ? `${member.firstName} ${member.lastName}`
                               : member.email}
                           </p>
                           <p className="text-sm text-muted-foreground truncate">{member.email}</p>
+                          <p className="text-xs text-muted-foreground">
+                            Last reactivated: {formatAccountDate(member.reactivatedAt)}
+                          </p>
+                          <p className="text-xs text-muted-foreground">
+                            Last status: {member.lastStatusEvent
+                              ? `${member.lastStatusEvent.eventType.replaceAll("_", " ")} · ${formatAccountDate(member.lastStatusEvent.occurredAt)}`
+                              : "No retained status event"}
+                          </p>
+                          <p className="text-xs text-muted-foreground">
+                            Last recovery: {member.lastRecoveryEvent
+                              ? `${member.lastRecoveryEvent.action.replaceAll("_", " ")} · ${formatAccountDate(member.lastRecoveryEvent.occurredAt)}`
+                              : "No retained recovery event"}
+                          </p>
                         </div>
                       </div>
                       <div className="flex items-center gap-2 flex-wrap">
@@ -438,25 +544,36 @@ export default function UserManagement() {
                             setMfaResetTarget(member);
                             setMfaResetReason("");
                             setMfaResetCode("");
+                            setMfaResetIdentityVetted(false);
                           }}
                           data-testid={`button-reset-mfa-${member.id}`}
                         >
                           Reset 2FA
                         </Button>
                         <Button
-                          variant="ghost"
+                          variant="outline"
                           size="sm"
-                          onClick={() => toggleUserStatusMutation.mutate({ 
-                            id: member.id, 
-                            isActive: !member.isActive 
-                          })}
-                          data-testid={`button-toggle-${member.id}`}
+                          onClick={() => {
+                            setAccountAction({ member, action: member.isActive ? "disable" : "reactivate" });
+                            setAccountActionReason("");
+                            setAccountActionCode("");
+                          }}
+                          data-testid={`button-status-${member.id}`}
                         >
-                          {member.isActive ? (
-                            <ToggleRight className="w-5 h-5 text-primary" />
-                          ) : (
-                            <ToggleLeft className="w-5 h-5 text-muted-foreground" />
-                          )}
+                          {member.isActive ? "Disable" : "Reactivate"}
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => {
+                            setAccountAction({ member, action: "archive" });
+                            setAccountActionReason("");
+                            setAccountActionCode("");
+                          }}
+                          data-testid={`button-archive-${member.id}`}
+                        >
+                          <Archive className="mr-2 h-4 w-4" />
+                          Archive
                         </Button>
                       </div>
                     </div>
@@ -465,6 +582,189 @@ export default function UserManagement() {
               )}
             </CardContent>
           </Card>
+
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2">
+                <Archive className="w-5 h-5" />
+                Archived Team Members
+              </CardTitle>
+              <CardDescription>
+                Reversible archive. Restoring removes the archive but leaves the account disabled.
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              {loadingArchivedMembers ? (
+                <div className="text-center py-8 text-muted-foreground">Loading archived accounts...</div>
+              ) : archivedTeamMembers.length === 0 ? (
+                <div className="text-center py-8 text-muted-foreground">No archived team members.</div>
+              ) : (
+                <div className="space-y-4">
+                  {archivedTeamMembers.map((member) => (
+                    <div
+                      key={member.id}
+                      className="flex flex-col sm:flex-row sm:items-center justify-between p-4 border rounded-lg gap-3"
+                      data-testid={`archived-member-${member.id}`}
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="font-medium truncate">
+                            {member.firstName && member.lastName
+                              ? `${member.firstName} ${member.lastName}`
+                              : member.email}
+                          </p>
+                          <Badge variant="outline">Archived</Badge>
+                          <Badge variant="outline">Disabled</Badge>
+                        </div>
+                        <p className="text-sm text-muted-foreground truncate">{member.email}</p>
+                        <p className="text-xs text-muted-foreground">
+                          Archived: {formatAccountDate(member.archivedAt)}
+                        </p>
+                        <p className="text-xs text-muted-foreground">
+                          Last status: {member.lastStatusEvent
+                            ? `${member.lastStatusEvent.eventType.replaceAll("_", " ")} · ${formatAccountDate(member.lastStatusEvent.occurredAt)}`
+                            : "No retained status event"}
+                        </p>
+                        <p className="text-xs text-muted-foreground">
+                          Last recovery: {member.lastRecoveryEvent
+                            ? `${member.lastRecoveryEvent.action.replaceAll("_", " ")} · ${formatAccountDate(member.lastRecoveryEvent.occurredAt)}`
+                            : "No retained recovery event"}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => {
+                            setAuditTarget(member);
+                            setAuditCategory("all");
+                          }}
+                          data-testid={`button-audit-${member.id}`}
+                        >
+                          <History className="mr-2 h-4 w-4" />
+                          Audit history
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => {
+                            setMfaResetTarget(member);
+                            setMfaResetReason("");
+                            setMfaResetCode("");
+                            setMfaResetIdentityVetted(false);
+                          }}
+                          data-testid={`button-reset-mfa-${member.id}`}
+                        >
+                          Reset 2FA
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => {
+                            setAccountAction({ member, action: "restore" });
+                            setAccountActionReason("");
+                            setAccountActionCode("");
+                          }}
+                          data-testid={`button-restore-${member.id}`}
+                        >
+                          <RotateCcw className="mr-2 h-4 w-4" />
+                          Restore
+                        </Button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </CardContent>
+          </Card>
+
+          <Dialog
+            open={Boolean(accountAction)}
+            onOpenChange={(open) => {
+              if (!open && !accountLifecycleMutation.isPending) {
+                setAccountAction(null);
+                setAccountActionReason("");
+                setAccountActionCode("");
+              }
+            }}
+          >
+            <DialogContent>
+              <DialogHeader>
+                <DialogTitle>
+                  {accountAction?.action === "disable" && "Disable this account?"}
+                  {accountAction?.action === "reactivate" && "Reactivate this account?"}
+                  {accountAction?.action === "archive" && "Archive this account?"}
+                  {accountAction?.action === "restore" && "Restore this account?"}
+                </DialogTitle>
+                <DialogDescription>
+                  {accountAction?.action === "disable" &&
+                    `This will sign out ${accountAction.member.email} and prevent further sign-in. The account and its history remain.`}
+                  {accountAction?.action === "reactivate" &&
+                    `This will allow ${accountAction.member.email} to sign in again. The account is not archived.`}
+                  {accountAction?.action === "archive" &&
+                    `This will disable ${accountAction.member.email}, revoke active sessions, and move the account to the archived list. It does not delete the account or history.`}
+                  {accountAction?.action === "restore" &&
+                    `This removes ${accountAction.member.email} from the archive. The account will remain disabled until you reactivate it separately.`}
+                </DialogDescription>
+              </DialogHeader>
+              {accountAction && (
+                <div className="space-y-4">
+                  <div className="space-y-2">
+                    <Label htmlFor="account-action-reason">Reason</Label>
+                    <Select value={accountActionReason} onValueChange={setAccountActionReason}>
+                      <SelectTrigger id="account-action-reason" data-testid="select-account-action-reason">
+                        <SelectValue placeholder="Choose a reason" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {ACCOUNT_ACTION_REASON_OPTIONS[accountAction.action].map((option) => (
+                          <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  <div className="space-y-2">
+                    <Label htmlFor="account-action-code">Current SuperAdmin authenticator code</Label>
+                    <Input
+                      id="account-action-code"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      value={accountActionCode}
+                      onChange={(event) => setAccountActionCode(event.target.value.replace(/\D/g, "").slice(0, 6))}
+                      placeholder="000000"
+                      maxLength={6}
+                      className="text-center text-xl tracking-widest"
+                    />
+                  </div>
+                </div>
+              )}
+              <DialogFooter>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setAccountAction(null)}
+                  disabled={accountLifecycleMutation.isPending}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="button"
+                  variant={accountAction?.action === "disable" || accountAction?.action === "archive" ? "destructive" : "default"}
+                  onClick={() => accountLifecycleMutation.mutate()}
+                  disabled={
+                    accountLifecycleMutation.isPending ||
+                    !accountAction ||
+                    !accountActionReason ||
+                    accountActionCode.length !== 6
+                  }
+                  data-testid="button-confirm-account-action"
+                >
+                  {accountLifecycleMutation.isPending
+                    ? "Saving…"
+                    : `Confirm ${accountAction?.action || "change"}`}
+                </Button>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
 
           <Dialog
             open={Boolean(auditTarget)}
@@ -485,10 +785,15 @@ export default function UserManagement() {
                     <p className="font-medium truncate" data-testid="text-audit-account-email">
                       {auditData?.target.email || auditTarget?.email}
                     </p>
+                    <p className="text-sm text-muted-foreground" data-testid="text-audit-account-state">
+                      Account state: {auditData?.target.archivedAt
+                        ? `Archived · disabled since ${formatAccountDate(auditData.target.archivedAt)}`
+                        : auditData?.target.isActive
+                          ? "Active"
+                          : "Disabled"}
+                    </p>
                     <p className="text-sm text-muted-foreground" data-testid="text-audit-reactivated-at">
-                      Last reactivated: {auditData?.target.reactivatedAt
-                        ? new Date(auditData.target.reactivatedAt).toLocaleString("en-IN", { timeZone: "Asia/Kolkata" })
-                        : "Never recorded"}
+                      Last reactivated: {formatAccountDate(auditData?.target.reactivatedAt)}
                     </p>
                   </div>
                   <div className="w-full sm:max-w-xs space-y-1">
@@ -565,6 +870,7 @@ export default function UserManagement() {
                 setMfaResetTarget(null);
                 setMfaResetReason("");
                 setMfaResetCode("");
+                setMfaResetIdentityVetted(false);
               }
             }}
           >
@@ -574,10 +880,25 @@ export default function UserManagement() {
                 <DialogDescription>
                   This signs out {mfaResetTarget?.email}, revokes their current recovery codes,
                   and requires new authenticator enrollment at their next login. The reset cannot
-                  reveal or restore old codes.
+                  reveal or restore old codes. It preserves the account email, password, role, and
+                  active/archive state.
                 </DialogDescription>
               </DialogHeader>
               <div className="space-y-4">
+                <div className="flex items-start gap-3 rounded-md border p-3">
+                  <Checkbox
+                    id="mfa-reset-identity-vetted"
+                    checked={mfaResetIdentityVetted}
+                    onCheckedChange={(checked) => setMfaResetIdentityVetted(checked === true)}
+                    data-testid="checkbox-identity-vetted"
+                  />
+                  <Label htmlFor="mfa-reset-identity-vetted" className="leading-5">
+                    I confirm the person was vetted and verified as the genuine holder of this existing account.
+                  </Label>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  Do not enter identity-document images, government ID numbers, or private verification details here.
+                </p>
                 <div className="space-y-2">
                   <Label htmlFor="mfa-reset-reason">Reason</Label>
                   <Select value={mfaResetReason} onValueChange={setMfaResetReason}>
@@ -622,6 +943,7 @@ export default function UserManagement() {
                     resetMfaMutation.isPending ||
                     !mfaResetReason ||
                     mfaResetCode.length !== 6 ||
+                    !mfaResetIdentityVetted ||
                     !mfaResetTarget
                   }
                   data-testid="button-confirm-mfa-reset"

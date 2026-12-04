@@ -4,13 +4,19 @@ import { handleOidcLogout, isAuthenticated } from "./replitAuth";
 import { getSafeReturnTo, sendLogoutDestination } from "./logout";
 import { db } from "../../db";
 import { users, invitations, authMfaBackupCodes, authMfaRecoveryEvents, authAuditEvents, AUTH_AUDIT_EVENT_CATEGORIES } from "../../models/auth";
-import { eq, and, isNull, sql, desc } from "drizzle-orm";
+import { eq, and, isNull, isNotNull, inArray, sql, desc } from "drizzle-orm";
 import bcrypt from "bcryptjs";
 import speakeasy from "speakeasy";
 import QRCode from "qrcode";
 import crypto from "crypto";
 import { bindLocalSuperAdminMfa, hasLocalSuperAdminMfa, isDesignatedSuperAdmin, isReplitOidcSuperAdmin, SUPER_ADMIN_EMAIL } from "./local-mfa-session";
-import { sendVerificationEmail, sendTeamInvitationEmail, sendMfaResetNotice, getBaseUrlFromRequest } from "../../services/email";
+import {
+  sendVerificationEmail,
+  sendTeamInvitationEmail,
+  sendMfaResetNotice,
+  sendAccountLifecycleNotice,
+  getBaseUrlFromRequest,
+} from "../../services/email";
 import { generateTotpUri, getTotpLogoUrl, TOTP_ISSUER } from "./totp-uri";
 import {
   backfillLegacyBackupCodes,
@@ -73,6 +79,12 @@ const MFA_RESET_REASONS = new Set([
   "user_lost_backup_codes",
   "suspected_compromise",
 ]);
+const ACCOUNT_ACTION_REASONS = {
+  disable: new Set(["temporary_suspension", "suspected_compromise", "policy_review"]),
+  reactivate: new Set(["review_completed", "suspension_lifted", "access_restored"]),
+  archive: new Set(["user_departed", "duplicate_account", "administrative_cleanup"]),
+  restore: new Set(["archive_reversed", "user_reinstated", "incorrect_archive"]),
+} as const;
 
 function recordRequestAuditEvent(
   req: Request,
@@ -82,6 +94,144 @@ function recordRequestAuditEvent(
     ...event,
     ipAddress: trustedIpAddress(req),
   });
+}
+
+async function getDesignatedSuperAdmin(req: any): Promise<typeof users.$inferSelect | null> {
+  const actorId = String(req.user?.claims?.sub || req.teamUser?.id || "");
+  if (!actorId) return null;
+  const [admin] = await db.select().from(users).where(eq(users.id, actorId));
+  if (!admin || admin.role !== "super_admin" || !isSuperAdmin(admin.id, admin.email)) return null;
+  return admin;
+}
+
+async function verifySuperAdminStepUp(
+  req: Request,
+  admin: typeof users.$inferSelect,
+  targetUserId: string,
+  action: "mfa_recovery" | "account_disable" | "account_reactivate" | "account_archive" | "account_restore",
+  code: string,
+): Promise<{ ok: true } | { ok: false; status: number; message: string }> {
+  const audit = async (outcome: "failure" | "blocked", reasonCode: string) => {
+    await recordRequestAuditEvent(req, {
+      subjectUserId: targetUserId,
+      actorUserId: admin.id,
+      eventCategory: "mfa_lifecycle",
+      eventType: "superadmin_stepup",
+      outcome,
+      authMethod: "totp",
+      reasonCode,
+    });
+  };
+
+  if (!admin.totpEnabled || !admin.totpVerified || !admin.totpSecret) {
+    await audit("blocked", "superadmin_totp_not_enrolled");
+    return { ok: false, status: 403, message: "Enroll SuperAdmin MFA before managing another account" };
+  }
+  if (!/^\d{6}$/.test(code)) {
+    await audit("failure", "invalid_code_format");
+    return { ok: false, status: 400, message: "Enter your current six-digit authenticator code" };
+  }
+  if (!await reserveMfaAttempt(admin.id, "admin_stepup")) {
+    await audit("blocked", "rate_limited");
+    return { ok: false, status: 429, message: "Too many attempts. Try again later." };
+  }
+
+  const secret = await readAndUpgradeTotpSecret(admin);
+  if (!verifyTotpCode(code, secret)) {
+    await audit("failure", "code_rejected");
+    return { ok: false, status: 401, message: "The authenticator code is incorrect" };
+  }
+  await clearMfaAttempts(admin.id, "admin_stepup");
+  await recordRequestAuditEvent(req, {
+    subjectUserId: targetUserId,
+    actorUserId: admin.id,
+    eventCategory: "mfa_lifecycle",
+    eventType: "superadmin_stepup",
+    outcome: "success",
+    authMethod: "totp",
+    reasonCode: `authorize_${action}`,
+  });
+  return { ok: true };
+}
+
+async function getTeamMemberSummaries(archived: boolean) {
+  const members = await db.select({
+    id: users.id,
+    email: users.email,
+    firstName: users.firstName,
+    lastName: users.lastName,
+    role: users.role,
+    emailVerified: users.emailVerified,
+    totpVerified: users.totpVerified,
+    isActive: users.isActive,
+    reactivatedAt: users.reactivatedAt,
+    archivedAt: users.archivedAt,
+    createdAt: users.createdAt,
+  }).from(users).where(and(
+    eq(users.role, "team_member"),
+    archived ? isNotNull(users.archivedAt) : isNull(users.archivedAt),
+  ));
+
+  if (members.length === 0) return [];
+  const memberIds = members.map((member) => member.id);
+  const [statusEvents, recoveryEvents] = await Promise.all([
+    db.select({
+      id: authAuditEvents.id,
+      subjectUserId: authAuditEvents.subjectUserId,
+      eventType: authAuditEvents.eventType,
+      outcome: authAuditEvents.outcome,
+      occurredAt: authAuditEvents.occurredAt,
+      reasonCode: authAuditEvents.reasonCode,
+    }).from(authAuditEvents).where(and(
+      inArray(authAuditEvents.subjectUserId, memberIds),
+      eq(authAuditEvents.eventCategory, "account_status"),
+    )).orderBy(desc(authAuditEvents.occurredAt), desc(authAuditEvents.id)),
+    db.select({
+      id: authMfaRecoveryEvents.id,
+      targetUserId: authMfaRecoveryEvents.targetUserId,
+      action: authMfaRecoveryEvents.action,
+      reasonCode: authMfaRecoveryEvents.reasonCode,
+      occurredAt: authMfaRecoveryEvents.occurredAt,
+    }).from(authMfaRecoveryEvents).where(and(
+      inArray(authMfaRecoveryEvents.targetUserId, memberIds),
+      eq(authMfaRecoveryEvents.action, "admin_reset"),
+    )).orderBy(desc(authMfaRecoveryEvents.occurredAt), desc(authMfaRecoveryEvents.id)),
+  ]);
+
+  const latestStatusByUser = new Map<string, typeof statusEvents[number]>();
+  const latestRecoveryByUser = new Map<string, typeof recoveryEvents[number]>();
+  for (const event of statusEvents) {
+    if (event.subjectUserId && !latestStatusByUser.has(event.subjectUserId)) {
+      latestStatusByUser.set(event.subjectUserId, event);
+    }
+  }
+  for (const event of recoveryEvents) {
+    if (event.targetUserId && !latestRecoveryByUser.has(event.targetUserId)) {
+      latestRecoveryByUser.set(event.targetUserId, event);
+    }
+  }
+
+  return members.map((member) => ({
+    ...member,
+    isActive: member.isActive === true,
+    lastStatusEvent: latestStatusByUser.get(member.id) ?? null,
+    lastRecoveryEvent: latestRecoveryByUser.get(member.id) ?? null,
+  }));
+}
+
+async function nextAccountStatusTimestamp(tx: any, userId: string): Promise<Date> {
+  const [latest] = await tx.select({ occurredAt: authAuditEvents.occurredAt })
+    .from(authAuditEvents)
+    .where(and(
+      eq(authAuditEvents.subjectUserId, userId),
+      eq(authAuditEvents.eventCategory, "account_status"),
+    ))
+    .orderBy(desc(authAuditEvents.occurredAt), desc(authAuditEvents.id))
+    .limit(1);
+  const now = new Date();
+  return latest && latest.occurredAt.getTime() >= now.getTime()
+    ? new Date(latest.occurredAt.getTime() + 1)
+    : now;
 }
 
 function respondToAuthAuditFailure(res: Response, error: unknown): boolean {
@@ -133,7 +283,7 @@ async function getMfaSetupAccount(req: any) {
   const userId = getPendingMfaChallenge(req, "enroll")?.userId ?? null;
   if (!userId) return null;
   const [user] = await db.select().from(users).where(eq(users.id, userId));
-  if (!user || user.isActive === false) return null;
+  if (!user || user.isActive === false || user.archivedAt) return null;
   if (user.role !== "team_member" &&
       !isDesignatedSuperAdmin(user) && !(user.role === "customer" && user.totpEnabled)) return null;
   return user;
@@ -217,9 +367,9 @@ async function validateTeamSession(req: Request, res: Response, next: any) {
       return next(); // Session not found
     }
     
-    if (!user.isActive) {
+    if (!user.isActive || user.archivedAt) {
       res.clearCookie("team_session");
-      return next(); // User deactivated
+      return next(); // User deactivated or archived
     }
     
     if (!user.sessionExpires || new Date() > user.sessionExpires) {
@@ -885,6 +1035,18 @@ export function registerAuthRoutes(app: Express): void {
       //   return res.status(401).json({ message: "Please verify your email first" });
       // }
       
+      if (user.archivedAt) {
+        await recordRequestAuditEvent(req, {
+          subjectUserId: user.id,
+          eventCategory: "login_attempt",
+          eventType: "team_password_login",
+          outcome: "blocked",
+          authMethod: "local_password",
+          reasonCode: "account_archived",
+        });
+        return res.status(401).json({ message: "Account is archived" });
+      }
+
       if (!user.isActive) {
         await recordRequestAuditEvent(req, {
           subjectUserId: user.id,
@@ -971,6 +1133,7 @@ export function registerAuthRoutes(app: Express): void {
       if (
         !user ||
         user.isActive === false ||
+        Boolean(user.archivedAt) ||
         !user.totpEnabled ||
         !user.totpVerified ||
         !user.totpSecret ||
@@ -1052,6 +1215,7 @@ export function registerAuthRoutes(app: Express): void {
       if (
         !user ||
         user.isActive === false ||
+        Boolean(user.archivedAt) ||
         !user.totpEnabled ||
         !user.totpVerified ||
         (user.role !== "team_member" && user.role !== "customer" && !isDesignatedSuperAdmin(user))
@@ -1458,68 +1622,93 @@ export function registerAuthRoutes(app: Express): void {
   
   // ============ USER MANAGEMENT (Super Admin only) ============
   
-  // Get all team members (Super Admin only)
-  app.get("/api/auth/team-members", isAuthenticated, async (req: any, res: Response) => {
+  // Get non-archived team members (Super Admin only).
+  app.get("/api/auth/team-members", isAuthenticated, async (req: any, res: Response): Promise<void> => {
     try {
-      const userId = req.user.claims.sub;
-      const user = await authStorage.getUser(userId);
-      
-      if (!user || user.role !== "super_admin" || !isSuperAdmin(user.id, user.email)) {
-        return res.status(403).json({ message: "Only Super Admin can view team members" });
+      const admin = await getDesignatedSuperAdmin(req);
+      if (!admin) {
+        res.status(403).json({ message: "Only Super Admin can view team members" });
+        return;
       }
-      
-      const teamMembers = await db
-        .select({
-          id: users.id,
-          email: users.email,
-          firstName: users.firstName,
-          lastName: users.lastName,
-          role: users.role,
-          emailVerified: users.emailVerified,
-          totpVerified: users.totpVerified,
-          isActive: users.isActive,
-           reactivatedAt: users.reactivatedAt,
-          createdAt: users.createdAt,
-        })
-        .from(users)
-        .where(eq(users.role, "team_member"));
-      
-      res.json(teamMembers);
+
+      res.json(await getTeamMemberSummaries(false));
     } catch (error) {
       console.error("Error fetching team members:", error);
       res.status(500).json({ message: "Failed to fetch team members" });
     }
   });
-  
-  // Enable/disable team member and audit actual status transitions.
-  app.patch("/api/auth/team-members/:id/status", isAuthenticated, async (req: any, res: Response) => {
+
+  app.get("/api/auth/team-members/archived", isAuthenticated, async (req: any, res: Response): Promise<void> => {
     try {
-      const adminId = req.user.claims.sub;
-      const admin = await authStorage.getUser(adminId);
-      
-      if (!admin || admin.role !== "super_admin" || !isSuperAdmin(admin.id, admin.email)) {
-        return res.status(403).json({ message: "Only Super Admin can manage team members" });
+      const admin = await getDesignatedSuperAdmin(req);
+      if (!admin) {
+        res.status(403).json({ message: "Only Super Admin can view archived team members" });
+        return;
       }
-      
-      const { id } = req.params;
-      const { isActive } = req.body;
+
+      res.json(await getTeamMemberSummaries(true));
+    } catch (error) {
+      console.error("Error fetching archived team members:", error);
+      res.status(500).json({ message: "Failed to fetch archived team members" });
+    }
+  });
+
+  // Enable/disable a non-archived team member with fresh SuperAdmin TOTP.
+  app.patch("/api/auth/team-members/:id/status", isAuthenticated, async (req: any, res: Response): Promise<void> => {
+    try {
+      const admin = await getDesignatedSuperAdmin(req);
+      if (!admin) {
+        res.status(403).json({ message: "Only Super Admin can manage team members" });
+        return;
+      }
+      const id = String(req.params.id || "");
+      const { isActive, reasonCode, totpCode } = req.body ?? {};
       if (typeof isActive !== "boolean") {
-        return res.status(400).json({ message: "isActive must be a boolean" });
+        res.status(400).json({ message: "isActive must be a boolean" });
+        return;
       }
-      
+      const action = isActive ? "reactivate" : "disable";
+      if (!ACCOUNT_ACTION_REASONS[action].has(String(reasonCode || ""))) {
+        res.status(400).json({ message: "Choose a valid reason for this status change" });
+        return;
+      }
+      if (!id || id === admin.id) {
+        res.status(400).json({ message: "Select another team member" });
+        return;
+      }
+      const [target] = await db.select().from(users).where(and(
+        eq(users.id, id),
+        eq(users.role, "team_member"),
+      ));
+      if (!target) {
+        res.status(404).json({ message: "Team member not found" });
+        return;
+      }
+      if (target.archivedAt) {
+        res.status(409).json({ message: "Restore the archived account before changing its status" });
+        return;
+      }
+
+      const stepUp = await verifySuperAdminStepUp(req, admin, target.id, `account_${action}`, String(totpCode || ""));
+      if (!stepUp.ok) {
+        res.status(stepUp.status).json({ message: stepUp.message });
+        return;
+      }
+
       const result = await db.transaction(async (tx) => {
         const [current] = await tx.select().from(users).where(and(
           eq(users.id, id),
           eq(users.role, "team_member"),
         )).for("update");
-        if (!current) return null;
+        if (!current) return { kind: "missing" as const };
+        if (current.archivedAt) return { kind: "archived" as const };
 
         const wasActive = current.isActive === true;
         if (wasActive === isActive) {
-          return { updated: current, changed: false };
+          return { kind: "unchanged" as const, updated: current };
         }
 
-        const now = new Date();
+        const now = await nextAccountStatusTimestamp(tx, current.id);
         const [updated] = await tx.update(users)
           .set({
             isActive,
@@ -1537,31 +1726,244 @@ export function registerAuthRoutes(app: Express): void {
           eventCategory: "account_status",
           eventType: isActive ? "account_enabled" : "account_disabled",
           outcome: "success",
-          authMethod: "superadmin_action",
+          authMethod: "superadmin_totp",
+          occurredAt: now,
           ipAddress: trustedIpAddress(req),
-          reasonCode: "admin_status_toggle",
+          reasonCode,
         }, tx);
-        return { updated, changed: true };
+        return { kind: "updated" as const, updated };
       });
 
-      if (!result) {
-        return res.status(404).json({ message: "User not found" });
+      if (result.kind === "missing") {
+        res.status(404).json({ message: "User not found" });
+        return;
       }
-      
+      if (result.kind === "archived") {
+        res.status(409).json({ message: "Restore the archived account before changing its status" });
+        return;
+      }
+
+      const changed = result.kind === "updated";
+      const notificationSent = changed
+        ? await sendAccountLifecycleNotice(
+            result.updated.email || "",
+            result.updated.firstName || undefined,
+            isActive ? "reactivated" : "disabled",
+            String(reasonCode),
+          )
+        : null;
       res.json({
-        message: `User ${isActive ? "activated" : "deactivated"}`,
+        message: changed
+          ? `User ${isActive ? "reactivated" : "disabled"}`
+          : `User was already ${isActive ? "active" : "disabled"}`,
+        notificationSent,
         user: {
           id: result.updated.id,
           email: result.updated.email,
           isActive: result.updated.isActive === true,
           reactivatedAt: result.updated.reactivatedAt,
-          statusChanged: result.changed,
+          archivedAt: result.updated.archivedAt,
+          statusChanged: changed,
         },
       });
     } catch (error) {
       if (respondToAuthAuditFailure(res, error)) return;
       console.error("Error updating team member status:", error);
       res.status(500).json({ message: "Failed to update team member status" });
+    }
+  });
+
+  app.post("/api/auth/team-members/:id/archive", isAuthenticated, async (req: any, res: Response): Promise<void> => {
+    try {
+      const admin = await getDesignatedSuperAdmin(req);
+      if (!admin) {
+        res.status(403).json({ message: "Only Super Admin can archive team members" });
+        return;
+      }
+      const id = String(req.params.id || "");
+      const { reasonCode, totpCode } = req.body ?? {};
+      if (!ACCOUNT_ACTION_REASONS.archive.has(String(reasonCode || ""))) {
+        res.status(400).json({ message: "Choose a valid archive reason" });
+        return;
+      }
+      if (!id || id === admin.id) {
+        res.status(400).json({ message: "Select another team member" });
+        return;
+      }
+      const [target] = await db.select().from(users).where(and(
+        eq(users.id, id),
+        eq(users.role, "team_member"),
+      ));
+      if (!target) {
+        res.status(404).json({ message: "Team member not found" });
+        return;
+      }
+      if (target.archivedAt) {
+        res.status(409).json({ message: "This account is already archived" });
+        return;
+      }
+
+      const stepUp = await verifySuperAdminStepUp(req, admin, target.id, "account_archive", String(totpCode || ""));
+      if (!stepUp.ok) {
+        res.status(stepUp.status).json({ message: stepUp.message });
+        return;
+      }
+
+      const result = await db.transaction(async (tx) => {
+        const [current] = await tx.select().from(users).where(and(
+          eq(users.id, id),
+          eq(users.role, "team_member"),
+        )).for("update");
+        if (!current) return { kind: "missing" as const };
+        if (current.archivedAt) return { kind: "already_archived" as const, updated: current };
+        const now = await nextAccountStatusTimestamp(tx, current.id);
+        const [updated] = await tx.update(users)
+          .set({
+            archivedAt: now,
+            isActive: false,
+            sessionToken: null,
+            sessionExpires: null,
+            updatedAt: now,
+          })
+          .where(eq(users.id, current.id))
+          .returning();
+        await recordAuthAuditEvent({
+          subjectUserId: current.id,
+          actorUserId: admin.id,
+          eventCategory: "account_status",
+          eventType: "account_archived",
+          outcome: "success",
+          authMethod: "superadmin_totp",
+          occurredAt: now,
+          ipAddress: trustedIpAddress(req),
+          reasonCode,
+        }, tx);
+        return { kind: "archived" as const, updated };
+      });
+      if (result.kind === "missing") {
+        res.status(404).json({ message: "Team member not found" });
+        return;
+      }
+      if (result.kind === "already_archived") {
+        res.status(409).json({ message: "This account is already archived" });
+        return;
+      }
+
+      const notificationSent = await sendAccountLifecycleNotice(
+        result.updated.email || "",
+        result.updated.firstName || undefined,
+        "archived",
+        String(reasonCode),
+      );
+      res.json({
+        message: "User archived and signed out",
+        notificationSent,
+        user: {
+          id: result.updated.id,
+          email: result.updated.email,
+          isActive: result.updated.isActive === true,
+          archivedAt: result.updated.archivedAt,
+          reactivatedAt: result.updated.reactivatedAt,
+        },
+      });
+    } catch (error) {
+      if (respondToAuthAuditFailure(res, error)) return;
+      console.error("Error archiving team member:", error);
+      res.status(500).json({ message: "Failed to archive team member" });
+    }
+  });
+
+  app.post("/api/auth/team-members/:id/restore", isAuthenticated, async (req: any, res: Response): Promise<void> => {
+    try {
+      const admin = await getDesignatedSuperAdmin(req);
+      if (!admin) {
+        res.status(403).json({ message: "Only Super Admin can restore team members" });
+        return;
+      }
+      const id = String(req.params.id || "");
+      const { reasonCode, totpCode } = req.body ?? {};
+      if (!ACCOUNT_ACTION_REASONS.restore.has(String(reasonCode || ""))) {
+        res.status(400).json({ message: "Choose a valid restore reason" });
+        return;
+      }
+      if (!id || id === admin.id) {
+        res.status(400).json({ message: "Select another team member" });
+        return;
+      }
+      const [target] = await db.select().from(users).where(and(
+        eq(users.id, id),
+        eq(users.role, "team_member"),
+      ));
+      if (!target) {
+        res.status(404).json({ message: "Team member not found" });
+        return;
+      }
+      if (!target.archivedAt) {
+        res.status(409).json({ message: "This account is not archived" });
+        return;
+      }
+
+      const stepUp = await verifySuperAdminStepUp(req, admin, target.id, "account_restore", String(totpCode || ""));
+      if (!stepUp.ok) {
+        res.status(stepUp.status).json({ message: stepUp.message });
+        return;
+      }
+
+      const result = await db.transaction(async (tx) => {
+        const [current] = await tx.select().from(users).where(and(
+          eq(users.id, id),
+          eq(users.role, "team_member"),
+        )).for("update");
+        if (!current) return { kind: "missing" as const };
+        if (!current.archivedAt) return { kind: "not_archived" as const, updated: current };
+        const now = await nextAccountStatusTimestamp(tx, current.id);
+        const [updated] = await tx.update(users)
+          .set({ archivedAt: null, isActive: false, updatedAt: now })
+          .where(eq(users.id, current.id))
+          .returning();
+        await recordAuthAuditEvent({
+          subjectUserId: current.id,
+          actorUserId: admin.id,
+          eventCategory: "account_status",
+          eventType: "account_restored",
+          outcome: "success",
+          authMethod: "superadmin_totp",
+          occurredAt: now,
+          ipAddress: trustedIpAddress(req),
+          reasonCode,
+        }, tx);
+        return { kind: "restored" as const, updated };
+      });
+      if (result.kind === "missing") {
+        res.status(404).json({ message: "Team member not found" });
+        return;
+      }
+      if (result.kind === "not_archived") {
+        res.status(409).json({ message: "This account is not archived" });
+        return;
+      }
+
+      const notificationSent = await sendAccountLifecycleNotice(
+        result.updated.email || "",
+        result.updated.firstName || undefined,
+        "restored",
+        String(reasonCode),
+      );
+      res.json({
+        message: "Archive removed. The account remains disabled until explicitly reactivated.",
+        notificationSent,
+        user: {
+          id: result.updated.id,
+          email: result.updated.email,
+          isActive: result.updated.isActive === true,
+          archivedAt: result.updated.archivedAt,
+          reactivatedAt: result.updated.reactivatedAt,
+        },
+      });
+    } catch (error) {
+      if (respondToAuthAuditFailure(res, error)) return;
+      console.error("Error restoring archived team member:", error);
+      res.status(500).json({ message: "Failed to restore archived team member" });
     }
   });
 
@@ -1579,6 +1981,8 @@ export function registerAuthRoutes(app: Express): void {
         id: users.id,
         email: users.email,
         reactivatedAt: users.reactivatedAt,
+        archivedAt: users.archivedAt,
+        isActive: users.isActive,
       }).from(users).where(and(
         eq(users.id, targetId),
         eq(users.role, "team_member"),
@@ -1640,9 +2044,32 @@ export function registerAuthRoutes(app: Express): void {
             .orderBy(desc(authMfaRecoveryEvents.occurredAt), desc(authMfaRecoveryEvents.id))
             .limit(10)
         : [];
+      const recoveryAttestations = requestedCategory === "mfa_recovery"
+        ? await db.select({
+            id: authAuditEvents.id,
+            eventCategory: authAuditEvents.eventCategory,
+            eventType: authAuditEvents.eventType,
+            outcome: authAuditEvents.outcome,
+            authMethod: authAuditEvents.authMethod,
+            occurredAt: authAuditEvents.occurredAt,
+            ipAddress: authAuditEvents.ipAddress,
+            reasonCode: authAuditEvents.reasonCode,
+            actorEmail: users.email,
+          })
+            .from(authAuditEvents)
+            .leftJoin(users, eq(users.id, authAuditEvents.actorUserId))
+            .where(and(
+              eq(authAuditEvents.subjectUserId, target.id),
+              eq(authAuditEvents.eventCategory, "mfa_lifecycle"),
+              eq(authAuditEvents.eventType, "mfa_recovery_identity_vetted"),
+            ))
+            .orderBy(desc(authAuditEvents.occurredAt), desc(authAuditEvents.id))
+            .limit(10)
+        : [];
 
       const events = [
         ...categorizedEvents.flat(),
+        ...recoveryAttestations.map((event) => ({ ...event, eventCategory: "mfa_recovery" })),
         ...recoveryEvents.map((event) => ({
           id: event.id,
           eventCategory: "mfa_recovery",
@@ -1664,17 +2091,16 @@ export function registerAuthRoutes(app: Express): void {
   });
 
   // SuperAdmin resets another team member's MFA only after fresh TOTP confirmation.
-  app.post("/api/auth/team-members/:id/mfa-reset", isAuthenticated, async (req: any, res: Response) => {
+  app.post("/api/auth/team-members/:id/mfa-reset", isAuthenticated, async (req: any, res: Response): Promise<void> => {
     try {
-      const actorId = String(req.user?.claims?.sub || "");
-      const actor = actorId ? await authStorage.getUser(actorId) : null;
-      if (!actor || !isSuperAdmin(actor.id, actor.email)) {
+      const actor = await getDesignatedSuperAdmin(req);
+      if (!actor) {
         res.status(403).json({ message: "Only the configured SuperAdmin can reset MFA" });
         return;
       }
 
       const targetId = String(req.params.id || "");
-      if (!targetId || targetId === actorId) {
+      if (!targetId || targetId === actor.id) {
         res.status(400).json({ message: "Select another team member to reset" });
         return;
       }
@@ -1682,19 +2108,6 @@ export function registerAuthRoutes(app: Express): void {
       const code = String(req.body?.totpCode || "");
       if (!MFA_RESET_REASONS.has(reasonCode)) {
         res.status(400).json({ message: "Choose a valid reset reason" });
-        return;
-      }
-      if (!/^\d{6}$/.test(code)) {
-        await recordRequestAuditEvent(req, {
-          subjectUserId: actor.id,
-          actorUserId: actor.id,
-          eventCategory: "mfa_lifecycle",
-          eventType: "superadmin_reset_stepup",
-          outcome: "failure",
-          authMethod: "totp",
-          reasonCode: "invalid_code_format",
-        });
-        res.status(400).json({ message: "Enter your current six-digit authenticator code" });
         return;
       }
       const [target] = await db.select().from(users).where(and(
@@ -1705,58 +2118,36 @@ export function registerAuthRoutes(app: Express): void {
         res.status(404).json({ message: "Team member not found" });
         return;
       }
-
-      const [admin] = await db.select().from(users).where(eq(users.id, actorId));
-      if (
-        !admin ||
-        !admin.totpEnabled ||
-        !admin.totpVerified ||
-        !admin.totpSecret ||
-        !isSuperAdmin(admin.id, admin.email)
-      ) {
-        res.status(403).json({ message: "Enroll SuperAdmin MFA before resetting another account" });
-        return;
-      }
-      if (!await reserveMfaAttempt(admin.id, "admin_reset")) {
+      if (req.body?.identityVetted !== true) {
         await recordRequestAuditEvent(req, {
-          subjectUserId: admin.id,
-          actorUserId: admin.id,
+          subjectUserId: target.id,
+          actorUserId: actor.id,
           eventCategory: "mfa_lifecycle",
-          eventType: "superadmin_reset_stepup",
+          eventType: "mfa_recovery_identity_vetting",
           outcome: "blocked",
-          authMethod: "totp",
-          reasonCode: "rate_limited",
+          authMethod: "superadmin_action",
+          reasonCode: "attestation_required",
         });
-        res.status(429).json({ message: "Too many attempts. Try again later." });
+        res.status(400).json({ message: "Confirm that identity vetting is complete before resetting MFA" });
         return;
       }
-      const adminSecret = await readAndUpgradeTotpSecret(admin);
-      if (!verifyTotpCode(code, adminSecret)) {
-        await recordRequestAuditEvent(req, {
-          subjectUserId: admin.id,
-          actorUserId: admin.id,
-          eventCategory: "mfa_lifecycle",
-          eventType: "superadmin_reset_stepup",
-          outcome: "failure",
-          authMethod: "totp",
-          reasonCode: "code_rejected",
-        });
-        res.status(401).json({ message: "The authenticator code is incorrect" });
+      const stepUp = await verifySuperAdminStepUp(req, actor, target.id, "mfa_recovery", code);
+      if (!stepUp.ok) {
+        res.status(stepUp.status).json({ message: stepUp.message });
         return;
       }
-      await clearMfaAttempts(admin.id, "admin_reset");
 
       const now = new Date();
       await db.transaction(async (tx) => {
         await recordAuthAuditEvent({
-          subjectUserId: admin.id,
-          actorUserId: admin.id,
+          subjectUserId: target.id,
+          actorUserId: actor.id,
           eventCategory: "mfa_lifecycle",
-          eventType: "superadmin_reset_stepup",
+          eventType: "mfa_recovery_identity_vetted",
           outcome: "success",
-          authMethod: "totp",
+          authMethod: "superadmin_totp",
           ipAddress: trustedIpAddress(req),
-          reasonCode: "reset_authorized",
+          reasonCode,
         }, tx);
         await tx.update(authMfaBackupCodes)
           .set({ revokedAt: now })

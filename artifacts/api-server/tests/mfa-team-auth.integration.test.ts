@@ -8,7 +8,7 @@ import cookieParser from "cookie-parser";
 import passport from "passport";
 import speakeasy from "speakeasy";
 import test from "node:test";
-import { eq } from "drizzle-orm";
+import { eq, inArray, or } from "drizzle-orm";
 import { isAuthenticated } from "../src/replit_integrations/auth/replitAuth";
 
 const enabled = process.env.MFA_DB_INTEGRATION === "1" && process.env.NODE_ENV === "development";
@@ -23,7 +23,7 @@ test("team login requires its session-bound TOTP challenge and safe recovery cod
   skip: !enabled ? "Set MFA_DB_INTEGRATION=1 in Development to run disposable database fixtures" : false,
 }, async () => {
   process.env.SESSION_SECRET ||= "test-only-mfa-route-session-key";
-  const [{ db, pool }, { users }] = await Promise.all([
+  const [{ db, pool }, { users, authAuditEvents, authMfaBackupCodes, authMfaRecoveryEvents }] = await Promise.all([
     import("../src/db"),
     import("../src/models/auth"),
   ]);
@@ -126,6 +126,28 @@ test("team login requires its session-bound TOTP challenge and safe recovery cod
       body: JSON.stringify({ reasonCode: "user_lost_authenticator", totpCode: "123456" }),
     });
     assert.equal(unauthorizedReset.status, 403, "a team member cannot reset another account's MFA");
+    const unauthorizedStatus = await fetch(`${baseUrl}/api/auth/team-members/${ids[1]}/status`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: `${sessionCookie}; ${teamCookie}`,
+      },
+      body: JSON.stringify({ isActive: false, reasonCode: "temporary_suspension", totpCode: "123456" }),
+    });
+    assert.equal(unauthorizedStatus.status, 403, "a team member cannot disable another account");
+    const unauthorizedArchive = await fetch(`${baseUrl}/api/auth/team-members/${ids[1]}/archive`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: `${sessionCookie}; ${teamCookie}`,
+      },
+      body: JSON.stringify({ reasonCode: "user_departed", totpCode: "123456" }),
+    });
+    assert.equal(unauthorizedArchive.status, 403, "a team member cannot archive another account");
+    const unauthorizedArchivedList = await fetch(`${baseUrl}/api/auth/team-members/archived`, {
+      headers: { Cookie: `${sessionCookie}; ${teamCookie}` },
+    });
+    assert.equal(unauthorizedArchivedList.status, 403, "a team member cannot view archived accounts");
     const unauthorizedAudit = await fetch(`${baseUrl}/api/auth/team-members/${ids[1]}/audit`, {
       headers: { Cookie: `${sessionCookie}; ${teamCookie}` },
     });
@@ -169,6 +191,15 @@ test("team login requires its session-bound TOTP challenge and safe recovery cod
     if (server) {
       await new Promise<void>((resolve) => server!.close(() => resolve()));
     }
+    await db.delete(authAuditEvents).where(or(
+      inArray(authAuditEvents.subjectUserId, ids),
+      inArray(authAuditEvents.actorUserId, ids),
+    ));
+    await db.delete(authMfaRecoveryEvents).where(or(
+      inArray(authMfaRecoveryEvents.targetUserId, ids),
+      inArray(authMfaRecoveryEvents.actorUserId, ids),
+    ));
+    await db.delete(authMfaBackupCodes).where(inArray(authMfaBackupCodes.userId, ids));
     await db.delete(users).where(eq(users.id, ids[0]));
     await db.delete(users).where(eq(users.id, ids[1]));
     await pool.end();

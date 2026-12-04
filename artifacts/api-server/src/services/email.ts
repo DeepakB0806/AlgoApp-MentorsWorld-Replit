@@ -83,6 +83,7 @@ export interface EmailOptions {
 
 export async function sendEmail(options: EmailOptions): Promise<boolean> {
   try {
+    if (process.env.MOCK_EMAIL_DELIVERY === "1") return true;
     const mailjet = getMailjetClient();
     
     const result = await mailjet.post("send", { version: "v3.1" }).request({
@@ -328,6 +329,78 @@ export async function sendMfaResetNotice(
     to: email,
     toName: name,
     subject: "Two-factor authentication reset",
+    textContent,
+    htmlContent,
+  });
+}
+
+export async function sendAccountLifecycleNotice(
+  email: string,
+  firstName: string | undefined,
+  action: "disabled" | "reactivated" | "archived" | "restored",
+  reasonCode: string,
+): Promise<boolean> {
+  if (!email) return false;
+  const name = firstName?.trim() || "there";
+  const actionLabels = {
+    disabled: "disabled",
+    reactivated: "reactivated",
+    archived: "archived",
+    restored: "restored from archive but left disabled",
+  } as const;
+  const reasonLabels: Record<string, string> = {
+    temporary_suspension: "temporary suspension",
+    suspected_compromise: "a possible security issue",
+    policy_review: "a policy review",
+    review_completed: "a completed review",
+    suspension_lifted: "a suspension being lifted",
+    access_restored: "access being restored",
+    user_departed: "the user no longer requiring access",
+    duplicate_account: "a duplicate account",
+    administrative_cleanup: "administrative cleanup",
+    archive_reversed: "an archive being reversed",
+    user_reinstated: "the user being reinstated",
+    incorrect_archive: "an archive made in error",
+  };
+  const actionLabel = actionLabels[action];
+  const reason = reasonLabels[reasonCode] || "an administrative account review";
+  const escapedName = name.replace(/[&<>"']/g, (character) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  })[character]!);
+  const textContent = [
+    `Hi ${name},`,
+    "",
+    `A SuperAdmin ${actionLabel} your MentorsWorld Algo Trading account after ${reason}.`,
+    action === "restored"
+      ? "The account remains disabled. A separate reactivation is required before you can sign in."
+      : action === "disabled" || action === "archived"
+        ? "Your active sessions were signed out."
+        : "Your login email and password were not changed.",
+    "If you did not expect this change, contact your platform administrator.",
+    "",
+    "MentorsWorld Algo Trading",
+  ].join("\n");
+  const htmlContent = `<!DOCTYPE html>
+<html><body style="font-family:Arial,sans-serif;line-height:1.6;color:#1e293b;max-width:600px;margin:0 auto;padding:24px">
+  <h2>Account access update</h2>
+  <p>Hi ${escapedName},</p>
+  <p>A SuperAdmin ${actionLabel} your MentorsWorld Algo Trading account after ${reason}.</p>
+  <p>${action === "restored"
+    ? "The account remains disabled. A separate reactivation is required before you can sign in."
+    : action === "disabled" || action === "archived"
+      ? "Your active sessions were signed out."
+      : "Your login email and password were not changed."}</p>
+  <p>If you did not expect this change, contact your platform administrator.</p>
+  <p>MentorsWorld Algo Trading</p>
+</body></html>`;
+  return sendEmail({
+    to: email,
+    toName: name,
+    subject: "MentorsWorld account access update",
     textContent,
     htmlContent,
   });
