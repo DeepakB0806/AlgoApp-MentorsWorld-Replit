@@ -2532,7 +2532,7 @@ export default function Settings() {
         { label: "Kotak" },
       ]
     : isKeySettingsSection
-      ? [{ label: "Settings" }, { label: "Other Settings" }, { label: "Key Settings" }]
+      ? [{ label: "Settings" }, { label: "Key Settings" }]
       : [{ label: "Settings" }];
 
   return (
@@ -2600,25 +2600,6 @@ export default function Settings() {
                 hidden={!otherSettingsExpanded}
                 className="ml-3 mt-1 border-l border-border pl-2 space-y-1"
               >
-                {isSuperAdmin && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActiveSection("key-settings");
-                      setOtherSettingsExpanded(true);
-                    }}
-                    className={`flex items-center gap-2 px-3 py-2 text-sm rounded-md transition-colors w-full ${
-                      isKeySettingsSection
-                        ? "bg-primary/10 text-primary font-medium"
-                        : "text-muted-foreground hover:text-foreground hover-elevate"
-                    }`}
-                    aria-current={isKeySettingsSection ? "page" : undefined}
-                    data-testid="nav-key-settings"
-                  >
-                    <Key className="w-4 h-4" />
-                    Key Settings
-                  </button>
-                )}
                 <button
                   type="button"
                   onClick={() => setArchivedBrokerApiExpanded((expanded) => !expanded)}
@@ -2662,6 +2643,22 @@ export default function Settings() {
                 </div>
               </div>
             </div>
+            {isSuperAdmin && (
+              <button
+                type="button"
+                onClick={() => setActiveSection("key-settings")}
+                className={`flex items-center gap-3 px-3 py-2 text-sm rounded-md transition-colors w-full ${
+                  isKeySettingsSection
+                    ? "bg-primary/10 text-primary font-medium"
+                    : "text-muted-foreground hover:text-foreground hover-elevate"
+                }`}
+                aria-current={isKeySettingsSection ? "page" : undefined}
+                data-testid="nav-key-settings"
+              >
+                <Key className="w-4 h-4" />
+                <span>Key Settings</span>
+              </button>
+            )}
           </div>
         </nav>
 

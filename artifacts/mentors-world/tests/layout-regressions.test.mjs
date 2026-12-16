@@ -308,6 +308,11 @@ test("Key Settings are editable only for Super Admin and keep saved values write
 
   assert.match(source, /"key-settings"/);
   assert.match(source, /data-testid="nav-key-settings"/);
+  assert.ok(
+    source.indexOf('data-testid="nav-key-settings"') > source.indexOf('data-testid="nav-archived-broker-api-kotak"'),
+    "Key Settings should be a sibling menu below Other Settings, not a submenu item",
+  );
+  assert.match(source, /\?\s*\[\{ label: "Settings" \}, \{ label: "Key Settings" \}\]/);
   assert.match(source, /data-testid="card-key-settings"/);
   assert.match(source, /RELAY_SECRET_KEY/);
   assert.match(source, /MAILJET_API_KEY/);
