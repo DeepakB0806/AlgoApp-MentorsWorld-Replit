@@ -28,6 +28,13 @@ import { AuthenticatedPageShell } from "@/components/authenticated-page-shell";
 import { BrokerErrorEvents } from "@/components/broker-error-events";
 import { ArchivedBrokerProfilesCard } from "@/components/archived-broker-profiles-card";
 import { LegacyV2ArchiveCard } from "@/components/legacy-v2-archive-card";
+import { KeySettingsTransferPanel } from "@/components/key-settings-transfer-panel";
+import {
+  APP_KEY_SETTINGS,
+  EMPTY_APP_KEY_SETTINGS,
+  type AppKeySettingFormValues,
+  type AppKeySettingName,
+} from "@/lib/key-settings";
 
 function getBrokerInitial(brokerName?: string | null): string {
   const map: Record<string, string> = { kotak_neo: "KN", binance: "B", zerodha: "Z", angel: "A", paper_trade: "PT" };
@@ -44,48 +51,12 @@ interface MailSettings {
   fromName: string;
 }
 
-const APP_KEY_SETTINGS = [
-  {
-    name: "RELAY_TARGET_URL",
-    label: "Relay Target URL",
-    description: "HTTP or HTTPS endpoint for the WebSocket relay.",
-    type: "password",
-  },
-  {
-    name: "RELAY_SECRET_KEY",
-    label: "Relay Secret Key",
-    description: "Authenticates the API server with the WebSocket relay.",
-    type: "password",
-  },
-  {
-    name: "MAILJET_API_KEY",
-    label: "Mailjet API Key",
-    description: "API key used by the email delivery service.",
-    type: "password",
-  },
-  {
-    name: "MAILJET_SECRET_KEY",
-    label: "Mailjet Secret Key",
-    description: "Secret key paired with the Mailjet API key.",
-    type: "password",
-  },
-] as const;
-
-type AppKeySettingName = (typeof APP_KEY_SETTINGS)[number]["name"];
-type AppKeySettingFormValues = Record<AppKeySettingName, string>;
 type AppKeySettingStatus = {
   configured: boolean;
   source: "key_settings" | "missing" | "invalid" | "project_secrets";
 };
 type AppKeySettingsResponse = {
   settings: Record<AppKeySettingName, AppKeySettingStatus>;
-};
-
-const EMPTY_APP_KEY_SETTINGS: AppKeySettingFormValues = {
-  RELAY_SECRET_KEY: "",
-  MAILJET_API_KEY: "",
-  MAILJET_SECRET_KEY: "",
-  RELAY_TARGET_URL: "",
 };
 
 async function fetchSavedKeySettingValues(): Promise<AppKeySettingFormValues> {
@@ -206,6 +177,29 @@ function KeySettings() {
         description: error.message,
         variant: "destructive",
       });
+    } finally {
+      setIsSaving(false);
+    }
+  }
+
+  async function importKeySettings(values: AppKeySettingFormValues): Promise<{ restartRequired: boolean }> {
+    if (requiresApiRestart) {
+      throw new Error("The database-only Key Settings API is not available in this environment.");
+    }
+
+    setIsSaving(true);
+    try {
+      const response = await apiRequest("POST", "/api/settings/key-settings", values);
+      const result = await response.json();
+      setVisibleInputValues({});
+      try {
+        form.reset(await fetchSavedKeySettingValues());
+        setSavedValuesLoadError(null);
+      } catch (error: any) {
+        setSavedValuesLoadError(error.message || "Saved values could not be reloaded");
+      }
+      await queryClient.invalidateQueries({ queryKey: ["/api/settings/key-settings"] });
+      return { restartRequired: result?.restartRequired === true };
     } finally {
       setIsSaving(false);
     }
@@ -416,10 +410,16 @@ function KeySettings() {
                   </section>
                 );
               })}
+              <KeySettingsTransferPanel
+                disabled={requiresApiRestart || !savedValuesLoaded || isSaving}
+                loadSavedValues={fetchSavedKeySettingValues}
+                importValues={importKeySettings}
+              />
               <div className="rounded-md border border-border/50 bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
                 Saved settings take effect after the API Server restarts. These values are read only from the
                 project's Key Settings database table; same-named Replit Secrets are ignored.
-                Development and Production use separate databases, so enter live values from the published app.
+                Development and Production use separate databases. Use the encrypted transfer panel to move saved
+                values without retyping them.
                 Keep the existing SESSION_SECRET in Replit Secrets; it encrypts these saved values. Loading this
                 page sends the saved values to the SuperAdmin browser; fields are masked unless revealed, and copy
                 writes the selected value to the clipboard.

@@ -8,7 +8,8 @@
     "build": "vite build --config vite.config.ts",
     "serve": "vite preview --config vite.config.ts --host 0.0.0.0",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test:layout": "node --test tests/layout-regressions.test.mjs",
+    "test:layout": "node --test tests/layout-regressions.test.mjs && pnpm run test:key-settings-transfer",
+    "test:key-settings-transfer": "tsx --test tests/key-settings-transfer.test.ts",
     "test:layout:browser": "node --test tests/layout-browser-smoke.test.mjs",
     "test:auth:browser": "node --test tests/auth-logout-browser.test.mjs",
     "test:ui-layout": "pnpm run test:layout && pnpm run test:layout:browser && pnpm run test:auth:browser"

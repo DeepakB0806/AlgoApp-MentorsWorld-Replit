@@ -305,6 +305,10 @@ test("representative pages retain their responsive layout contracts", async () =
 
 test("Key Settings allow Super Admin reveal and copy with collapsible Relay and Mailjet groups", async () => {
   const source = await readSource("pages/settings.tsx");
+  const keySettings = await readSource("lib/key-settings.ts");
+  const transferPanel = await readSource("components/key-settings-transfer-panel.tsx");
+  const transferCrypto = await readSource("lib/key-settings-transfer.ts");
+  const keySettingsSources = `${source}\n${keySettings}`;
 
   assert.match(source, /"key-settings"/);
   assert.match(source, /data-testid="nav-key-settings"/);
@@ -314,11 +318,11 @@ test("Key Settings allow Super Admin reveal and copy with collapsible Relay and 
   );
   assert.match(source, /\?\s*\[\{ label: "Settings" \}, \{ label: "Key Settings" \}\]/);
   assert.match(source, /data-testid="card-key-settings"/);
-  assert.match(source, /RELAY_SECRET_KEY/);
-  assert.match(source, /MAILJET_API_KEY/);
-  assert.match(source, /MAILJET_SECRET_KEY/);
-  assert.match(source, /RELAY_TARGET_URL/);
-  assert.match(source, /name: "RELAY_TARGET_URL"[\s\S]*?name: "RELAY_SECRET_KEY"/);
+  assert.match(keySettingsSources, /RELAY_SECRET_KEY/);
+  assert.match(keySettingsSources, /MAILJET_API_KEY/);
+  assert.match(keySettingsSources, /MAILJET_SECRET_KEY/);
+  assert.match(keySettingsSources, /RELAY_TARGET_URL/);
+  assert.match(keySettings, /name: "RELAY_TARGET_URL"[\s\S]*?name: "RELAY_SECRET_KEY"/);
   assert.match(source, /type=\{visibleInputValues\[setting\.name\] \? "text" : "password"\}/);
   assert.match(source, /Saved values load from the database[\s\S]*?masked by default/);
   assert.match(source, /key-settings\/reveal-all/);
@@ -335,4 +339,10 @@ test("Key Settings allow Super Admin reveal and copy with collapsible Relay and 
   assert.doesNotMatch(source, /Using Replit Secrets|remain as fallback/);
   assert.match(source, /Saved values are shown masked/);
   assert.match(source, /\{isSuperAdmin && \(/);
+  assert.match(source, /KeySettingsTransferPanel/);
+  assert.match(transferPanel, /button-export-key-settings/);
+  assert.match(transferPanel, /button-import-key-settings/);
+  assert.match(transferPanel, /The passphrase is never sent to the server/);
+  assert.match(transferCrypto, /AES-256-GCM/);
+  assert.match(transferCrypto, /PBKDF2-SHA-256/);
 });
