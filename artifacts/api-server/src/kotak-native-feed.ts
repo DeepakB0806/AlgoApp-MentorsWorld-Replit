@@ -6,10 +6,84 @@ import { processTick, updateLastWsTick } from "./tsl-kotak-neo-v3";
 import type { IStorage } from "./storage";
 import { logger } from "./lib/logger";
 
+export type KotakIndexFeedSpec = {
+  ticker: string;
+  exchange: string;
+  indexName: string;
+  aliases: string[];
+};
+
+export type SFeedIndexTick = {
+  ticker: string;
+  indexName: string;
+  exchange: string;
+  token: string;
+  value: number;
+};
+
+export type SFeedIndexSpot = SFeedIndexTick & {
+  brokerConfigId: string;
+  receivedAt: number;
+  ageMs: number;
+};
+
+export const SUPPORTED_KOTAK_INDICES: Record<string, KotakIndexFeedSpec> = {
+  NIFTY: {
+    ticker: "NIFTY",
+    exchange: "nse_cm",
+    indexName: "Nifty 50",
+    aliases: ["Nifty 50", "NIFTY 50"],
+  },
+  BANKNIFTY: {
+    ticker: "BANKNIFTY",
+    exchange: "nse_cm",
+    indexName: "Nifty Bank",
+    aliases: ["Nifty Bank", "NIFTY BANK"],
+  },
+  FINNIFTY: {
+    ticker: "FINNIFTY",
+    exchange: "nse_cm",
+    indexName: "Nifty Fin Service",
+    aliases: ["Nifty Fin Service", "NIFTY FIN SERVICE", "Nifty Financial Services"],
+  },
+  MIDCPNIFTY: {
+    ticker: "MIDCPNIFTY",
+    exchange: "nse_cm",
+    indexName: "NIFTY MID SELECT",
+    aliases: ["NIFTY MID SELECT", "Nifty Mid Select", "Nifty Midcap Select"],
+  },
+  SENSEX: {
+    ticker: "SENSEX",
+    exchange: "bse_cm",
+    indexName: "SENSEX",
+    aliases: ["SENSEX", "BSE SENSEX"],
+  },
+  BANKEX: {
+    ticker: "BANKEX",
+    exchange: "bse_cm",
+    indexName: "BANKEX",
+    aliases: ["BANKEX", "BSE BANKEX"],
+  },
+};
+
+const CANONICAL_INDEX_BY_EXCHANGE_AND_NAME = new Map<string, string>();
+for (const spec of Object.values(SUPPORTED_KOTAK_INDICES)) {
+  for (const alias of spec.aliases) {
+    CANONICAL_INDEX_BY_EXCHANGE_AND_NAME.set(
+      `${spec.exchange.toLowerCase()}|${alias.trim().toLowerCase()}`,
+      spec.ticker,
+    );
+  }
+}
+
+export const SFEED_MAX_SUBSCRIPTIONS = 3000;
+export const SFEED_INDEX_STALE_MS = 60_000;
+
 type FeedState = {
   config: BrokerConfig;
   ws: WebSocket | null;
   subscriptions: Map<string, { exchange: string; token: string }>;
+  indexSubscriptions: Map<string, { ticker: string; exchange: string; indexName: string }>;
   confirmedSubscriptions: Set<string>;
   connectionAttempt: number;
   dividers: Map<string, number>;
@@ -39,7 +113,13 @@ type FeedState = {
   lastHealthLogAt?: number;
 };
 
+type CachedIndexSpot = SFeedIndexTick & {
+  brokerConfigId: string;
+  receivedAt: number;
+};
+
 const states = new Map<string, FeedState>();
+const indexSpotCache = new Map<string, CachedIndexSpot>();
 const exchangeNames = ["none", "nse_cm", "nse_fo", "cde_fo", "nse_com", "bse_cm", "bse_fo", "bse_cd", "bse_co", "mcx_fo", "ncd_co"];
 const SFEED_PING_INTERVAL_MS = 20_000;
 const SFEED_PONG_TIMEOUT_MS = 10_000;
@@ -156,11 +236,160 @@ function symbolIndex(): Map<string, string> {
   return result;
 }
 
+export function resolveKotakIndexFeedSpec(ticker: string): KotakIndexFeedSpec | null {
+  const key = ticker.trim().toUpperCase();
+  return SUPPORTED_KOTAK_INDICES[key] ?? null;
+}
+
+export function resolveConfiguredIndexTicker(exchange: string, indexName: string): string | null {
+  const normalizedExchange = exchange.trim().toLowerCase();
+  const normalizedName = indexName.trim().toLowerCase();
+  if (!normalizedExchange || !normalizedName) return null;
+  return CANONICAL_INDEX_BY_EXCHANGE_AND_NAME.get(`${normalizedExchange}|${normalizedName}`) ?? null;
+}
+
+function decodeNullPaddedUtf8(buf: Buffer, start: number, length: number): string {
+  const slice = buf.subarray(start, Math.min(buf.length, start + length));
+  const nulIndex = slice.indexOf(0);
+  const raw = nulIndex >= 0 ? slice.subarray(0, nulIndex) : slice;
+  return raw.toString("utf8").trim();
+}
+
+export function decodeNativeIndexBatch(frame: Buffer, dividers: Map<string, number>): SFeedIndexTick[] {
+  const ticks: SFeedIndexTick[] = [];
+  let offset = 0;
+  while (offset + 2 <= frame.length) {
+    const size = frame.readUInt16LE(offset);
+    if (size < 9 || offset + size > frame.length) break;
+    const p = frame.subarray(offset, offset + size);
+    const code = p.readUInt16LE(2);
+    if (code === 7207 && p.length >= 87) {
+      const exchange = exchangeNames[p.readInt8(4)] || "none";
+      const divider = dividers.get(exchange) || 100;
+      const token = String(p.readUInt32LE(9));
+      const rawValue = p.readInt32LE(29);
+      const indexName = decodeNullPaddedUtf8(p, 66, 21);
+      const ticker = resolveConfiguredIndexTicker(exchange, indexName);
+      const value = rawValue / divider;
+      if (ticker && Number.isFinite(value) && value > 0) {
+        ticks.push({ ticker, indexName, exchange, token, value });
+      }
+    }
+    offset += size;
+  }
+  return ticks;
+}
+
+function recordSFeedIndexTick(brokerConfigId: string, tick: SFeedIndexTick, now = Date.now()) {
+  const key = `${brokerConfigId}:${tick.ticker}`;
+  indexSpotCache.set(key, {
+    ...tick,
+    brokerConfigId,
+    receivedAt: now,
+  });
+}
+
+export function setSFeedIndexSpotForTesting(
+  ticker: string,
+  value: number,
+  options: { brokerConfigId?: string; receivedAt?: number; exchange?: string; indexName?: string; token?: string } = {},
+) {
+  const spec = resolveKotakIndexFeedSpec(ticker);
+  const canonicalTicker = spec?.ticker ?? ticker.trim().toUpperCase();
+  const brokerConfigId = options.brokerConfigId ?? "test-broker";
+  recordSFeedIndexTick(
+    brokerConfigId,
+    {
+      ticker: canonicalTicker,
+      indexName: options.indexName ?? spec?.indexName ?? canonicalTicker,
+      exchange: options.exchange ?? spec?.exchange ?? "nse_cm",
+      token: options.token ?? "0",
+      value,
+    },
+    options.receivedAt ?? Date.now(),
+  );
+}
+
+export function clearSFeedIndexSpots(brokerConfigId?: string) {
+  if (!brokerConfigId) {
+    indexSpotCache.clear();
+    return;
+  }
+  for (const key of indexSpotCache.keys()) {
+    if (key.startsWith(`${brokerConfigId}:`)) indexSpotCache.delete(key);
+  }
+}
+
+export function getSFeedIndexSpotDiagnostics(
+  ticker: string,
+  options: { brokerConfigId?: string; maxAgeMs?: number; now?: number } = {},
+): { spot: SFeedIndexSpot | null; status: "fresh" | "stale" | "absent"; ageMs: number | null } {
+  const canonicalTicker = ticker.trim().toUpperCase();
+  const maxAgeMs = options.maxAgeMs ?? SFEED_INDEX_STALE_MS;
+  const now = options.now ?? Date.now();
+
+  let candidate: CachedIndexSpot | undefined;
+  if (options.brokerConfigId) {
+    candidate = indexSpotCache.get(`${options.brokerConfigId}:${canonicalTicker}`);
+  } else {
+    for (const entry of indexSpotCache.values()) {
+      if (entry.ticker === canonicalTicker && (!candidate || entry.receivedAt > candidate.receivedAt)) {
+        candidate = entry;
+      }
+    }
+  }
+
+  if (!candidate || !Number.isFinite(candidate.value) || candidate.value <= 0) {
+    return { spot: null, status: "absent", ageMs: null };
+  }
+
+  const ageMs = now - candidate.receivedAt;
+  if (ageMs < -5_000 || ageMs > maxAgeMs) {
+    return { spot: null, status: "stale", ageMs };
+  }
+
+  return {
+    spot: {
+      ...candidate,
+      ageMs: Math.max(0, ageMs),
+    },
+    status: "fresh",
+    ageMs: Math.max(0, ageMs),
+  };
+}
+
+export function getFreshSFeedIndexSpot(
+  ticker: string,
+  options: { brokerConfigId?: string; maxAgeMs?: number; now?: number } = {},
+): SFeedIndexSpot | null {
+  return getSFeedIndexSpotDiagnostics(ticker, options).spot;
+}
+
 export function buildNativeFeedSubscriptionFrame(exchange: string, token: string) {
   return {
     event: "subscribeScripsLite",
     inputtoken: `${exchange}|${token}`,
     ack_symbol: true,
+  };
+}
+
+export function buildNativeIndexSubscriptionFrame(exchange: string, indexName: string) {
+  // Confirmed against Kotak-Neo/kotak-neo-python (SFeedWebSocket.subscribe_index):
+  // subscribeIndices requires `"auction": false` alongside `ack_symbol: true`.
+  return {
+    event: "subscribeIndices",
+    inputtoken: `${exchange}|${indexName}`,
+    ack_symbol: true,
+    auction: false,
+  };
+}
+
+export function buildNativeIndexSnapshotFrame(exchange: string, indexName: string) {
+  return {
+    event: "snapshotIndices",
+    inputtoken: `${exchange}|${indexName}`,
+    ack_symbol: true,
+    auction: false,
   };
 }
 
@@ -174,11 +403,41 @@ function sendNativeSubscription(state: FeedState, exchange: string, token: strin
   }
 }
 
+function sendNativeIndexSubscription(state: FeedState, exchange: string, indexName: string) {
+  if (state.ws?.readyState === WebSocket.OPEN) {
+    state.ws.send(JSON.stringify(buildNativeIndexSubscriptionFrame(exchange, indexName)));
+  }
+}
+
+function totalSubscriptionCount(state: Pick<FeedState, "subscriptions" | "indexSubscriptions">): number {
+  return state.subscriptions.size + state.indexSubscriptions.size;
+}
+
 function subscribeToken(state: FeedState, exchange: string, token: string) {
   const key = `${exchange}|${token}`;
-  if (state.subscriptions.has(key) || state.subscriptions.size >= 3000) return;
+  if (state.subscriptions.has(key) || totalSubscriptionCount(state) >= SFEED_MAX_SUBSCRIPTIONS) return;
   state.subscriptions.set(key, { exchange, token });
   sendNativeSubscription(state, exchange, token);
+}
+
+function subscribeIndex(state: FeedState, spec: KotakIndexFeedSpec): boolean {
+  const key = `${spec.exchange}|${spec.indexName}`;
+  if (state.indexSubscriptions.has(key) || totalSubscriptionCount(state) >= SFEED_MAX_SUBSCRIPTIONS) return false;
+  state.indexSubscriptions.set(key, { ticker: spec.ticker, exchange: spec.exchange, indexName: spec.indexName });
+  sendNativeIndexSubscription(state, spec.exchange, spec.indexName);
+  return true;
+}
+
+function subscribeInitialSymbols(state: FeedState, initialSymbols: string[]) {
+  for (const symbol of initialSymbols) {
+    const indexSpec = resolveKotakIndexFeedSpec(symbol);
+    if (indexSpec) {
+      subscribeIndex(state, indexSpec);
+      continue;
+    }
+    const token = brokerSymbolToTokenMap.get(symbol);
+    if (token) subscribeToken(state, "nse_fo", token);
+  }
 }
 
 function connect(state: FeedState) {
@@ -263,7 +522,7 @@ function connect(state: FeedState) {
           authenticated: state.authenticatedAt !== null,
           heartbeatAgeMs: state.lastHeartbeatAt === null ? null : now - state.lastHeartbeatAt,
           lastTickAgeMs: state.lastTickAt === null ? null : now - state.lastTickAt,
-          subscriptionRequests: state.subscriptions.size,
+          subscriptionRequests: totalSubscriptionCount(state),
           reconnects: state.reconnects,
         }, "Kotak SFeed status snapshot");
       }
@@ -311,6 +570,12 @@ function connect(state: FeedState) {
           }
           pos += packetSize;
         }
+        for (const indexTick of decodeNativeIndexBatch(frame, state.dividers)) {
+          recordSFeedIndexTick(state.config.id, indexTick, Date.now());
+          state.lastTickAt = Date.now();
+          state.failures = 0;
+          updateLastWsTick();
+        }
         for (const tick of decodeNativeBatch(frame, state.dividers, symbolIndex())) {
           updatePrice(tick.symbol, tick.ltp);
           processTick(tick.symbol, tick.ltp);
@@ -341,10 +606,13 @@ function connect(state: FeedState) {
           logger.info({
             profileName: state.config.name || "Unnamed Kotak profile",
             connectionAttempt,
-            subscriptionRequests: state.subscriptions.size,
+            subscriptionRequests: totalSubscriptionCount(state),
           }, "Kotak SFeed authentication confirmed");
           for (const sub of state.subscriptions.values()) {
             sendNativeSubscription(state, sub.exchange, sub.token);
+          }
+          for (const idx of state.indexSubscriptions.values()) {
+            sendNativeIndexSubscription(state, idx.exchange, idx.indexName);
           }
         }
       } else if (msg.message_code === 1120) {
@@ -435,12 +703,25 @@ function connect(state: FeedState) {
 
 export async function startNativeFeed(storage: IStorage) {
   const configs = (await storage.getBrokerConfigs()).filter((c) => c.brokerName === "kotak_neo" && !c.isArchived && c.isConnected);
+  const allPlans = await storage.getStrategyPlans().catch(() => []);
+  const allRequiredIndexTickers = Array.from(
+    new Set(
+      allPlans
+        .filter((plan) => plan.deploymentStatus === "active" || plan.deploymentStatus === "deployed" || plan.deploymentStatus === "paused")
+        .map((plan) => plan.ticker)
+        .filter((ticker): ticker is string => Boolean(ticker && resolveKotakIndexFeedSpec(ticker))),
+    ),
+  );
   for (const config of configs) {
     const plans = await storage.getStrategyPlansByConfig(config.id);
-    configureNativeFeed(config, plans
-      .filter((plan) => plan.deploymentStatus === "active" || plan.deploymentStatus === "deployed")
+    const planTickers = plans
+      .filter((plan) => plan.deploymentStatus === "active" || plan.deploymentStatus === "deployed" || plan.deploymentStatus === "paused")
       .map((plan) => plan.ticker)
-      .filter((ticker): ticker is string => !!ticker));
+      .filter((ticker): ticker is string => !!ticker);
+    const initialSymbols = config.isPrimary
+      ? Array.from(new Set([...planTickers, ...allRequiredIndexTickers]))
+      : Array.from(new Set(planTickers));
+    configureNativeFeed(config, initialSymbols);
   }
 }
 
@@ -452,10 +733,7 @@ export function configureNativeFeed(config: BrokerConfig, initialSymbols: string
   let state = states.get(config.id);
   if (state?.ws) {
     state.config = config;
-    for (const symbol of initialSymbols) {
-      const token = brokerSymbolToTokenMap.get(symbol);
-      if (token) subscribeToken(state, "nse_fo", token);
-    }
+    subscribeInitialSymbols(state, initialSymbols);
     state.ws.close();
     return;
   }
@@ -463,6 +741,7 @@ export function configureNativeFeed(config: BrokerConfig, initialSymbols: string
     config,
     ws: null,
     subscriptions: new Map(),
+    indexSubscriptions: new Map(),
     confirmedSubscriptions: new Set(),
     connectionAttempt: 0,
     dividers: new Map(),
@@ -484,15 +763,13 @@ export function configureNativeFeed(config: BrokerConfig, initialSymbols: string
     failures: 0,
   };
   states.set(config.id, state);
-  for (const symbol of initialSymbols) {
-    const token = brokerSymbolToTokenMap.get(symbol);
-    if (token) subscribeToken(state, "nse_fo", token);
-  }
+  subscribeInitialSymbols(state, initialSymbols);
   connect(state);
 }
 
 export function stopNativeFeed(brokerConfigId: string) {
   const state = states.get(brokerConfigId);
+  clearSFeedIndexSpots(brokerConfigId);
   if (!state) return;
   state.config = { ...state.config, isConnected: false };
   if (state.retryTimer) clearTimeout(state.retryTimer);
@@ -517,10 +794,7 @@ export function requestNativeFeedReconnect(config: BrokerConfig, initialSymbols:
   state.manualReconnectPending = true;
   state.reconnecting = true;
   state.reconnectDelayMs = 0;
-  for (const symbol of initialSymbols) {
-    const token = brokerSymbolToTokenMap.get(symbol);
-    if (token) subscribeToken(state, "nse_fo", token);
-  }
+  subscribeInitialSymbols(state, initialSymbols);
   if (!state.ws || state.ws.readyState === WebSocket.CLOSED) {
     state.ws = null;
     state.reconnecting = false;
@@ -530,6 +804,19 @@ export function requestNativeFeedReconnect(config: BrokerConfig, initialSymbols:
     state.ws.close();
   }
   return true;
+}
+
+export function subscribeNativeIndex(ticker: string, brokerConfigId?: string): boolean {
+  const spec = resolveKotakIndexFeedSpec(ticker);
+  if (!spec) return false;
+  const targets = brokerConfigId
+    ? [states.get(brokerConfigId)].filter((state): state is FeedState => Boolean(state))
+    : [...states.values()];
+  let subscribedAny = false;
+  for (const state of targets) {
+    if (subscribeIndex(state, spec)) subscribedAny = true;
+  }
+  return subscribedAny;
 }
 
 export function subscribeNativeSymbol(symbol: string, exchange = "NFO", brokerConfigId?: string) {
@@ -602,7 +889,7 @@ export function getNativeFeedStatus(configs?: BrokerConfig[]) {
       lastError: s?.lastError ? sanitizeFeedError(s.lastError, config) : (!credentialsReady ? "Feed URL or login session is not configured" : null),
       reconnects: s?.reconnects ?? 0,
       recentReconnects: s?.recentReconnects.length ?? 0,
-      subscriptions: s?.subscriptions.size ?? 0,
+      subscriptions: s ? totalSubscriptionCount(s) : 0,
       confirmedSubscriptions: s?.confirmedSubscriptions.size ?? 0,
       marketStatus: s?.marketStatus ?? null,
       lastCasAt: s?.lastCasAt ? new Date(s.lastCasAt).toISOString() : null,

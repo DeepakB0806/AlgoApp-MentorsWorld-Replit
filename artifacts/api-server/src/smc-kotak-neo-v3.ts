@@ -180,7 +180,29 @@ function parseCSVLine(line: string): string[] {
   result.push(current.trim()); return result;
 }
 
-function parseScripMasterCSV(csvText: string, exchange: string, allowed: string[]): ParseResult {
+export function matchAllowedTicker(symbol: string, allowed: string[]): string {
+  const clean = symbol.trim().toUpperCase();
+  if (!clean) return "";
+
+  for (const ticker of allowed) {
+    if (clean === ticker.trim().toUpperCase()) return ticker;
+  }
+
+  // Fallback for trading-symbol columns (e.g. NIFTY26D2226000CE): match longest
+  // allowed ticker only when immediately followed by a digit so overlapping
+  // names like NIFTYNXT50 never match NIFTY.
+  const byLengthDesc = [...allowed].sort((a, b) => b.length - a.length);
+  for (const ticker of byLengthDesc) {
+    const upper = ticker.trim().toUpperCase();
+    if (upper && clean.startsWith(upper) && /^\d/.test(clean.slice(upper.length))) {
+      return ticker;
+    }
+  }
+
+  return "";
+}
+
+export function parseScripMasterCSV(csvText: string, exchange: string, allowed: string[]): ParseResult {
   const lines = csvText.split('\n').filter(l => l.trim());
   if (lines.length < 2) return { instruments: [], rawContracts: [] };
 
@@ -206,7 +228,7 @@ function parseScripMasterCSV(csvText: string, exchange: string, allowed: string[
     const instType = instTypeIdx >= 0 ? cols[instTypeIdx] : "";
     if (!instType.includes("OPT") && !instType.includes("FUT")) continue;
 
-    const baseTicker = allowed.find(t => symbol.startsWith(t)) || "";
+    const baseTicker = matchAllowedTicker(symbol, allowed);
     if (!baseTicker) continue;
 
     const strikePrice  = parseFloat(strikeIdx >= 0 ? cols[strikeIdx] : "0") / 100;

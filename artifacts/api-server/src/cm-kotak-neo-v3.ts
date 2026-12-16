@@ -32,6 +32,10 @@ import {
   getISTDatetimeNow,
   onMarketCalendarChange,
 } from "./market-calendar";
+import {
+  getSFeedIndexSpotDiagnostics,
+  subscribeNativeIndex,
+} from "./kotak-native-feed";
 
 const LOG = "[CAPITAL-MGR]";
 const BATCH_SIZE = 10;
@@ -342,25 +346,40 @@ function cmParseExpiryEpoch(raw: string): string | null {
 }
 
 
-// Single CSV pass (cols 1,5,7,18,21,58) → tokenMap + priceMap + ATM via put-call parity.
-function cmBuildTokenAndPriceMap(
+export interface CsvTokenAndPriceMap {
+  parityAtmStrike: number | null;
+  tokenMap: Map<string, string>;
+  symbolMap: Map<string, string>;
+  priceMap: Map<number, { CE?: number; PE?: number }>;
+}
+
+// Single CSV pass (cols 1,5,6,7,18,21,58) → tokenMap + symbolMap + priceMap + parity ATM fallback.
+export function cmBuildTokenAndPriceMap(
   ticker: string,
   exchange: string,
   targetExpiryDate: string,
   strikeInterval: number,
-): { atmStrike: number; tokenMap: Map<string, string>; priceMap: Map<number, { CE?: number; PE?: number }> } | null {
+  options: { csvText?: string; todayIST?: string } = {},
+): CsvTokenAndPriceMap | null {
   const MLOG = "[MARGIN-CALC]";
+  const normalizedTicker = ticker.trim().toUpperCase();
 
-  const todayIST = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
-  const csvFilename = `scrip_master_${exchange.toLowerCase()}_${todayIST}.csv`;
-  const csvFilePath = path.resolve(process.cwd(), csvFilename);
-  if (!fs.existsSync(csvFilePath)) {
-    console.warn(`${MLOG} cmBuildTokenAndPriceMap: CSV not found (${csvFilename}) — run scrip sync first`);
-    return null;
+  let rawCsv: string;
+  if (typeof options.csvText === "string") {
+    rawCsv = options.csvText;
+  } else {
+    const todayIST = options.todayIST ?? new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
+    const csvFilename = `scrip_master_${exchange.toLowerCase()}_${todayIST}.csv`;
+    const csvFilePath = path.resolve(process.cwd(), csvFilename);
+    if (!fs.existsSync(csvFilePath)) {
+      console.warn(`${MLOG} cmBuildTokenAndPriceMap: CSV not found (${csvFilename}) — run scrip sync first`);
+      return null;
+    }
+    rawCsv = fs.readFileSync(csvFilePath, "utf-8");
   }
 
-  const rawCsv = fs.readFileSync(csvFilePath, "utf-8");
   const tokenMap = new Map<string, string>();
+  const symbolMap = new Map<string, string>();
   const priceMap = new Map<number, { CE?: number; PE?: number }>();
 
   for (const line of rawCsv.split("\n")) {
@@ -368,10 +387,11 @@ function cmBuildTokenAndPriceMap(
     const cols = line.split(",");
     if (cols.length < 58) continue;
 
-    const rowTicker = cols[4]?.trim().replace(/"/g, "");
-    if (rowTicker !== ticker) continue;
+    // Exact ticker match only — prevents overlapping names such as NIFTYNXT50 matching NIFTY.
+    const rowTicker = cols[4]?.trim().replace(/"/g, "").toUpperCase();
+    if (rowTicker !== normalizedTicker) continue;
 
-    const optType = cols[6]?.trim().replace(/"/g, "");
+    const optType = cols[6]?.trim().replace(/"/g, "").toUpperCase();
     if (optType !== "CE" && optType !== "PE") continue;
 
     const expiryDate = cmParseExpiryEpoch(cols[17] ?? "");
@@ -380,10 +400,12 @@ function cmBuildTokenAndPriceMap(
     const token = cols[0]?.trim().replace(/"/g, "");
     if (!token) continue;
 
+    const tradingSymbol = cols[5]?.trim().replace(/"/g, "") || "";
     const strike = Math.round(Number(cols[20]?.trim().replace(/"/g, "")) / 100);
     if (!strike || strike <= 0) continue;
 
     tokenMap.set(`${strike}_${optType}`, token);
+    if (tradingSymbol) symbolMap.set(`${strike}_${optType}`, tradingSymbol);
 
     const price = Number(cols[57]?.trim().replace(/"/g, "")) / 100;
     if (!isNaN(price) && price > 0) {
@@ -394,8 +416,8 @@ function cmBuildTokenAndPriceMap(
     }
   }
 
-  if (priceMap.size === 0) {
-    console.warn(`${MLOG} cmBuildTokenAndPriceMap: no entries for ${ticker} ${targetExpiryDate} in ${csvFilename}`);
+  if (tokenMap.size === 0) {
+    console.warn(`${MLOG} cmBuildTokenAndPriceMap: no entries for ${normalizedTicker} ${targetExpiryDate} (${exchange})`);
     return null;
   }
 
@@ -406,17 +428,19 @@ function cmBuildTokenAndPriceMap(
     const diff = Math.abs(prices.CE - prices.PE);
     if (diff < bestDiff) { bestDiff = diff; bestStrike = strike; }
   }
-  if (bestStrike === null) {
-    console.warn(`${MLOG} cmBuildTokenAndPriceMap: no paired CE+PE found for ${ticker} ${targetExpiryDate}`);
-    return null;
+
+  let parityAtmStrike: number | null = null;
+  if (bestStrike !== null) {
+    parityAtmStrike = getATMStrike(bestStrike, strikeInterval);
+    const pair = priceMap.get(bestStrike)!;
+    console.log(
+      `${MLOG} Parity candidate ATM=${parityAtmStrike} (|CE-PE|=${bestDiff.toFixed(2)}, CE=${pair.CE?.toFixed(2)}, PE=${pair.PE?.toFixed(2)}) — ${priceMap.size} priced strikes for ${targetExpiryDate}`,
+    );
+  } else {
+    console.warn(`${MLOG} cmBuildTokenAndPriceMap: no paired CE+PE found for ${normalizedTicker} ${targetExpiryDate}`);
   }
 
-  const atmStrike = getATMStrike(bestStrike, strikeInterval);
-  const pair = priceMap.get(bestStrike)!;
-  console.log(
-    `${MLOG} ATM=${atmStrike} (parity |CE-PE|=${bestDiff.toFixed(2)}, CE=${pair.CE?.toFixed(2)}, PE=${pair.PE?.toFixed(2)}) — ${priceMap.size} strikes for ${targetExpiryDate}`,
-  );
-  return { atmStrike, tokenMap, priceMap };
+  return { parityAtmStrike, tokenMap, symbolMap, priceMap };
 }
 
 // ─── Distance-SPAN: pair SELL legs with BUY legs, compute block margin ────────
@@ -473,14 +497,26 @@ function cmPairLegs(
   return { riskMargin, buyPremium };
 }
 
+export type DistanceSpanBlockResult =
+  | { ok: true; margin: number }
+  | { ok: false; reason: string };
+
+export type QuoteFetcher = (
+  config: BrokerConfig,
+  exchange: string,
+  token: string,
+) => Promise<{ success: boolean; ltp?: number; error?: string }>;
+
 // ─── Distance-SPAN block ───────────────────────────────────────────────────────
-// Live LTP (EL.getQuote, 50ms gap between calls) → CSV priceMap → DEFAULT 150.
+// Resolves each leg against Scrip Master contracts and validates premiums strictly:
+// Live LTP (EL.getQuote, 50ms gap between calls) → CSV priceMap → explicit error (no ₹150 default).
 // effectiveSpanRate must already encode the expiry multiplier (applied once before calling).
-async function cmDistanceSpanBlock(
+export async function cmDistanceSpanBlock(
   legs: any[],
   atmStrike: number,
   strikeInterval: number,
   tokenMap: Map<string, string>,
+  symbolMap: Map<string, string>,
   priceMap: Map<number, { CE?: number; PE?: number }>,
   effectiveSpanRate: number,
   exposureRate: number,
@@ -489,37 +525,57 @@ async function cmDistanceSpanBlock(
   brokerConfig: BrokerConfig,
   exchange: string,
   blockLabel: string,
-): Promise<number> {
+  options: { getQuoteFn?: QuoteFetcher; quoteGapMs?: number } = {},
+): Promise<DistanceSpanBlockResult> {
   const MLOG = "[DISTANCE-SPAN]";
   const mappedEx = EL.mapExchange(exchange);
+  const quoteFn = options.getQuoteFn ?? EL.getQuote.bind(EL);
+  const quoteGapMs = options.quoteGapMs ?? 50;
   const ceSells: LegR[] = [], ceBuys: LegR[] = [], peSells: LegR[] = [], peBuys: LegR[] = [];
 
   for (const leg of legs) {
-    const legType = (leg.type || "").toUpperCase();
-    if (legType !== "CE" && legType !== "PE") continue; // FUT not supported by Distance-SPAN
-    const legAction     = (leg.action || "SELL").toUpperCase();
-    const effectiveLots = (leg.lots || 1) * lotMultiplier;
+    const legType = String(leg?.type || "").trim().toUpperCase();
+    if (legType !== "CE" && legType !== "PE") {
+      return { ok: false, reason: `${blockLabel}: unsupported leg type "${leg?.type ?? ""}" (only CE and PE are supported)` };
+    }
+    const legAction = String(leg?.action || "SELL").trim().toUpperCase();
+    if (legAction !== "BUY" && legAction !== "SELL") {
+      return { ok: false, reason: `${blockLabel}: unsupported leg action "${leg?.action ?? ""}"` };
+    }
+    const rawLots = Number(leg?.lots ?? 1);
+    if (!Number.isFinite(rawLots) || rawLots <= 0) {
+      return { ok: false, reason: `${blockLabel}: invalid lot count "${leg?.lots}" for ${legType}` };
+    }
+    const effectiveLots = rawLots * lotMultiplier;
     const spec          = parseStrikeSpec(leg.strike || "ATM");
     const resolvedStrike = getOTMStrike(atmStrike, spec, strikeInterval, legType as "CE" | "PE");
 
-    // Premium: live LTP (50ms gap) → CSV priceMap → DEFAULT 150
-    let premium = 150;
+    const contractKey = `${resolvedStrike}_${legType}`;
+    const token = tokenMap.get(contractKey);
+    const tradingSymbol = symbolMap.get(contractKey) || `${resolvedStrike}_${legType}`;
+    if (!token) {
+      return { ok: false, reason: `${blockLabel}: Scrip Master contract not found for ${resolvedStrike} ${legType}` };
+    }
+
+    // Premium: CSV priceMap → live LTP override (50ms gap) → fail explicitly (never default to ₹150)
+    let premium: number | null = null;
     const csvEntry = priceMap.get(resolvedStrike);
     if (csvEntry) {
       const csvP = legType === "CE" ? csvEntry.CE : csvEntry.PE;
-      if (csvP !== undefined && csvP > 0) premium = csvP;
+      if (csvP !== undefined && Number.isFinite(csvP) && csvP > 0) premium = csvP;
     }
     if (brokerConfig.isConnected && brokerConfig.accessToken) {
-      const token = tokenMap.get(`${resolvedStrike}_${legType}`);
-      if (token) {
-        try {
-          await new Promise(r => setTimeout(r, 50));
-          const qRes = await EL.getQuote(brokerConfig, mappedEx, token);
-          if (qRes.success && qRes.ltp && qRes.ltp > 0 && qRes.ltp < strikeInterval * 200) {
-            premium = qRes.ltp;
-          }
-        } catch { /* non-fatal — use CSV/DEFAULT */ }
-      }
+      try {
+        if (quoteGapMs > 0) await new Promise(r => setTimeout(r, quoteGapMs));
+        const qRes = await quoteFn(brokerConfig, mappedEx, token);
+        if (qRes.success && qRes.ltp !== undefined && Number.isFinite(qRes.ltp) && qRes.ltp > 0 && qRes.ltp < strikeInterval * 200) {
+          premium = qRes.ltp;
+        }
+      } catch { /* non-fatal — keep validated CSV price if present */ }
+    }
+
+    if (premium === null || !Number.isFinite(premium) || premium <= 0) {
+      return { ok: false, reason: `${blockLabel}: missing or invalid premium for ${tradingSymbol} (token=${token})` };
     }
 
     const resolved: LegR = { strike: resolvedStrike, effectiveLots, premium };
@@ -538,16 +594,34 @@ async function cmDistanceSpanBlock(
 
   console.log(`${MLOG} ${blockLabel} CE(risk=₹${ce.riskMargin.toFixed(2)} prem=₹${ce.buyPremium.toFixed(2)}) PE(risk=₹${pe.riskMargin.toFixed(2)} prem=₹${pe.buyPremium.toFixed(2)})`);
   console.log(`${MLOG} ${blockLabel} NETTED → maxRisk=₹${maxRisk.toFixed(2)} + totalPrem=₹${totalPremium.toFixed(2)} = ₹${blockTotal.toFixed(2)}`);
-  return blockTotal;
+  return { ok: true, margin: blockTotal };
+}
+
+export interface CalculatePlanMarginsOptions {
+  skipPrimaryGuard?: boolean;
+  csvTextByExchange?: Record<string, string>;
+  getQuoteFn?: QuoteFetcher;
+  quoteGapMs?: number;
+  now?: number;
+  targetExpiryOverride?: string;
 }
 
 // ─── calculatePlanMargins ────────────────────────────────────────────────────
 export async function calculatePlanMargins(
   storage: IStorage,
   brokerConfig: BrokerConfig,
-  { skipPrimaryGuard = false }: { skipPrimaryGuard?: boolean } = {},
+  {
+    skipPrimaryGuard = false,
+    csvTextByExchange,
+    getQuoteFn,
+    quoteGapMs,
+    now,
+    targetExpiryOverride,
+  }: CalculatePlanMarginsOptions = {},
 ): Promise<void> {
   const MLOG = "[MARGIN-CALC]";
+  const currentMs = now ?? Date.now();
+  const todayIST = new Date(currentMs + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
   try {
     // Primary-only guard — prevents runScripMasterSyncPhaseB and other multi-broker
     // paths from triggering a full recalc for every broker in parallel.
@@ -610,16 +684,14 @@ export async function calculatePlanMargins(
         const expiryMultiplier = (isNaN(expMultParsed) || expMultParsed <  1) ? 1.25  : expMultParsed;
         console.log(`${MLOG} Plan "${plan.name}" — rates: span=${(baseSpanRate * 100).toFixed(1)}% exp=${(exposureRate * 100).toFixed(1)}% expMult=${expiryMultiplier} [index_margin_settings]`);
 
-        // Still read token from instrument_configs for live EL.getQuote call
-        const instrumentConfig = await storage.getInstrumentConfig(ticker, exchange);
-
         // 3. Resolve target expiry (respects expiryWeekOffset)
         const timeLogic        = tradeParams.timeLogic as { expiryType?: string; expiryWeekOffset?: number; weeklyEndDay?: string } | undefined;
         const expiryType       = timeLogic?.expiryType || "weekly";
         const weekOffset       = timeLogic?.expiryWeekOffset || 0;
         const weeklyEndDay     = timeLogic?.weeklyEndDay;
         const targetDate       = getTargetExpiry(expiryDay, expiryType, weekOffset);
-        const targetExpiryDate = `${targetDate.getFullYear()}-${String(targetDate.getMonth() + 1).padStart(2, "0")}-${String(targetDate.getDate()).padStart(2, "0")}`;
+        const targetExpiryDate = targetExpiryOverride
+          ?? `${targetDate.getFullYear()}-${String(targetDate.getMonth() + 1).padStart(2, "0")}-${String(targetDate.getDate()).padStart(2, "0")}`;
         console.log(`${MLOG} Plan "${plan.name}" — expiry: ${expiryDay} ${expiryType} offset=${weekOffset} → ${targetExpiryDate}`);
 
         // 4. Expiry-day multiplier applied once before calling the block (SEBI ELM)
@@ -633,45 +705,80 @@ export async function calculatePlanMargins(
         if (!exitDayMatchesExpiry) {
           console.log(`${MLOG} Plan "${plan.name}" — weeklyEndDay (${weeklyEndDay}) ≠ expiryDay (${expiryDay}), skipping expiry multiplier`);
         }
-        const isExpiry          = exitDayMatchesExpiry && cmIsExpiryDay(targetExpiryDate);
+        const isExpiry          = exitDayMatchesExpiry && (todayIST === targetExpiryDate);
         const effectiveSpanRate = baseSpanRate * (isExpiry ? expiryMultiplier : 1);
         if (isExpiry) console.log(`${MLOG} Plan "${plan.name}" — EXPIRY DAY: spanRate ×${expiryMultiplier} → ${(effectiveSpanRate * 100).toFixed(2)}%`);
 
-        // 5. Build token map + price map from CSV (fully autonomous)
-        const csvResult = cmBuildTokenAndPriceMap(ticker, exchange, targetExpiryDate, strikeInterval);
+        // 5. Build token map + symbol map + price map from Scrip Master CSV
+        const csvText = csvTextByExchange?.[exchange.toUpperCase()] ?? csvTextByExchange?.[exchange.toLowerCase()];
+        const csvResult = cmBuildTokenAndPriceMap(ticker, exchange, targetExpiryDate, strikeInterval, { csvText, todayIST });
         if (!csvResult) {
-          console.warn(`${MLOG} Plan "${plan.name}" — CSV data unavailable for ${targetExpiryDate}; skipping`);
+          console.warn(`${MLOG} Plan "${plan.name}" — Scrip Master CSV data unavailable for ${ticker} ${targetExpiryDate}; skipping DB update`);
           continue;
         }
-        const { atmStrike, tokenMap, priceMap } = csvResult;
-        console.log(`${MLOG} Plan "${plan.name}" — ATM=${atmStrike} (CSV parity, ${ticker} ${targetExpiryDate})`);
+        const { parityAtmStrike, tokenMap, symbolMap, priceMap } = csvResult;
 
-        // 6. Combine legs: UT = uptrendLegs+neutralLegs, DT = downtrendLegs+neutralLegs
+        // 6. Resolve ATM: prefer fresh SFeed index spot; otherwise use explicit Scrip Master parity fallback
+        subscribeNativeIndex(ticker, brokerConfig.id);
+        const sfeedDiag = getSFeedIndexSpotDiagnostics(ticker, { brokerConfigId: brokerConfig.id, now: currentMs });
+        let resolvedAtmStrike: number;
+        if (sfeedDiag.status === "fresh" && sfeedDiag.spot) {
+          resolvedAtmStrike = getATMStrike(sfeedDiag.spot.value, strikeInterval);
+          console.log(
+            `${MLOG} Plan "${plan.name}" — ATM=${resolvedAtmStrike} [source=SFeed index_value=${sfeedDiag.spot.value} age=${sfeedDiag.spot.ageMs}ms, ${ticker} ${targetExpiryDate}]`,
+          );
+        } else if (parityAtmStrike !== null) {
+          resolvedAtmStrike = parityAtmStrike;
+          const reasonDetail = sfeedDiag.status === "stale" && sfeedDiag.ageMs !== null
+            ? `stale (${Math.round(sfeedDiag.ageMs / 1000)}s old)`
+            : sfeedDiag.status;
+          console.log(
+            `${MLOG} Plan "${plan.name}" — ATM=${resolvedAtmStrike} [source=ScripMaster parity fallback; SFeed ${reasonDetail}, ${ticker} ${targetExpiryDate}]`,
+          );
+        } else {
+          console.warn(
+            `${MLOG} Plan "${plan.name}" — cannot resolve ATM (SFeed ${sfeedDiag.status} and no Scrip Master parity strike for ${ticker} ${targetExpiryDate}); skipping DB update`,
+          );
+          continue;
+        }
+
+        // 7. Combine legs: UT = uptrendLegs+neutralLegs, DT = downtrendLegs+neutralLegs
         const utLegs = [...cmSelectLegs(tradeParams, "uptrendLegs"),   ...cmSelectLegs(tradeParams, "neutralLegs")];
         const dtLegs = [...cmSelectLegs(tradeParams, "downtrendLegs"), ...cmSelectLegs(tradeParams, "neutralLegs")];
-
-        // 7. Optional live ATM refinement via EL.getQuote on instrument token
-        let liveAtmStrike = atmStrike;
-        if (brokerConfig.isConnected && brokerConfig.accessToken && instrumentConfig.token) {
-          try {
-            const quoteRes = await EL.getQuote(brokerConfig, EL.mapExchange(exchange), instrumentConfig.token);
-            if (quoteRes.success && quoteRes.ltp && quoteRes.ltp > strikeInterval * 200) {
-              liveAtmStrike = getATMStrike(quoteRes.ltp, strikeInterval);
-              console.log(`${MLOG} Plan "${plan.name}" — LTP=${quoteRes.ltp} → live ATM=${liveAtmStrike}`);
-            }
-          } catch { /* non-fatal — keep CSV parity ATM */ }
+        if (utLegs.length === 0 && dtLegs.length === 0) {
+          console.warn(`${MLOG} Plan "${plan.name}" — no option legs configured; skipping DB update`);
+          continue;
         }
 
         // 8. Distance-SPAN engine (UT then DT, sequential to respect 50ms/call API rate)
-        const utMargin = await cmDistanceSpanBlock(utLegs, liveAtmStrike, strikeInterval, tokenMap, priceMap, effectiveSpanRate, exposureRate, lotSize, lotMultiplier, brokerConfig, exchange, "UT");
-        const dtMargin = await cmDistanceSpanBlock(dtLegs, liveAtmStrike, strikeInterval, tokenMap, priceMap, effectiveSpanRate, exposureRate, lotSize, lotMultiplier, brokerConfig, exchange, "DT");
-        const totalMargin = Math.max(utMargin, dtMargin);
-        console.log(`${MLOG} Plan "${plan.name}" [DISTANCE-SPAN] UT=₹${utMargin.toFixed(2)} DT=₹${dtMargin.toFixed(2)} → estimatedMargin=₹${totalMargin.toFixed(2)}`);
+        const utResult: DistanceSpanBlockResult = utLegs.length > 0
+          ? await cmDistanceSpanBlock(utLegs, resolvedAtmStrike, strikeInterval, tokenMap, symbolMap, priceMap, effectiveSpanRate, exposureRate, lotSize, lotMultiplier, brokerConfig, exchange, "UT", { getQuoteFn, quoteGapMs })
+          : { ok: true, margin: 0 };
+        if (!utResult.ok) {
+          console.warn(`${MLOG} Plan "${plan.name}" — invalid margin inputs (${utResult.reason}); skipping DB update`);
+          continue;
+        }
 
-        // 9. Persist — isExpiryMargin records whether this margin includes the SEBI ELM expiry multiplier
+        const dtResult: DistanceSpanBlockResult = dtLegs.length > 0
+          ? await cmDistanceSpanBlock(dtLegs, resolvedAtmStrike, strikeInterval, tokenMap, symbolMap, priceMap, effectiveSpanRate, exposureRate, lotSize, lotMultiplier, brokerConfig, exchange, "DT", { getQuoteFn, quoteGapMs })
+          : { ok: true, margin: 0 };
+        if (!dtResult.ok) {
+          console.warn(`${MLOG} Plan "${plan.name}" — invalid margin inputs (${dtResult.reason}); skipping DB update`);
+          continue;
+        }
+
+        const totalMargin = Math.max(utResult.margin, dtResult.margin);
+        if (!Number.isFinite(totalMargin) || totalMargin <= 0) {
+          console.warn(`${MLOG} Plan "${plan.name}" — computed non-positive margin (${totalMargin}); skipping DB update`);
+          continue;
+        }
+
+        console.log(`${MLOG} Plan "${plan.name}" [DISTANCE-SPAN] UT=₹${utResult.margin.toFixed(2)} DT=₹${dtResult.margin.toFixed(2)} → estimatedMargin=₹${totalMargin.toFixed(2)}`);
+
+        // 9. Persist — only after a valid calculation; isExpiryMargin records SEBI ELM uplift
         await storage.updateStrategyPlan(plan.id, {
           estimatedMargin: String(totalMargin.toFixed(2)),
-          marginCalculatedAt: new Date().toISOString(),
+          marginCalculatedAt: new Date(currentMs).toISOString(),
           isExpiryMargin: isExpiry,
         });
 

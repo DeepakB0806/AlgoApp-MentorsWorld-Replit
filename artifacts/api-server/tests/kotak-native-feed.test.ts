@@ -3,12 +3,21 @@ import assert from "node:assert/strict";
 import {
   buildNativeFeedSubscriptionFrame,
   buildNativeFeedAuthFrame,
+  buildNativeIndexSnapshotFrame,
+  buildNativeIndexSubscriptionFrame,
   clearSFeedConnectionTimers,
   clearSFeedHeartbeatTimers,
+  clearSFeedIndexSpots,
   decodeNativeBatch,
+  decodeNativeIndexBatch,
+  getFreshSFeedIndexSpot,
   getNativeFeedStatus,
   getSFeedHeartbeatStatus,
+  getSFeedIndexSpotDiagnostics,
   requestNativeFeedReconnect,
+  resolveConfiguredIndexTicker,
+  resolveKotakIndexFeedSpec,
+  setSFeedIndexSpotForTesting,
 } from "../src/kotak-native-feed";
 
 test("native feed auth uses the session ID rather than the REST access token", () => {
@@ -192,4 +201,96 @@ test("decodes adjacent packets in one native batch frame", () => {
     ["nse_cm|222", "SECOND"],
   ]));
   assert.deepEqual(result.map((tick) => tick.symbol), ["FIRST", "SECOND"]);
+});
+
+function buildIndexPacket(options: {
+  exchangeId: number;
+  token: number;
+  rawValue: number;
+  name: string;
+}): Buffer {
+  const packet = Buffer.alloc(87);
+  packet.writeUInt16LE(87, 0);
+  packet.writeUInt16LE(7207, 2);
+  packet.writeInt8(options.exchangeId, 4);
+  packet.writeUInt8(0, 5);
+  packet.writeUInt32LE(options.token, 9);
+  packet.writeInt32LE(options.rawValue, 29);
+  packet.write(options.name.slice(0, 21), 66, "utf8");
+  return packet;
+}
+
+test("index subscription and snapshot frames follow Kotak's verified subscribeIndices wire format", () => {
+  assert.deepEqual(buildNativeIndexSubscriptionFrame("nse_cm", "Nifty 50"), {
+    event: "subscribeIndices",
+    inputtoken: "nse_cm|Nifty 50",
+    ack_symbol: true,
+    auction: false,
+  });
+  assert.deepEqual(buildNativeIndexSnapshotFrame("bse_cm", "SENSEX"), {
+    event: "snapshotIndices",
+    inputtoken: "bse_cm|SENSEX",
+    ack_symbol: true,
+    auction: false,
+  });
+});
+
+test("decodes 7207 index packets with exchange dividers and routes all 6 configured indices strictly", () => {
+  const dividers = new Map([
+    ["nse_cm", 100],
+    ["bse_cm", 100],
+  ]);
+  const packets = Buffer.concat([
+    buildIndexPacket({ exchangeId: 1, token: 26000, rawValue: 2601255, name: "Nifty 50" }),
+    buildIndexPacket({ exchangeId: 1, token: 26009, rawValue: 5342500, name: "Nifty Bank" }),
+    buildIndexPacket({ exchangeId: 1, token: 26037, rawValue: 2451025, name: "Nifty Fin Service" }),
+    buildIndexPacket({ exchangeId: 1, token: 26074, rawValue: 1284550, name: "NIFTY MID SELECT" }),
+    buildIndexPacket({ exchangeId: 5, token: 1, rawValue: 8145075, name: "SENSEX" }),
+    buildIndexPacket({ exchangeId: 5, token: 12, rawValue: 6123000, name: "BANKEX" }),
+    // Unrelated or mismatched packets must never route to NIFTY or any other index:
+    buildIndexPacket({ exchangeId: 1, token: 26013, rawValue: 7123400, name: "Nifty Next 50" }),
+    buildIndexPacket({ exchangeId: 1, token: 26018, rawValue: 95000, name: "Nifty Realty" }),
+    buildIndexPacket({ exchangeId: 5, token: 99999, rawValue: 9999900, name: "Nifty 50" }),
+  ]);
+
+  const decoded = decodeNativeIndexBatch(packets, dividers);
+  assert.deepEqual(
+    decoded.map((t) => [t.ticker, t.exchange, t.value]),
+    [
+      ["NIFTY", "nse_cm", 26012.55],
+      ["BANKNIFTY", "nse_cm", 53425],
+      ["FINNIFTY", "nse_cm", 24510.25],
+      ["MIDCPNIFTY", "nse_cm", 12845.5],
+      ["SENSEX", "bse_cm", 81450.75],
+      ["BANKEX", "bse_cm", 61230],
+    ],
+  );
+  assert.equal(resolveConfiguredIndexTicker("nse_cm", "Nifty Next 50"), null);
+  assert.equal(resolveKotakIndexFeedSpec("NIFTYNXT50"), null);
+});
+
+test("ignores truncated or non-positive 7207 index packets", () => {
+  const valid = buildIndexPacket({ exchangeId: 1, token: 26000, rawValue: 2600000, name: "Nifty 50" });
+  const truncated = valid.subarray(0, 50);
+  const nonPositive = buildIndexPacket({ exchangeId: 1, token: 26000, rawValue: 0, name: "Nifty 50" });
+  assert.deepEqual(decodeNativeIndexBatch(truncated, new Map([["nse_cm", 100]])), []);
+  assert.deepEqual(decodeNativeIndexBatch(nonPositive, new Map([["nse_cm", 100]])), []);
+});
+
+test("SFeed index spot freshness check separates fresh, stale, and absent ticks", () => {
+  clearSFeedIndexSpots();
+  const baseNow = 1_700_000_000_000;
+  assert.equal(getSFeedIndexSpotDiagnostics("NIFTY", { brokerConfigId: "bc-1", now: baseNow }).status, "absent");
+  assert.equal(getFreshSFeedIndexSpot("NIFTY", { brokerConfigId: "bc-1", now: baseNow }), null);
+
+  setSFeedIndexSpotForTesting("NIFTY", 26012.5, { brokerConfigId: "bc-1", receivedAt: baseNow - 5_000 });
+  const fresh = getSFeedIndexSpotDiagnostics("NIFTY", { brokerConfigId: "bc-1", now: baseNow, maxAgeMs: 60_000 });
+  assert.equal(fresh.status, "fresh");
+  assert.equal(fresh.spot?.value, 26012.5);
+  assert.equal(fresh.ageMs, 5_000);
+
+  const stale = getSFeedIndexSpotDiagnostics("NIFTY", { brokerConfigId: "bc-1", now: baseNow + 70_000, maxAgeMs: 60_000 });
+  assert.equal(stale.status, "stale");
+  assert.equal(stale.spot, null);
+  clearSFeedIndexSpots();
 });

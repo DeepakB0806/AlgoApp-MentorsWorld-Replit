@@ -638,11 +638,13 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
 
       if (result.success && updated) {
         hsiRefreshConfig(updated);
-        const plans = await storage.getStrategyPlansByConfig(updated.id);
-        configureNativeFeed(updated, plans
-          .filter((plan) => plan.deploymentStatus === "active" || plan.deploymentStatus === "deployed")
+        const plans = updated.isPrimary
+          ? await storage.getStrategyPlans()
+          : await storage.getStrategyPlansByConfig(updated.id);
+        configureNativeFeed(updated, Array.from(new Set(plans
+          .filter((plan) => plan.deploymentStatus === "active" || plan.deploymentStatus === "deployed" || plan.deploymentStatus === "paused")
           .map((plan) => plan.ticker)
-          .filter((ticker): ticker is string => !!ticker));
+          .filter((ticker): ticker is string => !!ticker))));
         console.log(`[WS] Refreshed native market feed and HSI config after successful login (${updated.brokerName})`);
       } else {
         stopNativeFeed(req.params.id);

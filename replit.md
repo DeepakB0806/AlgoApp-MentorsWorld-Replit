@@ -1137,3 +1137,24 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 2. Authenticated browser checks were skipped because no disposable signed-in browser state was available. The public preview loaded, but the signed-in User Management screen was not visually verified.
 3. API-wide typecheck still reports existing TS7030 return-path diagnostics in unrelated handlers; the changed account handlers produced no new type errors.
 4. Review the Publish schema diff before any Production rollout. Do not publish, prune Production history, or enable Production pruning without separate approval.
+
+### [MILESTONE] Use Kotak SFeed index spot for margin ATM — verified 2026-12-16
+
+**Task:** #391 — Use SFeed for Margin ATM
+
+**What changed:** Wired Kotak's native SFeed WebSocket to subscribe to supported configured indices via `subscribeIndices` (`ack_symbol: true`, `auction: false`), decode binary message code `7207` index packets with exchange dividers into a transient freshness-checked spot cache, and drive margin ATM calculation from fresh SFeed spot while retaining Scrip Master for option contracts and premiums. Fixed overlapping ticker prefix matching (`NIFTY` vs `NIFTYNXT50`), removed the silent `₹150` premium default and silent `FUT` skip, and gated DB margin writes on valid calculations only.
+
+**Key files:**
+- `artifacts/api-server/src/kotak-native-feed.ts` — added `SUPPORTED_KOTAK_INDICES`, `buildNativeIndexSubscriptionFrame`/`buildNativeIndexSnapshotFrame` (with `auction: false`), `decodeNativeIndexBatch` (message `7207`), deduplicated per-profile index subscriptions sharing the 3,000-token cap, and transient freshness-checked spot cache (`getFreshSFeedIndexSpot`/`getSFeedIndexSpotDiagnostics`).
+- `artifacts/api-server/src/cm-kotak-neo-v3.ts` — updated `calculatePlanMargins`, `cmBuildTokenAndPriceMap`, and `cmDistanceSpanBlock` to prefer fresh SFeed index spot for ATM, log SFeed vs Scrip Master parity fallback explicitly, remove the `instrument_configs.token` ATM overwrite and `₹150` default, reject unsupported leg types and missing contracts/premiums, and update `estimated_margin`/`margin_calculated_at`/`is_expiry_margin` only after valid calculations.
+- `artifacts/api-server/src/smc-kotak-neo-v3.ts` — added `matchAllowedTicker` and exported `parseScripMasterCSV` so overlapping tickers like `NIFTYNXT50` never match `NIFTY`.
+- `artifacts/api-server/src/routes/broker-routes.ts` — included paused and primary-broker index tickers in post-login `configureNativeFeed`.
+- `artifacts/api-server/tests/kotak-native-feed.test.ts`, `artifacts/api-server/tests/margin-sfeed-atm.test.ts`, and `artifacts/api-server/package.json` — added deterministic unit tests covering all 6 indices, wire frames, `7207` decoding, freshness, overlapping tickers, spreads/expiry uplift, invalid inputs, and no-margin-estimate behavior; wired into `test:kotak` and `test:regression-gates`.
+
+**How it works:** On startup and post-login, each connected Kotak SFeed profile subscribes once per required supported index using `{"event":"subscribeIndices","inputtoken":"<exchange>|<indexName>","ack_symbol":true,"auction":false}` and replays those subscriptions after `1117` auth confirmation on reconnect. Incoming `7207` packets are decoded using the auth-provided exchange divider and matched strictly by `(exchange, name)`. During `calculatePlanMargins`, a fresh SFeed spot (≤60s old) computes ATM with `index_margin_settings.strike_interval`; otherwise the calculator logs and uses the Scrip Master put-call parity fallback. Option contracts and premiums still come from Scrip Master (with optional REST LTP override) and must validate before any DB write.
+
+**Diagnostic — if this breaks, check:**
+1. On startup/login, API server logs must show `Kotak SFeed subscription acknowledgement received` with `confirmedSubscriptions >= 1` for active index plans.
+2. Margin logs must explicitly report `[source=SFeed index_value=... age=...ms]` when SFeed is fresh, or `[source=ScripMaster parity fallback; SFeed absent|stale]` when falling back.
+3. Invalid legs or missing contracts/premiums must log `invalid margin inputs (...); skipping DB update` and leave `strategy_plans.estimated_margin` untouched.
+4. Run `pnpm --filter @workspace/api-server run test:kotak` and `pnpm run test:regression-gates` to verify all 61 Kotak/SFeed/margin checks pass without placing broker orders.
