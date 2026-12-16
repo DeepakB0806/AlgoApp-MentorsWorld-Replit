@@ -136,6 +136,9 @@ app.get("/api/health", (_req, res) => {
     if (keySettings.invalidKeys.length > 0) {
       log(`[STARTUP] Could not decrypt Key Setting(s): ${keySettings.invalidKeys.join(", ")}`);
     }
+    if (keySettings.missingKeys.length > 0) {
+      log(`[STARTUP] Key Setting(s) missing from database: ${keySettings.missingKeys.join(", ")}`);
+    }
   } catch (err) {
     log(`[STARTUP] Key Settings load warning: ${err instanceof Error ? err.name : "UnknownError"}`);
   }

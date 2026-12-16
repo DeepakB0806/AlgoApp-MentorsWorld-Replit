@@ -3,6 +3,7 @@ import { after, before, test } from "node:test";
 import type { Express } from "express";
 import { registerAdminRoutes } from "../src/routes/admin-routes";
 import {
+  APP_MANAGED_KEY_NAMES,
   appManagedKeySettingName,
   decryptAppManagedKey,
   encryptAppManagedKey,
@@ -12,28 +13,39 @@ import {
 } from "../src/key-settings";
 
 const originalSessionSecret = process.env.SESSION_SECRET;
-const originalRelaySecret = process.env.RELAY_SECRET_KEY;
-const originalMailjetApiKey = process.env.MAILJET_API_KEY;
+const originalKeyValues = Object.fromEntries(
+  APP_MANAGED_KEY_NAMES.map((keyName) => [keyName, process.env[keyName]]),
+);
 
 before(() => {
   process.env.SESSION_SECRET = "test-session-secret-for-key-settings-encryption";
-  delete process.env.RELAY_SECRET_KEY;
-  delete process.env.MAILJET_API_KEY;
+  for (const keyName of APP_MANAGED_KEY_NAMES) delete process.env[keyName];
 });
 
 after(() => {
   if (originalSessionSecret === undefined) delete process.env.SESSION_SECRET;
   else process.env.SESSION_SECRET = originalSessionSecret;
-  if (originalRelaySecret === undefined) delete process.env.RELAY_SECRET_KEY;
-  else process.env.RELAY_SECRET_KEY = originalRelaySecret;
-  if (originalMailjetApiKey === undefined) delete process.env.MAILJET_API_KEY;
-  else process.env.MAILJET_API_KEY = originalMailjetApiKey;
+  for (const keyName of APP_MANAGED_KEY_NAMES) {
+    const originalValue = originalKeyValues[keyName];
+    if (originalValue === undefined) delete process.env[keyName];
+    else process.env[keyName] = originalValue;
+  }
 });
 
 function makeStorage(initial: Record<string, string> = {}) {
   const values = new Map(Object.entries(initial));
   const calls = { reads: 0, writes: [] as Array<{ key: string; value: string }> };
   const storage = {
+    async getKeySetting(keyName: string) {
+      calls.reads += 1;
+      const encryptedValue = values.get(keyName);
+      return encryptedValue === undefined ? undefined : { keyName, encryptedValue };
+    },
+    async setKeySetting(keyName: string, encryptedValue: string) {
+      calls.writes.push({ key: keyName, value: encryptedValue });
+      values.set(keyName, encryptedValue);
+      return { keyName, encryptedValue };
+    },
     async getSetting(key: string) {
       calls.reads += 1;
       const value = values.get(key);
@@ -89,19 +101,56 @@ test("Key Settings encrypt and decrypt values without embedding plaintext", () =
 test("saved Key Settings load into server environment only after decrypting", async () => {
   const name: AppManagedKeyName = "RELAY_SECRET_KEY";
   const encrypted = encryptAppManagedKey(name, "relay-value-for-test");
-  const { storage } = makeStorage({ [appManagedKeySettingName(name)]: encrypted });
+  process.env.RELAY_SECRET_KEY = "must-not-be-used-from-project-secrets";
+  const { storage } = makeStorage({ [name]: encrypted });
 
   const result = await loadAppManagedKeysIntoEnvironment(storage as any);
 
-  assert.deepEqual(result, { loadedKeys: [name], invalidKeys: [] });
+  assert.deepEqual(result, {
+    loadedKeys: [name],
+    invalidKeys: [],
+    missingKeys: APP_MANAGED_KEY_NAMES.filter((keyName) => keyName !== name),
+  });
   assert.equal(process.env.RELAY_SECRET_KEY, "relay-value-for-test");
+});
+
+test("same-named project environment values are ignored when database rows are missing", async () => {
+  for (const keyName of APP_MANAGED_KEY_NAMES) {
+    process.env[keyName] = `must-not-be-used-${keyName}`;
+  }
+  const { storage } = makeStorage();
+
+  const statuses = await getAppManagedKeyStatuses(storage as any);
+  const result = await loadAppManagedKeysIntoEnvironment(storage as any);
+
+  for (const keyName of APP_MANAGED_KEY_NAMES) {
+    assert.deepEqual(statuses[keyName], { configured: false, source: "missing" });
+    assert.equal(process.env[keyName], undefined);
+  }
+  assert.deepEqual(result, { loadedKeys: [], invalidKeys: [], missingKeys: [...APP_MANAGED_KEY_NAMES] });
+});
+
+test("database read failures still clear all same-named project environment values", async () => {
+  for (const keyName of APP_MANAGED_KEY_NAMES) {
+    process.env[keyName] = `must-not-be-used-${keyName}`;
+  }
+  const storage = {
+    async getKeySetting() {
+      throw new Error("database unavailable");
+    },
+  };
+
+  await assert.rejects(loadAppManagedKeysIntoEnvironment(storage as any), /database unavailable/);
+  for (const keyName of APP_MANAGED_KEY_NAMES) {
+    assert.equal(process.env[keyName], undefined);
+  }
 });
 
 test("Key Settings status contains configuration metadata but never values", async () => {
   const name: AppManagedKeyName = "MAILJET_API_KEY";
   const secret = "mailjet-value-not-returned";
   const { storage } = makeStorage({
-    [appManagedKeySettingName(name)]: encryptAppManagedKey(name, secret),
+    [name]: encryptAppManagedKey(name, secret),
   });
 
   const statuses = await getAppManagedKeyStatuses(storage as any);
@@ -146,7 +195,7 @@ test("Key Settings endpoints require Super Admin and save ciphertext only", asyn
     saveResponse,
   );
 
-  const stored = values.get(appManagedKeySettingName("MAILJET_SECRET_KEY"));
+  const stored = values.get("MAILJET_SECRET_KEY");
   assert.equal(saveResponse.statusCode, 200);
   assert.ok(stored);
   assert.notEqual(stored, submittedSecret);

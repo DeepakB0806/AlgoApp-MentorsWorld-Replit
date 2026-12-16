@@ -2,7 +2,7 @@ import { randomUUID, randomBytes } from "crypto";
 import { eq, desc, and, or, inArray, lt, ne, sql, isNotNull, isNull, gt } from "drizzle-orm";
 import { db } from "./db";
 import { 
-  strategies, webhooks, webhookLogs, webhookStatusLogs, webhookData, appSettings, brokerConfigs, webhookRegistry,
+  strategies, webhooks, webhookLogs, webhookStatusLogs, webhookData, appSettings, keySettings, brokerConfigs, webhookRegistry,
   brokerTestLogs, brokerSessionLogs, strategyConfigs, strategyPlans, strategyTrades, strategyDailyPnl,
   broker_field_mappings, universal_fields, instrumentConfigs, broker_exchange_maps, processFlowLogs, errorRouting, brokerErrorEvents,
   exchangeSettings, indexExpirySettings, indexMarginSettings, marketHolidays, brokerCapitalSnapshots, dailyStrategyFit,
@@ -13,6 +13,7 @@ import {
   type WebhookStatusLog, type InsertWebhookStatusLog,
   type WebhookData, type InsertWebhookData,
   type AppSetting, type InsertAppSetting,
+  type KeySetting,
   type BrokerConfig, type InsertBrokerConfig, type BrokerExchangeMap,
   type WebhookRegistry, type InsertWebhookRegistry,
   type BrokerTestLog, type InsertBrokerTestLog,
@@ -104,6 +105,10 @@ export interface IStorage {
   // App Settings - persisted in database
   getSetting(key: string): Promise<AppSetting | undefined>;
   setSetting(key: string, value: string): Promise<AppSetting>;
+
+  // Key Settings - encrypted, dedicated database table
+  getKeySetting(keyName: string): Promise<KeySetting | undefined>;
+  setKeySetting(keyName: string, encryptedValue: string): Promise<KeySetting>;
 
   // Broker Configs - persisted in database
   getBrokerConfigs(includeArchived?: boolean): Promise<BrokerConfig[]>;
@@ -723,6 +728,23 @@ export class DatabaseStorage implements IStorage {
       }).returning();
       return setting;
     }
+  }
+
+  async getKeySetting(keyName: string): Promise<KeySetting | undefined> {
+    const [setting] = await db.select().from(keySettings).where(eq(keySettings.keyName, keyName));
+    return setting || undefined;
+  }
+
+  async setKeySetting(keyName: string, encryptedValue: string): Promise<KeySetting> {
+    const now = new Date();
+    const [setting] = await db.insert(keySettings)
+      .values({ keyName, encryptedValue, createdAt: now, updatedAt: now })
+      .onConflictDoUpdate({
+        target: keySettings.keyName,
+        set: { encryptedValue, updatedAt: now },
+      })
+      .returning();
+    return setting;
   }
 
   // Broker Configs - PERSISTENT in PostgreSQL database

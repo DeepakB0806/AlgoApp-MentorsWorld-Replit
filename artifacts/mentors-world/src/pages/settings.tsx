@@ -75,7 +75,7 @@ type AppKeySettingName = (typeof APP_KEY_SETTINGS)[number]["name"];
 type AppKeySettingFormValues = Record<AppKeySettingName, string>;
 type AppKeySettingStatus = {
   configured: boolean;
-  source: "key_settings" | "project_secrets" | "missing" | "invalid";
+  source: "key_settings" | "missing" | "invalid";
 };
 type AppKeySettingsResponse = {
   settings: Record<AppKeySettingName, AppKeySettingStatus>;
@@ -165,12 +165,10 @@ function KeySettings() {
               {APP_KEY_SETTINGS.map((setting) => {
                 const status = data?.settings?.[setting.name];
                 const statusLabel = status?.source === "key_settings"
-                  ? "Saved in Key Settings"
-                  : status?.source === "project_secrets"
-                    ? "Using Replit Secrets"
-                    : status?.source === "invalid"
-                      ? "Saved value could not be decrypted"
-                      : "Not configured";
+                  ? "Saved in database"
+                  : status?.source === "invalid"
+                    ? "Saved value could not be decrypted"
+                    : "Not configured";
                 const statusVariant = status?.source === "invalid" || status?.source === "missing"
                   ? "destructive"
                   : "secondary";
@@ -205,8 +203,8 @@ function KeySettings() {
                 );
               })}
               <div className="rounded-md border border-border/50 bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
-                Saved settings take effect after the API Server restarts. App-managed values take precedence over
-                same-named Replit Secrets; existing Replit Secrets remain as fallback when no saved value exists.
+                Saved settings take effect after the API Server restarts. These values are read only from the
+                project's Key Settings database table; same-named Replit Secrets are ignored.
                 Development and Production use separate databases, so enter live values from the published app.
                 Keep the existing SESSION_SECRET in Replit Secrets; it encrypts these saved values.
               </div>
@@ -278,7 +276,7 @@ function MailApiSettings() {
           Mail API Settings (Mailjet)
         </CardTitle>
         <CardDescription>
-          Configure Mailjet API credentials for sending emails. Credentials can come from Replit Secrets or the encrypted Key Settings panel.
+          Configure Mailjet API credentials for sending emails. Credentials are loaded from the encrypted Key Settings database table.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-6">
@@ -320,7 +318,7 @@ function MailApiSettings() {
                   <Input
                     type={showApiKey ? "text" : "password"}
                     value={mailSettings?.apiKeyConfigured ? "••••••••••••••••••••••••••••••••" : ""}
-                    placeholder="Not configured - Set in Replit Secrets"
+                    placeholder="Not configured - enter in Key Settings"
                     disabled
                     className="pr-10 font-mono"
                     data-testid="input-api-key"
@@ -379,7 +377,7 @@ function MailApiSettings() {
                   <Input
                     type={showSecretKey ? "text" : "password"}
                     value={mailSettings?.secretKeyConfigured ? "••••••••••••••••••••••••••••••••" : ""}
-                    placeholder="Not configured - Set in Replit Secrets"
+                    placeholder="Not configured - enter in Key Settings"
                     disabled
                     className="pr-10 font-mono"
                     data-testid="input-secret-key"
@@ -408,7 +406,7 @@ function MailApiSettings() {
 
             <div className="border-t pt-4">
               <p className="text-sm text-muted-foreground mb-4">
-                To configure or update API keys, use <strong>Other Settings → Key Settings</strong> or set them in Replit Secrets:
+                To configure or update API keys, use <strong>Settings → Key Settings</strong>:
               </p>
               <ul className="text-sm text-muted-foreground list-disc list-inside space-y-1 mb-4">
                 <li><code className="bg-muted px-1 rounded">MAILJET_API_KEY</code> - Your Mailjet API Key</li>

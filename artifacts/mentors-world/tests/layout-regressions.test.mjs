@@ -320,6 +320,9 @@ test("Key Settings are editable only for Super Admin and keep saved values write
   assert.match(source, /RELAY_TARGET_URL/);
   assert.match(source, /type=\{setting\.type\}/);
   assert.match(source, /never returned to the browser/);
+  assert.match(source, /read only from the[\s\S]*?Key Settings database table/);
+  assert.match(source, /same-named Replit Secrets are ignored/);
+  assert.doesNotMatch(source, /Using Replit Secrets|remain as fallback/);
   assert.match(source, /Restart the API Server to apply the saved values/);
   assert.match(source, /\{isSuperAdmin && \(/);
 });

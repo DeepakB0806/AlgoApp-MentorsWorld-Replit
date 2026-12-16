@@ -477,6 +477,18 @@ export const insertAppSettingSchema = createInsertSchema(appSettings).omit({ id:
 export type InsertAppSetting = z.infer<typeof insertAppSettingSchema>;
 export type AppSetting = typeof appSettings.$inferSelect;
 
+// Encrypted app-managed credentials, separate from general application settings.
+export const keySettings = pgTable("key_settings", {
+  keyName: text("key_name").primaryKey(),
+  encryptedValue: text("encrypted_value").notNull(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow().$onUpdate(() => new Date()),
+});
+
+export const insertKeySettingSchema = createInsertSchema(keySettings).omit({ createdAt: true, updatedAt: true });
+export type InsertKeySetting = z.infer<typeof insertKeySettingSchema>;
+export type KeySetting = typeof keySettings.$inferSelect;
+
 // Broker API Configuration - stored in "algo_trading" database
 export const brokerConfigs = pgTable("broker_configs", {
   id: varchar("id", { length: 36 }).primaryKey(),

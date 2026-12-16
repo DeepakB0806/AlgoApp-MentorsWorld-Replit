@@ -9,7 +9,7 @@ export const APP_MANAGED_KEY_NAMES = [
 ] as const;
 
 export type AppManagedKeyName = (typeof APP_MANAGED_KEY_NAMES)[number];
-export type AppManagedKeySource = "key_settings" | "project_secrets" | "missing" | "invalid";
+export type AppManagedKeySource = "key_settings" | "missing" | "invalid";
 
 export interface AppManagedKeyStatus {
   configured: boolean;
@@ -85,7 +85,7 @@ export async function saveAppManagedKeys(
   for (const keyName of APP_MANAGED_KEY_NAMES) {
     const value = values[keyName];
     if (typeof value !== "string" || value.trim() === "") continue;
-    await storage.setSetting(appManagedKeySettingName(keyName), encryptAppManagedKey(keyName, value.trim()));
+    await storage.setKeySetting(keyName, encryptAppManagedKey(keyName, value.trim()));
   }
 }
 
@@ -95,10 +95,10 @@ export async function getAppManagedKeyStatuses(
   const statuses = {} as Record<AppManagedKeyName, AppManagedKeyStatus>;
 
   for (const keyName of APP_MANAGED_KEY_NAMES) {
-    const stored = await storage.getSetting(appManagedKeySettingName(keyName));
-    if (stored?.value) {
+    const stored = await storage.getKeySetting(keyName);
+    if (stored?.encryptedValue) {
       try {
-        decryptAppManagedKey(keyName, stored.value);
+        decryptAppManagedKey(keyName, stored.encryptedValue);
         statuses[keyName] = { configured: true, source: "key_settings" };
       } catch {
         statuses[keyName] = { configured: false, source: "invalid" };
@@ -106,9 +106,7 @@ export async function getAppManagedKeyStatuses(
       continue;
     }
 
-    statuses[keyName] = process.env[keyName]
-      ? { configured: true, source: "project_secrets" }
-      : { configured: false, source: "missing" };
+    statuses[keyName] = { configured: false, source: "missing" };
   }
 
   return statuses;
@@ -116,21 +114,32 @@ export async function getAppManagedKeyStatuses(
 
 export async function loadAppManagedKeysIntoEnvironment(
   storage: IStorage,
-): Promise<{ loadedKeys: AppManagedKeyName[]; invalidKeys: AppManagedKeyName[] }> {
+): Promise<{
+  loadedKeys: AppManagedKeyName[];
+  invalidKeys: AppManagedKeyName[];
+  missingKeys: AppManagedKeyName[];
+}> {
   const loadedKeys: AppManagedKeyName[] = [];
   const invalidKeys: AppManagedKeyName[] = [];
+  const missingKeys: AppManagedKeyName[] = [];
+
+  // Clear every same-named project secret before any database reads can fail.
+  for (const keyName of APP_MANAGED_KEY_NAMES) delete process.env[keyName];
 
   for (const keyName of APP_MANAGED_KEY_NAMES) {
-    const stored = await storage.getSetting(appManagedKeySettingName(keyName));
-    if (!stored?.value) continue;
+    const stored = await storage.getKeySetting(keyName);
+    if (!stored?.encryptedValue) {
+      missingKeys.push(keyName);
+      continue;
+    }
 
     try {
-      process.env[keyName] = decryptAppManagedKey(keyName, stored.value);
+      process.env[keyName] = decryptAppManagedKey(keyName, stored.encryptedValue);
       loadedKeys.push(keyName);
     } catch {
       invalidKeys.push(keyName);
     }
   }
 
-  return { loadedKeys, invalidKeys };
+  return { loadedKeys, invalidKeys, missingKeys };
 }
