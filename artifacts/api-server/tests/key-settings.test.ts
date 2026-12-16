@@ -77,8 +77,13 @@ function makeResponse() {
   return {
     statusCode: 200,
     body: undefined as unknown,
+    headers: {} as Record<string, string>,
     status(code: number) {
       this.statusCode = code;
+      return this;
+    },
+    setHeader(name: string, value: string) {
+      this.headers[name.toLowerCase()] = value;
       return this;
     },
     json(body: unknown) {
@@ -95,7 +100,9 @@ test("Key Settings encrypt and decrypt values without embedding plaintext", () =
   assert.notEqual(encrypted, secret);
   assert.equal(encrypted.includes(secret), false);
   assert.equal(decryptAppManagedKey("MAILJET_API_KEY", encrypted), secret);
-  assert.throws(() => decryptAppManagedKey("MAILJET_API_KEY", `${encrypted.slice(0, -1)}x`));
+  const tamperedParts = encrypted.split(":");
+  tamperedParts[3] = `${tamperedParts[3][0] === "A" ? "B" : "A"}${tamperedParts[3].slice(1)}`;
+  assert.throws(() => decryptAppManagedKey("MAILJET_API_KEY", tamperedParts.join(":")));
 });
 
 test("saved Key Settings load into server environment only after decrypting", async () => {
@@ -158,6 +165,55 @@ test("Key Settings status contains configuration metadata but never values", asy
 
   assert.deepEqual(statuses[name], { configured: true, source: "key_settings" });
   assert.equal(serialized.includes(secret), false);
+});
+
+test("saved Key Settings reveal only on explicit Super Admin request without caching", async () => {
+  const { app, handlers } = makeRouteApp();
+  const secret = "saved-relay-value-for-reveal-test";
+  const { storage, calls } = makeStorage({
+    RELAY_SECRET_KEY: encryptAppManagedKey("RELAY_SECRET_KEY", secret),
+  });
+  registerAdminRoutes(app, storage as any);
+
+  const reveal = handlers.get("post /api/settings/key-settings/reveal");
+  assert.ok(reveal);
+
+  const deniedResponse = makeResponse();
+  await reveal!(
+    {
+      teamUser: { id: "team-1", role: "team_member" },
+      body: { keyName: "RELAY_SECRET_KEY" },
+    },
+    deniedResponse,
+  );
+  assert.equal(deniedResponse.statusCode, 403);
+  assert.equal(calls.reads, 0);
+
+  const invalidNameResponse = makeResponse();
+  await reveal!(
+    {
+      teamUser: { id: "admin-1", role: "super_admin" },
+      body: { keyName: "DATABASE_URL" },
+    },
+    invalidNameResponse,
+  );
+  assert.equal(invalidNameResponse.statusCode, 400);
+  assert.equal(calls.reads, 0);
+
+  const response = makeResponse();
+  await reveal!(
+    {
+      teamUser: { id: "admin-1", role: "super_admin" },
+      body: { keyName: "RELAY_SECRET_KEY" },
+    },
+    response,
+  );
+
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(response.body, { value: secret });
+  assert.match(response.headers["cache-control"], /no-store/);
+  assert.equal(response.headers.pragma, "no-cache");
+  assert.equal(calls.reads, 1);
 });
 
 test("Key Settings endpoints require Super Admin and save ciphertext only", async () => {

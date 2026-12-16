@@ -31,6 +31,7 @@ import {
 } from "../kotak-legacy-v2-archive";
 import {
   APP_MANAGED_KEY_NAMES,
+  decryptAppManagedKey,
   getAppManagedKeyStatuses,
   isAppManagedKeySettingName,
   saveAppManagedKeys,
@@ -54,6 +55,33 @@ export function registerAdminRoutes(app: Express, storage: IStorage) {
       res.json({ settings: await getAppManagedKeyStatuses(storage) });
     } catch {
       res.status(500).json({ error: "Failed to read Key Settings status" });
+    }
+  });
+
+  app.post("/api/settings/key-settings/reveal", async (req, res) => {
+    if (!requireSuperAdmin(req, res)) return;
+
+    const keyName = req.body?.keyName;
+    if (typeof keyName !== "string" || !APP_MANAGED_KEY_NAMES.some((allowed) => allowed === keyName)) {
+      res.status(400).json({ error: "Invalid Key Setting name" });
+      return;
+    }
+
+    res.setHeader("Cache-Control", "no-store, no-cache, private, max-age=0");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
+
+    try {
+      const stored = await storage.getKeySetting(keyName as AppManagedKeyName);
+      if (!stored?.encryptedValue) {
+        res.status(404).json({ error: "Key Setting is not configured" });
+        return;
+      }
+      res.json({
+        value: decryptAppManagedKey(keyName as AppManagedKeyName, stored.encryptedValue),
+      });
+    } catch {
+      res.status(500).json({ error: "Unable to reveal this Key Setting" });
     }
   });
 
