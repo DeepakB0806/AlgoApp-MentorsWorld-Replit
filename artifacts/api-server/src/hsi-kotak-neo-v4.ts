@@ -8,6 +8,11 @@ import {
   type KotakApiVersion,
 } from "./kotak-api-adapter";
 import { runProbe, getProbeThreshold } from "./kotak-probe";
+import {
+  HSI_RECONNECT_INITIAL_DELAY_MS,
+  nextHsiReconnectDelay,
+  shouldRunHsiDiagnosticProbe,
+} from "./hsi-reconnect-policy";
 import { processTick, updateLastWsTick } from "./tsl-kotak-neo-v3";
 import { invokeCallbackSafely } from "./invoke-callback-safely";
 import { recordHsiRejection } from "./kotak-error-events";
@@ -15,7 +20,6 @@ import { recordHsiRejection } from "./kotak-error-events";
 // This module is the isolated Current v3 implementation. The v4 suffix is an
 // implementation-generation name; the logical Kotak profile remains v3_current.
 const LOG_PREFIX = "[HSI-v4]";
-const MAX_RECONNECT_DELAY_MS = 30_000;
 const MAX_HISTORY = 20;
 
 type GatewayLifecycle = "running" | "not_running" | "not_configured";
@@ -33,6 +37,8 @@ interface HsiState {
   zombieCount: number;
   authOk: boolean;
   consecutiveFailures: number;
+  lastProbeAtMs: number | null;
+  probeInFlight: boolean;
   lastConnectedAt: Date | null;
   lastHeartbeatAt: Date | null;
   lastDisconnectedAt: Date | null;
@@ -246,7 +252,6 @@ function connect(config: BrokerConfig, state: HsiState): void {
     opened = true;
     state.authOk = false;
     state.lastConnectedAt = new Date();
-    state.reconnectDelay = 1_000;
     try {
       state.ws!.send(JSON.stringify(buildAuthMessage(config)).replace(/"/g, ""));
       console.log(`${LOG_PREFIX} Connected ${usingRelay ? "via relay" : "directly"}; auth sent for Current v3 (redacted)`);
@@ -274,6 +279,8 @@ function connect(config: BrokerConfig, state: HsiState): void {
         state.zombieCount = 0;
         state.authOk = true;
         state.consecutiveFailures = 0;
+        state.reconnectDelay = HSI_RECONNECT_INITIAL_DELAY_MS;
+        state.lastProbeAtMs = null;
         console.log(`${LOG_PREFIX} Current v3 HSI authentication confirmed`);
         return;
       }
@@ -338,8 +345,21 @@ function connect(config: BrokerConfig, state: HsiState): void {
     state.lastDisconnectedAt = new Date();
     if (!state.authOk) {
       state.consecutiveFailures++;
-      if (state.consecutiveFailures >= getProbeThreshold()) {
-        runProbe(state.activeConfig, "hsi").catch(() => {});
+      const nowMs = Date.now();
+      if (shouldRunHsiDiagnosticProbe({
+        consecutiveFailures: state.consecutiveFailures,
+        probeThreshold: getProbeThreshold(),
+        lastProbeAtMs: state.lastProbeAtMs,
+        nowMs,
+        probeInFlight: state.probeInFlight,
+      })) {
+        state.lastProbeAtMs = nowMs;
+        state.probeInFlight = true;
+        void runProbe(state.activeConfig, "hsi")
+          .catch(() => {})
+          .finally(() => {
+            state.probeInFlight = false;
+          });
       }
     }
     state.ws = null;
@@ -359,7 +379,7 @@ function connect(config: BrokerConfig, state: HsiState): void {
 function scheduleReconnect(config: BrokerConfig, state: HsiState): void {
   if (state.reconnectTimer) return;
   const delay = state.reconnectDelay;
-  state.reconnectDelay = Math.min(state.reconnectDelay * 2, MAX_RECONNECT_DELAY_MS);
+  state.reconnectDelay = nextHsiReconnectDelay(state.reconnectDelay);
   state.reconnectTimer = setTimeout(() => {
     state.reconnectTimer = null;
     connect(config, state);
@@ -380,7 +400,7 @@ function startHeartbeat(state: HsiState): void {
 function createState(config: BrokerConfig, storage: IStorage): HsiState {
   return {
     ws: null,
-    reconnectDelay: 1_000,
+    reconnectDelay: HSI_RECONNECT_INITIAL_DELAY_MS,
     reconnectTimer: null,
     heartbeatInterval: null,
     statusInterval: null,
@@ -388,6 +408,8 @@ function createState(config: BrokerConfig, storage: IStorage): HsiState {
     zombieCount: 0,
     authOk: false,
     consecutiveFailures: 0,
+    lastProbeAtMs: null,
+    probeInFlight: false,
     lastConnectedAt: null,
     lastHeartbeatAt: null,
     lastDisconnectedAt: null,
@@ -412,7 +434,9 @@ function resetAndConnect(state: HsiState, config: BrokerConfig): void {
   state.relayFailed = false;
   state.zombieCount = 0;
   state.authOk = false;
-  state.reconnectDelay = 1_000;
+  state.consecutiveFailures = 0;
+  state.lastProbeAtMs = null;
+  state.reconnectDelay = HSI_RECONNECT_INITIAL_DELAY_MS;
   state.lastConnectedAt = null;
   state.lastHeartbeatAt = null;
   state.lastDisconnectedAt = null;
