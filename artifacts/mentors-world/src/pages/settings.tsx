@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect } from "react";
 import { useForm } from "react-hook-form";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -46,6 +46,12 @@ interface MailSettings {
 
 const APP_KEY_SETTINGS = [
   {
+    name: "RELAY_TARGET_URL",
+    label: "Relay Target URL",
+    description: "HTTP or HTTPS endpoint for the WebSocket relay.",
+    type: "password",
+  },
+  {
     name: "RELAY_SECRET_KEY",
     label: "Relay Secret Key",
     description: "Authenticates the API server with the WebSocket relay.",
@@ -62,12 +68,6 @@ const APP_KEY_SETTINGS = [
     label: "Mailjet Secret Key",
     description: "Secret key paired with the Mailjet API key.",
     type: "password",
-  },
-  {
-    name: "RELAY_TARGET_URL",
-    label: "Relay Target URL",
-    description: "HTTP or HTTPS endpoint for the WebSocket relay.",
-    type: "url",
   },
 ] as const;
 
@@ -88,6 +88,20 @@ const EMPTY_APP_KEY_SETTINGS: AppKeySettingFormValues = {
   RELAY_TARGET_URL: "",
 };
 
+async function fetchSavedKeySettingValues(): Promise<AppKeySettingFormValues> {
+  const response = await apiRequest("POST", "/api/settings/key-settings/reveal-all");
+  const payload = await response.json();
+  if (!payload?.values || typeof payload.values !== "object" || Array.isArray(payload.values)) {
+    throw new Error("Saved Key Settings values could not be loaded");
+  }
+  return Object.fromEntries(
+    APP_KEY_SETTINGS.map(({ name }) => [
+      name,
+      typeof payload.values[name] === "string" ? payload.values[name] : "",
+    ]),
+  ) as AppKeySettingFormValues;
+}
+
 type SettingsSection = "general" | "mail" | "templates" | "retention" | "error-routing" | "market-calendar" | "indices-settings" | "key-settings" | "archived-broker-api-kotak";
 
 function KeySettings() {
@@ -98,10 +112,9 @@ function KeySettings() {
   const [isSaving, setIsSaving] = useState(false);
   const [expandedKeyGroups, setExpandedKeyGroups] = useState({ relay: true, mailjet: true });
   const [visibleInputValues, setVisibleInputValues] = useState<Partial<Record<AppKeySettingName, boolean>>>({});
-  const [revealedSavedValues, setRevealedSavedValues] = useState<Partial<Record<AppKeySettingName, string>>>({});
-  const [revealingKey, setRevealingKey] = useState<AppKeySettingName | null>(null);
   const [copyingKey, setCopyingKey] = useState<AppKeySettingName | null>(null);
-  const revealRequestVersions = useRef<Partial<Record<AppKeySettingName, number>>>({});
+  const [savedValuesLoaded, setSavedValuesLoaded] = useState(false);
+  const [savedValuesLoadError, setSavedValuesLoadError] = useState<string | null>(null);
   const keySettingGroups = [
     {
       id: "relay" as const,
@@ -128,6 +141,30 @@ function KeySettings() {
   );
   const requiresApiRestart = isError || !hasDatabaseKeySettingsApi;
 
+  useEffect(() => {
+    if (!isSuperAdmin || !hasDatabaseKeySettingsApi) return;
+
+    let cancelled = false;
+    setSavedValuesLoaded(false);
+    setSavedValuesLoadError(null);
+    fetchSavedKeySettingValues()
+      .then((values) => {
+        if (cancelled) return;
+        form.reset(values);
+        setVisibleInputValues({});
+        setSavedValuesLoaded(true);
+      })
+      .catch((error: any) => {
+        if (cancelled) return;
+        setSavedValuesLoadError(error.message || "Saved values could not be loaded");
+        setSavedValuesLoaded(true);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [form, hasDatabaseKeySettingsApi, isSuperAdmin]);
+
   async function handleSave(values: AppKeySettingFormValues) {
     if (requiresApiRestart) {
       toast({
@@ -151,13 +188,17 @@ function KeySettings() {
     setIsSaving(true);
     try {
       await apiRequest("POST", "/api/settings/key-settings", updates);
-      form.reset(EMPTY_APP_KEY_SETTINGS);
       setVisibleInputValues({});
-      setRevealedSavedValues({});
+      try {
+        form.reset(await fetchSavedKeySettingValues());
+        setSavedValuesLoadError(null);
+      } catch (error: any) {
+        setSavedValuesLoadError(error.message || "Saved values could not be reloaded");
+      }
       await queryClient.invalidateQueries({ queryKey: ["/api/settings/key-settings"] });
       toast({
         title: "Key Settings saved",
-        description: "Restart the API Server to apply the saved values.",
+        description: "Saved values are shown masked. Use the eye button to reveal them.",
       });
     } catch (error: any) {
       toast({
@@ -170,69 +211,20 @@ function KeySettings() {
     }
   }
 
-  async function fetchSavedValue(keyName: AppKeySettingName): Promise<string> {
-    const response = await apiRequest("POST", "/api/settings/key-settings/reveal", { keyName });
-    const payload = await response.json();
-    if (typeof payload?.value !== "string") {
-      throw new Error("The saved value could not be read");
-    }
-    return payload.value;
+  function toggleKeyVisibility(keyName: AppKeySettingName, value: string) {
+    if (!value) return;
+    setVisibleInputValues((current) => ({ ...current, [keyName]: !current[keyName] }));
   }
 
-  async function toggleKeyVisibility(
-    keyName: AppKeySettingName,
-    type: (typeof APP_KEY_SETTINGS)[number]["type"],
-    draftValue: string,
-    configured: boolean,
-  ) {
-    if (type === "password" && draftValue) {
-      setVisibleInputValues((current) => ({ ...current, [keyName]: !current[keyName] }));
-      return;
-    }
-
-    if (revealedSavedValues[keyName] !== undefined) {
-      setRevealedSavedValues((current) => {
-        const next = { ...current };
-        delete next[keyName];
-        return next;
-      });
-      return;
-    }
-
-    if (!configured) return;
-    const requestVersion = (revealRequestVersions.current[keyName] ?? 0) + 1;
-    revealRequestVersions.current[keyName] = requestVersion;
-    setRevealingKey(keyName);
-    try {
-      const value = await fetchSavedValue(keyName);
-      if (revealRequestVersions.current[keyName] === requestVersion) {
-        setRevealedSavedValues((current) => ({ ...current, [keyName]: value }));
-      }
-    } catch (error: any) {
-      if (revealRequestVersions.current[keyName] === requestVersion) {
-        toast({
-          title: "Could not reveal saved value",
-          description: error.message,
-          variant: "destructive",
-        });
-      }
-    } finally {
-      setRevealingKey((current) =>
-        current === keyName && revealRequestVersions.current[keyName] === requestVersion ? null : current,
-      );
-    }
-  }
-
-  async function copyKeyValue(keyName: AppKeySettingName, draftValue: string, configured: boolean) {
+  async function copyKeyValue(keyName: AppKeySettingName, value: string) {
     setCopyingKey(keyName);
     try {
-      const value = draftValue || revealedSavedValues[keyName] || (configured ? await fetchSavedValue(keyName) : "");
       if (!value) {
         toast({ title: "No value to copy", variant: "destructive" });
         return;
       }
       await navigator.clipboard.writeText(value);
-      toast({ title: draftValue ? "Entered value copied" : "Saved value copied" });
+      toast({ title: "Value copied" });
     } catch (error: any) {
       toast({
         title: "Could not copy value",
@@ -248,20 +240,11 @@ function KeySettings() {
     const isCollapsing = expandedKeyGroups[group.id];
     if (isCollapsing) {
       const keys = group.settings.map(({ name }) => name);
-      for (const keyName of keys) {
-        revealRequestVersions.current[keyName] = (revealRequestVersions.current[keyName] ?? 0) + 1;
-      }
-      setRevealedSavedValues((current) => {
-        const next = { ...current };
-        for (const keyName of keys) delete next[keyName];
-        return next;
-      });
       setVisibleInputValues((current) => {
         const next = { ...current };
         for (const keyName of keys) delete next[keyName];
         return next;
       });
-      setRevealingKey((current) => current && keys.includes(current) ? null : current);
     }
     setExpandedKeyGroups((current) => ({ ...current, [group.id]: !current[group.id] }));
   }
@@ -285,16 +268,25 @@ function KeySettings() {
           Key Settings
         </CardTitle>
         <CardDescription>
-          Replace application keys here. Saved values are encrypted in the database and revealed to this Super Admin
-          only when requested. Leave a field blank to keep its current value.
+          Saved values load from the database into these fields for SuperAdmins and are masked by default. Use the eye
+          button to reveal a value and the copy button to copy it. Leave a field blank to keep its current value.
         </CardDescription>
       </CardHeader>
       <CardContent>
-        {isLoading ? (
-          <div className="py-6 text-sm text-muted-foreground">Loading Key Settings status...</div>
+        {isLoading || (hasDatabaseKeySettingsApi && !savedValuesLoaded) ? (
+          <div className="py-6 text-sm text-muted-foreground">Loading Key Settings and saved values...</div>
         ) : (
           <Form {...form}>
             <form onSubmit={form.handleSubmit(handleSave)} className="space-y-5">
+              {savedValuesLoadError && (
+                <div
+                  className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+                  role="alert"
+                  data-testid="status-key-settings-values-load-error"
+                >
+                  Saved values could not be loaded. You can enter a replacement; blank fields will remain unchanged.
+                </div>
+              )}
               {requiresApiRestart && (
                 <div
                   className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-700 dark:text-amber-300"
@@ -320,7 +312,7 @@ function KeySettings() {
                       aria-expanded={isExpanded}
                       aria-controls={`key-settings-fields-${group.id}`}
                       data-testid={`button-toggle-key-settings-${group.id}`}
-                    onClick={() => toggleKeyGroup(group)}
+                      onClick={() => toggleKeyGroup(group)}
                     >
                       <span className="flex items-center gap-2 font-medium">
                         <GroupIcon className="h-4 w-4 text-primary" />
@@ -363,24 +355,11 @@ function KeySettings() {
                                     <Input
                                       {...field}
                                       id={`input-key-setting-${setting.name}`}
-                                      type={setting.type === "password" && !visibleInputValues[setting.name] ? "password" : setting.type}
+                                      type={visibleInputValues[setting.name] ? "text" : "password"}
                                       disabled={requiresApiRestart}
-                                      autoComplete={setting.type === "password" ? "new-password" : "url"}
+                                      autoComplete={setting.name === "RELAY_TARGET_URL" ? "url" : "new-password"}
                                       placeholder={status?.configured ? "Enter a replacement or leave blank" : "Enter value"}
                                       data-testid={`input-key-setting-${setting.name}`}
-                                      onChange={(event) => {
-                                        field.onChange(event);
-                                        if (event.target.value) {
-                                          revealRequestVersions.current[setting.name] =
-                                            (revealRequestVersions.current[setting.name] ?? 0) + 1;
-                                          setRevealingKey((current) => current === setting.name ? null : current);
-                                          setRevealedSavedValues((current) => {
-                                            const next = { ...current };
-                                            delete next[setting.name];
-                                            return next;
-                                          });
-                                        }
-                                      }}
                                     />
                                   </FormControl>
                                   <div className="flex shrink-0 items-center gap-1">
@@ -389,34 +368,22 @@ function KeySettings() {
                                       variant="ghost"
                                       size="icon"
                                       aria-label={
-                                        visibleInputValues[setting.name] || revealedSavedValues[setting.name] !== undefined
+                                        visibleInputValues[setting.name]
                                           ? `Hide ${setting.label}`
                                           : `Reveal ${setting.label}`
                                       }
                                       title={
-                                        visibleInputValues[setting.name] || revealedSavedValues[setting.name] !== undefined
+                                        visibleInputValues[setting.name]
                                           ? "Hide value"
-                                          : "Reveal saved value"
+                                          : "Reveal value"
                                       }
                                       data-testid={`button-reveal-key-setting-${setting.name}`}
-                                      disabled={
-                                        requiresApiRestart ||
-                                        revealingKey === setting.name ||
-                                        (setting.type !== "password" && !status?.configured) ||
-                                        (!field.value && !status?.configured)
-                                      }
-                                      onClick={() => void toggleKeyVisibility(
-                                        setting.name,
-                                        setting.type,
-                                        field.value,
-                                        Boolean(status?.configured),
-                                      )}
+                                      disabled={requiresApiRestart || !field.value}
+                                      onClick={() => toggleKeyVisibility(setting.name, field.value)}
                                     >
-                                      {revealingKey === setting.name
-                                        ? <Loader2 className="h-4 w-4 animate-spin" />
-                                        : visibleInputValues[setting.name] || revealedSavedValues[setting.name] !== undefined
-                                          ? <EyeOff className="h-4 w-4" />
-                                          : <Eye className="h-4 w-4" />}
+                                      {visibleInputValues[setting.name]
+                                        ? <EyeOff className="h-4 w-4" />
+                                        : <Eye className="h-4 w-4" />}
                                     </Button>
                                     <Button
                                       type="button"
@@ -428,13 +395,9 @@ function KeySettings() {
                                       disabled={
                                         requiresApiRestart ||
                                         copyingKey === setting.name ||
-                                        (!field.value && !status?.configured)
+                                        !field.value
                                       }
-                                      onClick={() => void copyKeyValue(
-                                        setting.name,
-                                        field.value,
-                                        Boolean(status?.configured),
-                                      )}
+                                      onClick={() => void copyKeyValue(setting.name, field.value)}
                                     >
                                       {copyingKey === setting.name
                                         ? <Loader2 className="h-4 w-4 animate-spin" />
@@ -442,17 +405,6 @@ function KeySettings() {
                                     </Button>
                                   </div>
                                 </div>
-                                {revealedSavedValues[setting.name] !== undefined && (
-                                  <div
-                                    className="rounded-md border border-border/50 bg-muted/20 px-3 py-2"
-                                    data-testid={`revealed-key-setting-${setting.name}`}
-                                  >
-                                    <div className="mb-1 text-xs text-muted-foreground">Saved database value</div>
-                                    <code className="break-all whitespace-pre-wrap text-xs">
-                                      {revealedSavedValues[setting.name]}
-                                    </code>
-                                  </div>
-                                )}
                                 <FormDescription>{setting.description}</FormDescription>
                                 <FormMessage />
                               </FormItem>
@@ -468,8 +420,9 @@ function KeySettings() {
                 Saved settings take effect after the API Server restarts. These values are read only from the
                 project's Key Settings database table; same-named Replit Secrets are ignored.
                 Development and Production use separate databases, so enter live values from the published app.
-                Keep the existing SESSION_SECRET in Replit Secrets; it encrypts these saved values. Revealing or
-                copying a saved value sends it to this Super Admin browser or clipboard on request.
+                Keep the existing SESSION_SECRET in Replit Secrets; it encrypts these saved values. Loading this
+                page sends the saved values to the SuperAdmin browser; fields are masked unless revealed, and copy
+                writes the selected value to the clipboard.
               </div>
               <Button
                 type="submit"

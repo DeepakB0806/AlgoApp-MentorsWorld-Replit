@@ -58,30 +58,28 @@ export function registerAdminRoutes(app: Express, storage: IStorage) {
     }
   });
 
-  app.post("/api/settings/key-settings/reveal", async (req, res) => {
+  app.post("/api/settings/key-settings/reveal-all", async (req, res) => {
     if (!requireSuperAdmin(req, res)) return;
-
-    const keyName = req.body?.keyName;
-    if (typeof keyName !== "string" || !APP_MANAGED_KEY_NAMES.some((allowed) => allowed === keyName)) {
-      res.status(400).json({ error: "Invalid Key Setting name" });
-      return;
-    }
 
     res.setHeader("Cache-Control", "no-store, no-cache, private, max-age=0");
     res.setHeader("Pragma", "no-cache");
     res.setHeader("Expires", "0");
 
     try {
-      const stored = await storage.getKeySetting(keyName as AppManagedKeyName);
-      if (!stored?.encryptedValue) {
-        res.status(404).json({ error: "Key Setting is not configured" });
-        return;
+      const values: Partial<Record<AppManagedKeyName, string>> = {};
+      const invalidKeys: AppManagedKeyName[] = [];
+      for (const keyName of APP_MANAGED_KEY_NAMES) {
+        const stored = await storage.getKeySetting(keyName);
+        if (!stored?.encryptedValue) continue;
+        try {
+          values[keyName] = decryptAppManagedKey(keyName, stored.encryptedValue);
+        } catch {
+          invalidKeys.push(keyName);
+        }
       }
-      res.json({
-        value: decryptAppManagedKey(keyName as AppManagedKeyName, stored.encryptedValue),
-      });
+      res.json({ values, invalidKeys });
     } catch {
-      res.status(500).json({ error: "Unable to reveal this Key Setting" });
+      res.status(500).json({ error: "Unable to load Key Settings values" });
     }
   });
 

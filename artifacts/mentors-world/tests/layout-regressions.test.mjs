@@ -318,8 +318,10 @@ test("Key Settings allow Super Admin reveal and copy with collapsible Relay and 
   assert.match(source, /MAILJET_API_KEY/);
   assert.match(source, /MAILJET_SECRET_KEY/);
   assert.match(source, /RELAY_TARGET_URL/);
-  assert.match(source, /type=\{setting\.type === "password"[\s\S]*?: setting\.type\}/);
-  assert.match(source, /revealed to this Super Admin[\s\S]*?only when requested/);
+  assert.match(source, /name: "RELAY_TARGET_URL"[\s\S]*?name: "RELAY_SECRET_KEY"/);
+  assert.match(source, /type=\{visibleInputValues\[setting\.name\] \? "text" : "password"\}/);
+  assert.match(source, /Saved values load from the database[\s\S]*?masked by default/);
+  assert.match(source, /key-settings\/reveal-all/);
   assert.match(source, /id: "relay" as const/);
   assert.match(source, /id: "mailjet" as const/);
   assert.match(source, /aria-expanded=\{isExpanded\}/);
@@ -331,6 +333,6 @@ test("Key Settings allow Super Admin reveal and copy with collapsible Relay and 
   assert.match(source, /read only from the[\s\S]*?Key Settings database table/);
   assert.match(source, /same-named Replit Secrets are ignored/);
   assert.doesNotMatch(source, /Using Replit Secrets|remain as fallback/);
-  assert.match(source, /Restart the API Server to apply the saved values/);
+  assert.match(source, /Saved values are shown masked/);
   assert.match(source, /\{isSuperAdmin && \(/);
 });

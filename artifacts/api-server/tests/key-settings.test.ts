@@ -167,7 +167,7 @@ test("Key Settings status contains configuration metadata but never values", asy
   assert.equal(serialized.includes(secret), false);
 });
 
-test("saved Key Settings reveal only on explicit Super Admin request without caching", async () => {
+test("saved Key Settings values load only for Super Admin without caching", async () => {
   const { app, handlers } = makeRouteApp();
   const secret = "saved-relay-value-for-reveal-test";
   const { storage, calls } = makeStorage({
@@ -175,45 +175,35 @@ test("saved Key Settings reveal only on explicit Super Admin request without cac
   });
   registerAdminRoutes(app, storage as any);
 
-  const reveal = handlers.get("post /api/settings/key-settings/reveal");
-  assert.ok(reveal);
+  const revealAll = handlers.get("post /api/settings/key-settings/reveal-all");
+  assert.ok(revealAll);
 
   const deniedResponse = makeResponse();
-  await reveal!(
+  await revealAll!(
     {
       teamUser: { id: "team-1", role: "team_member" },
-      body: { keyName: "RELAY_SECRET_KEY" },
     },
     deniedResponse,
   );
   assert.equal(deniedResponse.statusCode, 403);
   assert.equal(calls.reads, 0);
 
-  const invalidNameResponse = makeResponse();
-  await reveal!(
-    {
-      teamUser: { id: "admin-1", role: "super_admin" },
-      body: { keyName: "DATABASE_URL" },
-    },
-    invalidNameResponse,
-  );
-  assert.equal(invalidNameResponse.statusCode, 400);
-  assert.equal(calls.reads, 0);
-
   const response = makeResponse();
-  await reveal!(
+  await revealAll!(
     {
       teamUser: { id: "admin-1", role: "super_admin" },
-      body: { keyName: "RELAY_SECRET_KEY" },
     },
     response,
   );
 
   assert.equal(response.statusCode, 200);
-  assert.deepEqual(response.body, { value: secret });
+  assert.deepEqual(response.body, {
+    values: { RELAY_SECRET_KEY: secret },
+    invalidKeys: [],
+  });
   assert.match(response.headers["cache-control"], /no-store/);
   assert.equal(response.headers.pragma, "no-cache");
-  assert.equal(calls.reads, 1);
+  assert.equal(calls.reads, APP_MANAGED_KEY_NAMES.length);
 });
 
 test("Key Settings endpoints require Super Admin and save ciphertext only", async () => {
