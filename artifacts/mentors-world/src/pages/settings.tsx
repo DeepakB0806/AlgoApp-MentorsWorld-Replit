@@ -1,4 +1,5 @@
 import { useState, useEffect } from "react";
+import { useForm } from "react-hook-form";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -11,6 +12,7 @@ import { useToast } from "@/hooks/use-toast";
 import { useAuth } from "@/hooks/use-auth";
 import { useQuery, useMutation } from "@tanstack/react-query";
 import { queryClient, apiRequest } from "@/lib/queryClient";
+import { Form, FormControl, FormDescription, FormField, FormItem, FormLabel, FormMessage } from "@/components/ui/form";
 import { 
   ArrowLeft, Mail, Key, CheckCircle, XCircle,
   Eye, EyeOff, AlertTriangle, FileText, Settings as SettingsIcon, Database,
@@ -42,7 +44,183 @@ interface MailSettings {
   fromName: string;
 }
 
-type SettingsSection = "general" | "mail" | "templates" | "retention" | "error-routing" | "market-calendar" | "indices-settings" | "archived-broker-api-kotak";
+const APP_KEY_SETTINGS = [
+  {
+    name: "RELAY_SECRET_KEY",
+    label: "Relay Secret Key",
+    description: "Authenticates the API server with the WebSocket relay.",
+    type: "password",
+  },
+  {
+    name: "MAILJET_API_KEY",
+    label: "Mailjet API Key",
+    description: "API key used by the email delivery service.",
+    type: "password",
+  },
+  {
+    name: "MAILJET_SECRET_KEY",
+    label: "Mailjet Secret Key",
+    description: "Secret key paired with the Mailjet API key.",
+    type: "password",
+  },
+  {
+    name: "RELAY_TARGET_URL",
+    label: "Relay Target URL",
+    description: "HTTP or HTTPS endpoint for the WebSocket relay.",
+    type: "url",
+  },
+] as const;
+
+type AppKeySettingName = (typeof APP_KEY_SETTINGS)[number]["name"];
+type AppKeySettingFormValues = Record<AppKeySettingName, string>;
+type AppKeySettingStatus = {
+  configured: boolean;
+  source: "key_settings" | "project_secrets" | "missing" | "invalid";
+};
+type AppKeySettingsResponse = {
+  settings: Record<AppKeySettingName, AppKeySettingStatus>;
+};
+
+const EMPTY_APP_KEY_SETTINGS: AppKeySettingFormValues = {
+  RELAY_SECRET_KEY: "",
+  MAILJET_API_KEY: "",
+  MAILJET_SECRET_KEY: "",
+  RELAY_TARGET_URL: "",
+};
+
+type SettingsSection = "general" | "mail" | "templates" | "retention" | "error-routing" | "market-calendar" | "indices-settings" | "key-settings" | "archived-broker-api-kotak";
+
+function KeySettings() {
+  const { toast } = useToast();
+  const { user } = useAuth();
+  const isSuperAdmin = (user as any)?.role === "super_admin" || (user as any)?.isSuperAdmin === true;
+  const form = useForm<AppKeySettingFormValues>({ defaultValues: EMPTY_APP_KEY_SETTINGS });
+  const [isSaving, setIsSaving] = useState(false);
+
+  const { data, isLoading } = useQuery<AppKeySettingsResponse>({
+    queryKey: ["/api/settings/key-settings"],
+    enabled: isSuperAdmin,
+  });
+
+  async function handleSave(values: AppKeySettingFormValues) {
+    const updates = Object.fromEntries(
+      APP_KEY_SETTINGS
+        .map(({ name }) => [name, values[name].trim()] as const)
+        .filter(([, value]) => value.length > 0),
+    ) as Partial<AppKeySettingFormValues>;
+    if (Object.keys(updates).length === 0) {
+      toast({ title: "Enter a value to save", variant: "destructive" });
+      return;
+    }
+
+    setIsSaving(true);
+    try {
+      await apiRequest("POST", "/api/settings/key-settings", updates);
+      form.reset(EMPTY_APP_KEY_SETTINGS);
+      await queryClient.invalidateQueries({ queryKey: ["/api/settings/key-settings"] });
+      toast({
+        title: "Key Settings saved",
+        description: "Restart the API Server to apply the saved values.",
+      });
+    } catch (error: any) {
+      toast({
+        title: "Could not save Key Settings",
+        description: error.message,
+        variant: "destructive",
+      });
+    } finally {
+      setIsSaving(false);
+    }
+  }
+
+  if (!isSuperAdmin) {
+    return (
+      <Card data-testid="card-key-settings-forbidden">
+        <CardHeader>
+          <CardTitle>Key Settings</CardTitle>
+          <CardDescription>Only a Super Admin can manage application keys.</CardDescription>
+        </CardHeader>
+      </Card>
+    );
+  }
+
+  return (
+    <Card data-testid="card-key-settings">
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <Key className="w-5 h-5" />
+          Key Settings
+        </CardTitle>
+        <CardDescription>
+          Replace application keys here. Saved values are encrypted in the database and never returned to the browser.
+          Leave a field blank to keep its current value.
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        {isLoading ? (
+          <div className="py-6 text-sm text-muted-foreground">Loading Key Settings status...</div>
+        ) : (
+          <Form {...form}>
+            <form onSubmit={form.handleSubmit(handleSave)} className="space-y-5">
+              {APP_KEY_SETTINGS.map((setting) => {
+                const status = data?.settings?.[setting.name];
+                const statusLabel = status?.source === "key_settings"
+                  ? "Saved in Key Settings"
+                  : status?.source === "project_secrets"
+                    ? "Using Replit Secrets"
+                    : status?.source === "invalid"
+                      ? "Saved value could not be decrypted"
+                      : "Not configured";
+                const statusVariant = status?.source === "invalid" || status?.source === "missing"
+                  ? "destructive"
+                  : "secondary";
+                return (
+                  <FormField
+                    key={setting.name}
+                    control={form.control}
+                    name={setting.name}
+                    render={({ field }) => (
+                      <FormItem>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <FormLabel htmlFor={`input-key-setting-${setting.name}`}>{setting.label}</FormLabel>
+                          <Badge variant={statusVariant} data-testid={`status-key-setting-${setting.name}`}>
+                            {statusLabel}
+                          </Badge>
+                        </div>
+                        <FormControl>
+                          <Input
+                            {...field}
+                            id={`input-key-setting-${setting.name}`}
+                            type={setting.type}
+                            autoComplete={setting.type === "password" ? "new-password" : "url"}
+                            placeholder={status?.configured ? "Enter a replacement or leave blank" : "Enter value"}
+                            data-testid={`input-key-setting-${setting.name}`}
+                          />
+                        </FormControl>
+                        <FormDescription>{setting.description}</FormDescription>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
+                );
+              })}
+              <div className="rounded-md border border-border/50 bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
+                Saved settings take effect after the API Server restarts. App-managed values take precedence over
+                same-named Replit Secrets; existing Replit Secrets remain as fallback when no saved value exists.
+                Development and Production use separate databases, so enter live values from the published app.
+                Keep the existing SESSION_SECRET in Replit Secrets; it encrypts these saved values.
+              </div>
+              <Button type="submit" disabled={isSaving} data-testid="button-save-key-settings">
+                {isSaving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Save className="mr-2 h-4 w-4" />}
+                Save Key Settings
+              </Button>
+            </form>
+          </Form>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
 
 function MailApiSettings() {
   const [showApiKey, setShowApiKey] = useState(false);
@@ -100,7 +278,7 @@ function MailApiSettings() {
           Mail API Settings (Mailjet)
         </CardTitle>
         <CardDescription>
-          Configure Mailjet API credentials for sending emails. API keys are stored securely in environment secrets.
+          Configure Mailjet API credentials for sending emails. Credentials can come from Replit Secrets or the encrypted Key Settings panel.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-6">
@@ -230,7 +408,7 @@ function MailApiSettings() {
 
             <div className="border-t pt-4">
               <p className="text-sm text-muted-foreground mb-4">
-                To configure or update API keys, go to <strong>Secrets</strong> in the Replit panel and set:
+                To configure or update API keys, use <strong>Other Settings → Key Settings</strong> or set them in Replit Secrets:
               </p>
               <ul className="text-sm text-muted-foreground list-disc list-inside space-y-1 mb-4">
                 <li><code className="bg-muted px-1 rounded">MAILJET_API_KEY</code> - Your Mailjet API Key</li>
@@ -2304,7 +2482,10 @@ export default function Settings() {
   const [activeSection, setActiveSection] = useState<SettingsSection>("general");
   const [otherSettingsExpanded, setOtherSettingsExpanded] = useState(false);
   const [archivedBrokerApiExpanded, setArchivedBrokerApiExpanded] = useState(false);
+  const { user } = useAuth();
+  const isSuperAdmin = (user as any)?.role === "super_admin" || (user as any)?.isSuperAdmin === true;
   const isArchivedKotakSection = activeSection === "archived-broker-api-kotak";
+  const isKeySettingsSection = activeSection === "key-settings";
 
   const navItems = [
     {
@@ -2350,7 +2531,9 @@ export default function Settings() {
         { label: "Archived Broker API" },
         { label: "Kotak" },
       ]
-    : [{ label: "Settings" }];
+    : isKeySettingsSection
+      ? [{ label: "Settings" }, { label: "Other Settings" }, { label: "Key Settings" }]
+      : [{ label: "Settings" }];
 
   return (
     <AuthenticatedPageShell>
@@ -2417,6 +2600,25 @@ export default function Settings() {
                 hidden={!otherSettingsExpanded}
                 className="ml-3 mt-1 border-l border-border pl-2 space-y-1"
               >
+                {isSuperAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveSection("key-settings");
+                      setOtherSettingsExpanded(true);
+                    }}
+                    className={`flex items-center gap-2 px-3 py-2 text-sm rounded-md transition-colors w-full ${
+                      isKeySettingsSection
+                        ? "bg-primary/10 text-primary font-medium"
+                        : "text-muted-foreground hover:text-foreground hover-elevate"
+                    }`}
+                    aria-current={isKeySettingsSection ? "page" : undefined}
+                    data-testid="nav-key-settings"
+                  >
+                    <Key className="w-4 h-4" />
+                    Key Settings
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setArchivedBrokerApiExpanded((expanded) => !expanded)}
@@ -2477,6 +2679,7 @@ export default function Settings() {
             {activeSection === "error-routing" && <ErrorRoutingSettings />}
             {activeSection === "market-calendar" && <MarketCalendarSettings />}
             {activeSection === "indices-settings" && <IndicesSettings />}
+            {activeSection === "key-settings" && <KeySettings />}
             {activeSection === "archived-broker-api-kotak" && (
               <section data-testid="panel-archived-broker-api-kotak">
                 <div className="mb-4">

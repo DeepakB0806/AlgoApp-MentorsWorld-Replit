@@ -25,6 +25,7 @@ import { db } from "./db";
 import { sql } from "drizzle-orm";
 import { setupAuth, registerAuthRoutes } from "./replit_integrations/auth";
 import { backfillLegacyBackupCodes } from "./replit_integrations/auth/mfa";
+import { loadAppManagedKeysIntoEnvironment } from "./key-settings";
 
 process.on("uncaughtException", (err) => {
   console.error("UNCAUGHT EXCEPTION:", (err as any).stack || (err as any).message || err);
@@ -126,6 +127,18 @@ app.get("/api/health", (_req, res) => {
     console.warn(`[BOOT] DB warmup probe timed out after 60 seconds. Proceeding with boot sequence...`);
   }
   await waitForDatabase();
+
+  try {
+    const keySettings = await loadAppManagedKeysIntoEnvironment(storage);
+    if (keySettings.loadedKeys.length > 0) {
+      log(`[STARTUP] Loaded ${keySettings.loadedKeys.length} encrypted Key Setting(s) into runtime`);
+    }
+    if (keySettings.invalidKeys.length > 0) {
+      log(`[STARTUP] Could not decrypt Key Setting(s): ${keySettings.invalidKeys.join(", ")}`);
+    }
+  } catch (err) {
+    log(`[STARTUP] Key Settings load warning: ${err instanceof Error ? err.name : "UnknownError"}`);
+  }
 
   try {
     const migrated = await backfillLegacyBackupCodes();

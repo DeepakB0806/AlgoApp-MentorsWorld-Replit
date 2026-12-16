@@ -302,3 +302,19 @@ test("representative pages retain their responsive layout contracts", async () =
     }
   }
 });
+
+test("Key Settings are editable only for Super Admin and keep saved values write-only", async () => {
+  const source = await readSource("pages/settings.tsx");
+
+  assert.match(source, /"key-settings"/);
+  assert.match(source, /data-testid="nav-key-settings"/);
+  assert.match(source, /data-testid="card-key-settings"/);
+  assert.match(source, /RELAY_SECRET_KEY/);
+  assert.match(source, /MAILJET_API_KEY/);
+  assert.match(source, /MAILJET_SECRET_KEY/);
+  assert.match(source, /RELAY_TARGET_URL/);
+  assert.match(source, /type=\{setting\.type\}/);
+  assert.match(source, /never returned to the browser/);
+  assert.match(source, /Restart the API Server to apply the saved values/);
+  assert.match(source, /\{isSuperAdmin && \(/);
+});

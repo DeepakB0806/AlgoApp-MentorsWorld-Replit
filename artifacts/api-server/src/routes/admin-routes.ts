@@ -29,6 +29,13 @@ import {
   mergeLegacyV2ArchiveHistory,
   readLegacyV2ArchiveHistory,
 } from "../kotak-legacy-v2-archive";
+import {
+  APP_MANAGED_KEY_NAMES,
+  getAppManagedKeyStatuses,
+  isAppManagedKeySettingName,
+  saveAppManagedKeys,
+  type AppManagedKeyName,
+} from "../key-settings";
 
 const errorRouteInput = insertErrorRoutingSchema.extend({
   errorPattern: z.string().trim().max(500),
@@ -41,6 +48,64 @@ const errorRouteInput = insertErrorRoutingSchema.extend({
 }).strict();
 
 export function registerAdminRoutes(app: Express, storage: IStorage) {
+  app.get("/api/settings/key-settings", async (req, res) => {
+    if (!requireSuperAdmin(req, res)) return;
+    try {
+      res.json({ settings: await getAppManagedKeyStatuses(storage) });
+    } catch {
+      res.status(500).json({ error: "Failed to read Key Settings status" });
+    }
+  });
+
+  app.post("/api/settings/key-settings", async (req, res) => {
+    if (!requireSuperAdmin(req, res)) return;
+
+    const allowedKeys = new Set<string>(APP_MANAGED_KEY_NAMES);
+    const body = req.body;
+    if (
+      !body ||
+      typeof body !== "object" ||
+      Array.isArray(body) ||
+      Object.keys(body).some((key) => !allowedKeys.has(key)) ||
+      Object.values(body).some((value) => typeof value !== "string" || value.length > 4096)
+    ) {
+      res.status(400).json({ error: "Invalid Key Settings payload" });
+      return;
+    }
+
+    const updates = body as Partial<Record<AppManagedKeyName, string>>;
+    const changedKeys = APP_MANAGED_KEY_NAMES.filter(
+      (keyName) => typeof updates[keyName] === "string" && updates[keyName]!.trim() !== "",
+    );
+    if (changedKeys.length === 0) {
+      res.status(400).json({ error: "Enter at least one new value to save" });
+      return;
+    }
+
+    const relayUrl = updates.RELAY_TARGET_URL?.trim();
+    if (relayUrl) {
+      try {
+        const parsedUrl = new URL(relayUrl);
+        if (!["http:", "https:"].includes(parsedUrl.protocol) || parsedUrl.username || parsedUrl.password) {
+          throw new Error("invalid relay URL");
+        }
+      } catch {
+        res.status(400).json({ error: "Relay URL must be a valid HTTP or HTTPS URL without embedded credentials" });
+        return;
+      }
+    }
+
+    try {
+      await saveAppManagedKeys(storage, updates);
+      res.json({
+        settings: await getAppManagedKeyStatuses(storage),
+        restartRequired: true,
+      });
+    } catch {
+      res.status(500).json({ error: "Failed to save Key Settings" });
+    }
+  });
+
   app.get("/api/settings/mail", async (req, res) => {
     try {
       const apiKey = process.env.MAILJET_API_KEY || "";
@@ -100,6 +165,10 @@ export function registerAdminRoutes(app: Express, storage: IStorage) {
 
   app.get("/api/settings/:key", async (req, res) => {
     try {
+      if (isAppManagedKeySettingName(req.params.key)) {
+        res.status(404).json({ error: "Setting not found" });
+        return;
+      }
       const setting = await storage.getSetting(req.params.key);
       res.json(setting || { key: req.params.key, value: null });
     } catch (error) {
@@ -109,6 +178,10 @@ export function registerAdminRoutes(app: Express, storage: IStorage) {
 
   app.post("/api/settings/:key", async (req, res) => {
     try {
+      if (isAppManagedKeySettingName(req.params.key)) {
+        res.status(404).json({ error: "Setting not found" });
+        return;
+      }
       if (req.params.key === LEGACY_V2_ARCHIVED_SETTING || req.params.key === LEGACY_V2_HISTORY_SETTING) {
         return res.status(409).json({ error: "Legacy v2 archive state is managed only by the archive and restore actions." });
       }

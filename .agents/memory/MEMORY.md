@@ -7,3 +7,4 @@
 - [Kotak sandbox usage](kotak-sandbox-usage.md) — archive the unused UAT profile reversibly; checkpoints do not restore Production data.
 - [Exchange scheduling scope](exchange-scheduling-scope.md) — reduce compute per exchange outside configured sessions; never pause the whole site or infer exchanges from brokers.
 - [Team MFA baseline](team-mfa-baseline.md) — Team Member 2FA is confirmed working; preserve it while adding SuperAdmin MFA.
+- [App-managed key settings](app-managed-key-settings.md) — keep credential values write-only, SuperAdmin-only, and encrypted with a key derived from SESSION_SECRET.
