@@ -1769,6 +1769,9 @@ interface PFLEntry {
   exchange?: string;
   price?: number;
   orderId?: string;
+  webhookDataId?: string | null;
+  tradeId?: string | null;
+  failureStage?: string | null;
   executionTimeMs?: number;
 }
 
@@ -2083,6 +2086,105 @@ function ProcessFlowLogSheet({ isOpen, setIsOpen }: { isOpen: boolean; setIsOpen
         </div>
       </SheetContent>
     </Sheet>
+  );
+}
+
+function TradeFailureAuditCard() {
+  const { user } = useAuth();
+  const isSuperAdmin = (user as any)?.role === "super_admin" || (user as any)?.isSuperAdmin === true;
+  const auditQuery = useQuery<{ audits: PFLEntry[] }>({
+    queryKey: ["/api/admin/trade-failure-audits"],
+    queryFn: async () => {
+      const response = await fetch("/api/admin/trade-failure-audits?limit=50");
+      if (!response.ok) throw new Error("Failed to load trade failure audits");
+      return response.json();
+    },
+    enabled: isSuperAdmin,
+    refetchInterval: isSuperAdmin ? 30_000 : false,
+  });
+  if (!isSuperAdmin) return null;
+
+  const audits = auditQuery.data?.audits || [];
+  const formatTimestampIST = (timestamp: string) => {
+    const date = new Date(timestamp);
+    return Number.isNaN(date.getTime())
+      ? timestamp
+      : date.toLocaleString("en-IN", { timeZone: "Asia/Kolkata", hour12: false });
+  };
+  const outcomeLabel = (actionTaken: string) =>
+    actionTaken.replace(/^failure_audit_/, "").replaceAll("_", " ");
+  const outcomeStyle = (actionTaken: string) => {
+    if (actionTaken.includes("unresolved")) return "bg-amber-500/10 text-amber-400 border-amber-500/30";
+    if (actionTaken.includes("partial")) return "bg-orange-500/10 text-orange-400 border-orange-500/30";
+    return "bg-red-500/10 text-red-400 border-red-500/30";
+  };
+
+  return (
+    <Card className="mt-6" data-testid="card-trade-failure-audit">
+      <CardHeader>
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <CardTitle className="flex items-center gap-2">
+              <AlertTriangle className="h-5 w-5 text-destructive" />
+              Trade Failure Audit
+              {audits.length > 0 && <Badge variant="destructive">{audits.length}</Badge>}
+            </CardTitle>
+            <CardDescription>
+              Recent webhook trade outcomes with plan, order, and persisted trade correlations. Intentional holds and skips are labeled separately.
+            </CardDescription>
+          </div>
+          <Button
+            variant="outline"
+            size="sm"
+            aria-label="Refresh trade failure audit"
+            onClick={() => auditQuery.refetch()}
+            disabled={auditQuery.isFetching}
+          >
+            <RefreshCw className={`h-4 w-4 ${auditQuery.isFetching ? "animate-spin" : ""}`} />
+            <span className="ml-2 hidden sm:inline">Refresh</span>
+          </Button>
+        </div>
+      </CardHeader>
+      <CardContent>
+        {auditQuery.isLoading ? (
+          <p className="text-sm text-muted-foreground">Loading recent audits…</p>
+        ) : auditQuery.isError ? (
+          <Alert variant="destructive">
+            <AlertDescription>Trade failure audits could not be loaded. Refresh to retry.</AlertDescription>
+          </Alert>
+        ) : audits.length === 0 ? (
+          <p className="text-sm text-muted-foreground">No trade failures have been recorded.</p>
+        ) : (
+          <div className="space-y-3">
+            {audits.map((audit) => (
+              <article key={audit.id} className="rounded-lg border border-border/70 p-3 space-y-2" data-testid={`trade-failure-audit-${audit.id}`}>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge variant="outline" className={`capitalize ${outcomeStyle(audit.actionTaken)}`}>
+                    {outcomeLabel(audit.actionTaken)}
+                  </Badge>
+                  {audit.failureStage && <Badge variant="outline">{audit.failureStage.replaceAll("_", " ")}</Badge>}
+                  <span className="text-xs text-muted-foreground">{formatTimestampIST(audit.timestamp)} IST</span>
+                </div>
+                <div className="text-sm font-medium break-words">
+                  {audit.planName || audit.planId || "Unknown plan"}
+                  {audit.signalType ? <span className="ml-2 text-muted-foreground font-normal">· {audit.signalType.toUpperCase()}</span> : null}
+                  {audit.resolvedAction && audit.resolvedAction !== "N/A" ? (
+                    <span className="ml-2 text-muted-foreground font-normal">· {audit.resolvedAction}</span>
+                  ) : null}
+                </div>
+                <p className="text-sm text-muted-foreground break-words">{audit.message}</p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-x-4 gap-y-1 text-xs">
+                  <div className="break-all"><span className="text-muted-foreground">Webhook: </span>{audit.webhookDataId || "—"}</div>
+                  <div className="break-all"><span className="text-muted-foreground">Trade: </span>{audit.tradeId || "—"}</div>
+                  <div className="break-all"><span className="text-muted-foreground">Order: </span>{audit.orderId || "—"}</div>
+                  <div className="break-all"><span className="text-muted-foreground">Broker: </span>{audit.broker || "—"}</div>
+                </div>
+              </article>
+            ))}
+          </div>
+        )}
+      </CardContent>
+    </Card>
   );
 }
 
@@ -4729,6 +4831,8 @@ function BrokerConfigCard({ config, onDeleted, legacyV2Unavailable = false }: { 
 export default function BrokerApi() {
   const [showSetupGuide, setShowSetupGuide] = useState(false);
   const [isPflSheetOpen, setIsPflSheetOpen] = useState(false);
+  const { user } = useAuth();
+  const isSuperAdmin = (user as any)?.role === "super_admin" || (user as any)?.isSuperAdmin === true;
 
   const { data: brokerConfigs = [], isLoading } = useQuery<BrokerConfigView[]>({
     queryKey: ["/api/broker-configs", "includeArchived"],
@@ -4950,7 +5054,7 @@ export default function BrokerApi() {
                     </Badge>
                   )}
                 </h3>
-                <p className="text-xs text-muted-foreground">Trade signal processing decisions (in-memory, resets on restart)</p>
+                <p className="text-xs text-muted-foreground">Recent persisted trade signal processing decisions</p>
               </div>
             </div>
             <Button
@@ -4965,6 +5069,8 @@ export default function BrokerApi() {
           </div>
           <ProcessFlowLogSheet isOpen={isPflSheetOpen} setIsOpen={setIsPflSheetOpen} />
         </div>
+
+        {isSuperAdmin && <TradeFailureAuditCard />}
 
         <div className="mt-6">
           <ErrorLogCard />

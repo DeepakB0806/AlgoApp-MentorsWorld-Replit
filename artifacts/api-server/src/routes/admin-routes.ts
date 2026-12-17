@@ -387,6 +387,18 @@ export function registerAdminRoutes(app: Express, storage: IStorage) {
     }
   });
 
+  app.get("/api/admin/trade-failure-audits", async (req, res) => {
+    if (!requireSuperAdmin(req, res)) return;
+    res.setHeader("Cache-Control", "private, no-store");
+    const requestedLimit = Number.parseInt(String(req.query.limit ?? "50"), 10);
+    const limit = Number.isFinite(requestedLimit) ? Math.min(100, Math.max(1, requestedLimit)) : 50;
+    try {
+      return res.json({ audits: await storage.getTradeFailureAuditsFromDB(limit) });
+    } catch {
+      return res.status(500).json({ error: "Failed to fetch trade failure audits" });
+    }
+  });
+
   app.get("/api/admin/hsi/status", (_req, res) => {
     try {
       res.json(getHsiStatus());

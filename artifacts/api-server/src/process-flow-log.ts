@@ -16,6 +16,9 @@ export interface ProcessFlowEntry {
   exchange?: string;
   price?: number;
   orderId?: string;
+  webhookDataId?: string | null;
+  tradeId?: string | null;
+  failureStage?: string | null;
   executionTimeMs?: number;
 }
 
@@ -34,24 +37,8 @@ export function addProcessFlowLog(entry: Omit<ProcessFlowEntry, "id" | "timestam
   if (buffer.length > MAX_ENTRIES) {
     buffer = buffer.slice(0, MAX_ENTRIES);
   }
-  storage.addProcessFlowLogToDB({
-    id: log.id,
-    planId: log.planId,
-    planName: log.planName,
-    signalType: log.signalType,
-    alert: log.alert,
-    resolvedAction: log.resolvedAction,
-    blockType: log.blockType,
-    actionTaken: log.actionTaken,
-    message: log.message,
-    broker: log.broker,
-    ticker: log.ticker,
-    exchange: log.exchange,
-    price: log.price,
-    orderId: log.orderId,
-    executionTimeMs: log.executionTimeMs,
-    timestamp: log.timestamp,
-  }).catch((err: unknown) => {
+  const { id: _bufferId, ...persistedLog } = log;
+  storage.addProcessFlowLogToDB(persistedLog).catch((err: unknown) => {
     console.error("[PFL] DB write failed:", err);
   });
 }

@@ -5,6 +5,15 @@ import { tradingCache } from "../cache";
 import { resolveSignalFromActionMapper, resolveAllSignalsFromActionMapper, processTradeSignal } from "../te-kotak-neo-v3";
 import { getBaseUrlFromRequest } from "../services/email";
 import { parseNumeric } from "./helpers";
+import {
+  inferTradeFailureStage,
+  isFailureTradeStatus,
+  isUnresolvedTradeResult,
+  isUnresolvedTradeStatus,
+  sanitizeTradeFailureMessage,
+  summarizeWebhookTradeOutcome,
+  type WebhookTradeResultLike,
+} from "../webhook-trade-audit";
 
 // ── In-memory halt cache ──────────────────────────────────────────────────────
 // Prevents a DB SELECT on every incoming webhook during a signal barrage.
@@ -328,6 +337,12 @@ export function registerWebhookRoutes(app: Express, storage: IStorage) {
 
       const t3 = Date.now();
       let tradeResults: any[] = [];
+      const auditContexts: Array<{
+        result: WebhookTradeResultLike;
+        resolvedAction: string;
+        blockType: string;
+        signalType: string;
+      }> = [];
       let signalType = savedSignal.signalType || "hold";
 
       for (const linkedConfig of linkedConfigs) {
@@ -363,9 +378,27 @@ export function registerWebhookRoutes(app: Express, storage: IStorage) {
               isLegInterchange,
             });
             tradeResults.push(...results);
+            auditContexts.push(...results.map((result) => ({
+              result,
+              resolvedAction: signal.resolvedAction,
+              blockType: signal.blockType,
+              signalType: primarySignal.signalType,
+            })));
           } catch (ptError) {
             console.error(`Trade execution error for MC ${linkedConfig.id.slice(0,8)} ${signal.resolvedAction}@${signal.blockType}:`, ptError);
-            tradeResults.push({ success: false, action: "error", message: String(ptError) });
+            const result = {
+              success: false,
+              action: "error",
+              planId: "",
+              message: `Execution dispatch failed for ${linkedConfig.name || linkedConfig.id}: ${String(ptError)}`,
+            };
+            tradeResults.push(result);
+            auditContexts.push({
+              result,
+              resolvedAction: signal.resolvedAction,
+              blockType: signal.blockType,
+              signalType: primarySignal.signalType,
+            });
           }
         }
 
@@ -374,15 +407,161 @@ export function registerWebhookRoutes(app: Express, storage: IStorage) {
         }
       }
 
-      // Update saved signal with final processStatus
-      const anySuccess = tradeResults.some(r => r.success);
+      const hasActionableSignal =
+        signalType === "buy" ||
+        signalType === "sell" ||
+        parsedData.actionBinary === 1 ||
+        parsedData.actionBinary === 0;
+      const routingFailure = linkedConfigs.length === 0 && hasActionableSignal;
+      let relatedTrades: any[] = [];
+      let auditPersistenceWarning = false;
+      const hasPotentialFailure = routingFailure || tradeResults.some((result) =>
+        !result.success || result.action === "error" || isUnresolvedTradeResult(result),
+      );
+      if (savedSignal.id && hasPotentialFailure) {
+        try {
+          relatedTrades = await storage.getStrategyTradesByWebhookDataId(savedSignal.id);
+        } catch (lookupError) {
+          auditPersistenceWarning = true;
+          console.error("[WEBHOOK] Could not load trades for the immediate failure audit:", lookupError);
+        }
+      }
+
+      const unresolvedTradeCount = relatedTrades.filter((trade) => isUnresolvedTradeStatus(trade.status)).length;
+      const outcome = summarizeWebhookTradeOutcome(tradeResults, { routingFailure, unresolvedTradeCount });
+      const candidates: Array<{
+        result: WebhookTradeResultLike;
+        trade?: any;
+        resolvedAction: string;
+        blockType: string;
+        signalType: string;
+      }> = [];
+      const seenAuditKeys = new Set<string>();
+
+      const addAuditCandidate = (
+        result: WebhookTradeResultLike,
+        trade: any | undefined,
+        resolvedAction: string,
+        blockType: string,
+        candidateSignalType = signalType,
+      ) => {
+        const key = trade?.id
+          ? `trade:${trade.id}`
+          : `result:${result.planId || ""}:${result.orderId || ""}:${resolvedAction}:${blockType}:${result.message || ""}`;
+        if (seenAuditKeys.has(key)) return;
+        seenAuditKeys.add(key);
+        candidates.push({ result, trade, resolvedAction, blockType, signalType: candidateSignalType });
+      };
+
+      if (routingFailure) {
+        addAuditCandidate({
+          success: false,
+          action: "error",
+          planId: "",
+          message: "No active strategy configuration is linked to this webhook.",
+        }, undefined, "N/A", "routing", signalType);
+      }
+
+      for (const context of auditContexts) {
+        if (context.result.success && !isUnresolvedTradeResult(context.result)) continue;
+        const matchingTrades = relatedTrades.filter((trade) => {
+          if (context.result.trade?.id) return trade.id === context.result.trade.id;
+          if (!context.result.planId && !context.result.orderId) return false;
+          if (context.result.planId && trade.planId !== context.result.planId) return false;
+          if (context.result.orderId) return trade.orderId === context.result.orderId;
+          return isFailureTradeStatus(trade.status);
+        });
+        if (matchingTrades.length > 0) {
+          for (const trade of matchingTrades) {
+            addAuditCandidate(context.result, trade, context.resolvedAction, context.blockType, context.signalType);
+          }
+        } else {
+          addAuditCandidate(context.result, undefined, context.resolvedAction, context.blockType, context.signalType);
+        }
+      }
+
+      for (const trade of relatedTrades.filter((item) => isFailureTradeStatus(item.status))) {
+        const result: WebhookTradeResultLike = {
+          success: false,
+          action: trade.status === "close_failed" ? "close" : "error",
+          planId: trade.planId,
+          orderId: trade.orderId,
+          trade: { id: trade.id, status: trade.status, orderId: trade.orderId },
+          message: trade.rejectedReason || `Persisted trade status is ${trade.status}`,
+        };
+        addAuditCandidate(result, trade, trade.status === "close_failed" ? "EXIT" : "N/A", trade.blockType || "", signalType);
+      }
+
+      if (outcome === "skipped" && candidates.length === 0) {
+        const holdContext = auditContexts.find((context) => context.result.success && context.result.action === "hold");
+        addAuditCandidate(
+          holdContext?.result || {
+            success: true,
+            action: "hold",
+            planId: "",
+            message: "Webhook signal was intentionally held or produced no executable trade action.",
+          },
+          undefined,
+          holdContext?.resolvedAction || "HOLD",
+          holdContext?.blockType || "",
+          holdContext?.signalType || signalType,
+        );
+      }
+
+      for (const candidate of candidates) {
+        const trade = candidate.trade;
+        const result = candidate.result;
+        const planId = trade?.planId || result.planId || "";
+        const baseMessage = trade?.rejectedReason || result.message || `Persisted trade status is ${trade?.status || "failed"}`;
+        const message = [
+          `Outcome: ${outcome}.`,
+          trade?.status ? `Trade status: ${trade.status}.` : "",
+          sanitizeTradeFailureMessage(baseMessage),
+        ].filter(Boolean).join(" ");
+        try {
+          await storage.addProcessFlowLogToDB({
+            timestamp: new Date().toISOString(),
+            planId,
+            planName: planId || (routingFailure ? "No linked strategy" : "Unknown plan"),
+            signalType: candidate.signalType || signalType,
+            alert: String(parsedData.alert || (payload as any)?.action || ""),
+            resolvedAction: candidate.resolvedAction || "N/A",
+            blockType: candidate.blockType || "",
+            actionTaken: `failure_audit_${outcome}`,
+            message: message.slice(0, 1200),
+            broker: result.broker || trade?.brokerName || "unknown",
+            ticker: trade?.tradingSymbol || (payload as any)?.ticker || undefined,
+            exchange: trade?.exchange || parsedData.exchange || undefined,
+            price: trade?.price ?? undefined,
+            orderId: trade?.orderId || result.orderId || result.trade?.orderId || undefined,
+            webhookDataId: savedSignal.id || null,
+            tradeId: trade?.id || result.trade?.id || null,
+            failureStage: outcome === "skipped" ? "intentional_hold" : inferTradeFailureStage(result, trade?.status),
+            executionTimeMs: result.executionTimeMs,
+          });
+        } catch (auditError) {
+          auditPersistenceWarning = true;
+          console.error("[WEBHOOK] Immediate trade failure audit could not be persisted:", auditError);
+        }
+      }
+
+      // Keep the existing startup recovery contract: only successful result batches are marked processed,
+      // while a webhook with no returned results remains pending for the existing recovery path.
       if (savedSignal.id) {
-        storage.updateWebhookData(savedSignal.id, {
-          isProcessed: anySuccess,
-          processStatus: anySuccess ? "success" : (tradeResults.length === 0 ? "pending" : "failed"),
-          processedAt: anySuccess ? new Date().toISOString() : undefined,
-          signalType,
-        }).catch(err => console.error("[WEBHOOK] Signal status update failed:", err));
+        try {
+          const anySuccess = tradeResults.some((result) => result.success);
+          await storage.updateWebhookData(savedSignal.id, {
+            isProcessed: anySuccess,
+            processStatus: tradeResults.length === 0 ? "pending" : outcome,
+            processedAt: anySuccess ? new Date().toISOString() : undefined,
+            signalType,
+          });
+        } catch (statusError) {
+          auditPersistenceWarning = true;
+          console.error("[WEBHOOK] Signal status update failed:", statusError);
+        }
+      } else if (candidates.length > 0) {
+        auditPersistenceWarning = true;
       }
 
       timing.trade_execute_ms = Date.now() - t3;
@@ -394,6 +573,8 @@ export function registerWebhookRoutes(app: Express, storage: IStorage) {
         message: "Webhook processed successfully",
         action: parsedData.actionBinary === 1 ? "BUY" : parsedData.actionBinary === 0 ? "SELL" : "UNKNOWN",
         signal: signalType,
+        executionOutcome: outcome,
+        auditPersistenceWarning: auditPersistenceWarning || undefined,
         trades: tradeResults.length > 0 ? tradeResults : undefined,
         timing,
       });
@@ -410,8 +591,10 @@ export function registerWebhookRoutes(app: Express, storage: IStorage) {
               webhookId,
               timestamp: new Date().toISOString(),
               payload: JSON.stringify(payload),
-              status: "success",
-              response: "Alert received and processed",
+              status: outcome,
+              response: outcome === "success"
+                ? "Alert received and processed"
+                : `Webhook accepted; trade outcome: ${outcome}`,
               executionTime: timing.total_hot_path_ms,
               ipAddress,
               userAgent,

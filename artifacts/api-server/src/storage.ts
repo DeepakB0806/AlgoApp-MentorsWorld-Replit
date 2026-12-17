@@ -1,5 +1,5 @@
 import { randomUUID, randomBytes } from "crypto";
-import { eq, desc, and, or, inArray, lt, ne, sql, isNotNull, isNull, gt } from "drizzle-orm";
+import { eq, desc, and, or, inArray, lt, ne, sql, isNotNull, isNull, gt, not } from "drizzle-orm";
 import { db } from "./db";
 import { 
   strategies, webhooks, webhookLogs, webhookStatusLogs, webhookData, appSettings, keySettings, brokerConfigs, webhookRegistry,
@@ -36,6 +36,14 @@ import {
   type Position, type Order, type Holding, type PortfolioSummary
 } from "@workspace/db";
 import { authAuditEvents, authMfaRecoveryEvents } from "./models/auth";
+
+const TRADE_FAILURE_AUDIT_ACTIONS = [
+  "failure_audit_partial_failure",
+  "failure_audit_failed",
+  "failure_audit_unresolved",
+  "failure_audit_partial_unresolved",
+  "failure_audit_skipped",
+];
 
 // Generate a short unique code for webhooks (6 alphanumeric chars)
 function generateUniqueCode(): string {
@@ -159,6 +167,7 @@ export interface IStorage {
   // Strategy Trades - records trades executed by strategy plans
   getStrategyTrade(id: string): Promise<StrategyTrade | undefined>;
   getStrategyTradesByPlan(planId: string): Promise<StrategyTrade[]>;
+  getStrategyTradesByWebhookDataId(webhookDataId: string): Promise<StrategyTrade[]>;
   getOpenTradesByPlan(planId: string): Promise<StrategyTrade[]>;
   getUnclosedTradesByPlan(planId: string): Promise<StrategyTrade[]>;
   getUnresolvedTradesByPlan(planId: string): Promise<StrategyTrade[]>;
@@ -213,6 +222,7 @@ export interface IStorage {
   addProcessFlowLogToDB(log: InsertProcessFlowLog): Promise<ProcessFlowLog>;
   getProcessFlowLogsFromDB(planId?: string, limit?: number): Promise<ProcessFlowLog[]>;
   getProcessFlowPlansFromDB(): Promise<{ planId: string; planName: string; count: number }[]>;
+  getTradeFailureAuditsFromDB(limit?: number): Promise<ProcessFlowLog[]>;
   deleteProcessFlowLogsOlderThan(days: number): Promise<number>;
 
   // Error Routing
@@ -1075,6 +1085,12 @@ export class DatabaseStorage implements IStorage {
     return await db.select().from(strategyTrades).where(eq(strategyTrades.planId, planId)).orderBy(desc(strategyTrades.createdAt));
   }
 
+  async getStrategyTradesByWebhookDataId(webhookDataId: string): Promise<StrategyTrade[]> {
+    return await db.select().from(strategyTrades)
+      .where(eq(strategyTrades.webhookDataId, webhookDataId))
+      .orderBy(desc(strategyTrades.createdAt));
+  }
+
   async getOpenTradesByPlan(planId: string): Promise<StrategyTrade[]> {
     return await db.select().from(strategyTrades)
       .where(and(
@@ -1815,11 +1831,15 @@ export class DatabaseStorage implements IStorage {
   async getProcessFlowLogsFromDB(planId?: string, limit = 100): Promise<ProcessFlowLog[]> {
     if (planId) {
       return await db.select().from(processFlowLogs)
-        .where(eq(processFlowLogs.planId, planId))
+        .where(and(
+          eq(processFlowLogs.planId, planId),
+          not(inArray(processFlowLogs.actionTaken, TRADE_FAILURE_AUDIT_ACTIONS)),
+        ))
         .orderBy(desc(processFlowLogs.timestamp))
         .limit(limit);
     }
     return await db.select().from(processFlowLogs)
+      .where(not(inArray(processFlowLogs.actionTaken, TRADE_FAILURE_AUDIT_ACTIONS)))
       .orderBy(desc(processFlowLogs.timestamp))
       .limit(limit);
   }
@@ -1830,9 +1850,17 @@ export class DatabaseStorage implements IStorage {
       planName: processFlowLogs.planName,
       count: sql<number>`cast(count(*) as int)`,
     }).from(processFlowLogs)
+      .where(not(inArray(processFlowLogs.actionTaken, TRADE_FAILURE_AUDIT_ACTIONS)))
       .groupBy(processFlowLogs.planId, processFlowLogs.planName)
       .orderBy(desc(sql`count(*)`));
     return rows;
+  }
+
+  async getTradeFailureAuditsFromDB(limit = 50): Promise<ProcessFlowLog[]> {
+    return await db.select().from(processFlowLogs)
+      .where(inArray(processFlowLogs.actionTaken, TRADE_FAILURE_AUDIT_ACTIONS))
+      .orderBy(desc(processFlowLogs.timestamp))
+      .limit(limit);
   }
 
   async deleteProcessFlowLogsOlderThan(days: number): Promise<number> {

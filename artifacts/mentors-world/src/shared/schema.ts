@@ -454,7 +454,7 @@ export const webhookData = pgTable("webhook_data", {
   signalType: text("signal_type"), // "buy", "sell", "hold"
   isProcessed: boolean("is_processed").default(false),
   processedAt: text("processed_at"),
-  processStatus: text("process_status").default("pending"), // 'pending'|'success'|'failed'|'expired'
+  processStatus: text("process_status").default("pending"), // pending|success|partial_failure|failed|unresolved|partial_unresolved|skipped|expired
 }, (table) => [
   index("idx_webhook_data_webhook_id").on(table.webhookId),
   index("idx_webhook_data_strategy_id").on(table.strategyId),
@@ -547,11 +547,16 @@ export const processFlowLogs = pgTable("process_flow_logs", {
   exchange: text("exchange"),
   price: real("price"),
   orderId: text("order_id"),
+  webhookDataId: varchar("webhook_data_id", { length: 36 }).references(() => webhookData.id, { onDelete: "set null" }),
+  tradeId: varchar("trade_id", { length: 36 }).references(() => strategyTrades.id, { onDelete: "set null" }),
+  failureStage: text("failure_stage"),
   executionTimeMs: integer("execution_time_ms"),
   timestamp: text("timestamp").notNull(),
 }, (t) => [
   index("pfl_plan_id_idx").on(t.planId),
   index("pfl_timestamp_idx").on(t.timestamp),
+  index("pfl_webhook_timestamp_idx").on(t.webhookDataId, t.timestamp),
+  index("pfl_trade_timestamp_idx").on(t.tradeId, t.timestamp),
 ]);
 
 export const insertProcessFlowLogSchema = createInsertSchema(processFlowLogs).omit({ id: true });
