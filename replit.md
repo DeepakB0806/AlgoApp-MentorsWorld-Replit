@@ -66,6 +66,8 @@ An automated algorithmic trading platform integrating with Kotak Neo broker API.
 
 _Populate as you build — explicit user instructions worth remembering across sessions._
 
+- Keep trade-failure audits inside the Process Flow Log rather than as a separate card, and highlight failures in red.
+
 ## Multi-broker scaling model
 
 The platform is designed to scale to multiple brokers without changing the core strategy or fit-check logic:

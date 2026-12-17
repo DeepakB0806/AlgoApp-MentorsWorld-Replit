@@ -380,3 +380,20 @@ test("Key Settings allow Super Admin reveal and copy with collapsible Relay and 
   assert.match(transferCrypto, /AES-256-GCM/);
   assert.match(transferCrypto, /PBKDF2-SHA-256/);
 });
+
+test("Process Flow Log includes SuperAdmin audits and highlights failures in red", async () => {
+  const source = await readSource("pages/broker-api.tsx");
+
+  assert.match(source, /Process Flow Log[\s\S]*?Persisted execution steps and correlated trade-failure audits/);
+  assert.match(source, /api\/admin\/trade-failure-audits\?limit=50/);
+  assert.match(source, /enabled: isSuperAdmin/);
+  assert.match(source, /const auditEntries = isSuperAdmin \? auditQuery\.data\?\.audits \|\| \[\] : \[\]/);
+  assert.match(source, /auditError=\{isSuperAdmin && auditQuery\.isError\}/);
+  assert.match(source, /data-failure=\{isFailureEntry\(log\.actionTaken\) \? "true" : "false"\}/);
+  assert.match(source, /bg-red-500\/5 border-l-2 border-l-red-500/);
+  assert.match(source, /failure audit skipped/);
+  assert.match(source, /Failure details/);
+  assert.match(source, /Broker Error Evidence/);
+  assert.doesNotMatch(source, /function TradeFailureAuditCard/);
+  assert.doesNotMatch(source, /\{isSuperAdmin && <TradeFailureAuditCard \/>}/);
+});

@@ -1787,6 +1787,12 @@ interface PFLEntry {
   }>;
 }
 
+async function fetchTradeFailureAudits(): Promise<{ audits: PFLEntry[] }> {
+  const response = await fetch("/api/admin/trade-failure-audits?limit=50");
+  if (!response.ok) throw new Error("Failed to load trade failure audits");
+  return response.json();
+}
+
 function ScripMasterCard({ brokerConfigs }: { brokerConfigs: BrokerConfigView[] }) {
   const { toast } = useToast();
   const [isDownloading, setIsDownloading] = useState(false);
@@ -1890,7 +1896,19 @@ interface PFLPlan {
   count: number;
 }
 
-function ProcessFlowLogSheet({ isOpen, setIsOpen }: { isOpen: boolean; setIsOpen: (v: boolean) => void }) {
+function ProcessFlowLogSheet({
+  isOpen,
+  setIsOpen,
+  audits,
+  auditLoading,
+  auditError,
+}: {
+  isOpen: boolean;
+  setIsOpen: (v: boolean) => void;
+  audits: PFLEntry[];
+  auditLoading: boolean;
+  auditError: boolean;
+}) {
   const [selectedPlan, setSelectedPlan] = useState<string>("all");
   const [expandedView, setExpandedView] = useState(false);
   const { toast } = useToast();
@@ -1902,14 +1920,35 @@ function ProcessFlowLogSheet({ isOpen, setIsOpen }: { isOpen: boolean; setIsOpen
         ? "/api/process-flow-logs?limit=100"
         : `/api/process-flow-logs/${selectedPlan}?limit=100`;
       const res = await fetch(url);
+      if (!res.ok) throw new Error("Failed to load process flow logs");
       return res.json();
     },
     refetchInterval: isOpen ? 30000 : false,
   });
 
-  const logs = pflQuery.data?.logs || [];
-  const plans = pflQuery.data?.plans || [];
-  const total = pflQuery.data?.total || 0;
+  const auditRows = audits.filter(
+    (audit) => selectedPlan === "all" || audit.planId === selectedPlan,
+  );
+  const logs = [...(pflQuery.data?.logs || []), ...auditRows]
+    .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+  const plans = [...(pflQuery.data?.plans || [])];
+  for (const audit of audits) {
+    if (!audit.planId) continue;
+    const existingPlan = plans.find((plan) => plan.planId === audit.planId);
+    if (existingPlan) {
+      existingPlan.count += 1;
+    } else {
+      plans.push({ planId: audit.planId, planName: audit.planName || audit.planId, count: 1 });
+    }
+  }
+  const total = (pflQuery.data?.total || 0) + auditRows.length;
+  const isLoading = pflQuery.isLoading || auditLoading;
+
+  const isFailureEntry = (actionTaken: string) => {
+    const normalized = actionTaken.toLowerCase().replaceAll("_", " ");
+    if (normalized === "failure audit skipped") return false;
+    return /(error|fail|failure|reject|cancel|unresolved|rollback|dropped|retry or review)/.test(normalized);
+  };
 
   const formatTimestampIST = (ts: string) => {
     try {
@@ -1922,6 +1961,13 @@ function ProcessFlowLogSheet({ isOpen, setIsOpen }: { isOpen: boolean; setIsOpen
   };
 
   const getResultBadge = (action: string) => {
+    if (action.toLowerCase() === "failure_audit_skipped") {
+      return <Badge variant="outline" className="text-[10px] bg-amber-500/10 text-amber-400 border-amber-500/30">SKIPPED</Badge>;
+    }
+    if (isFailureEntry(action)) {
+      const label = action.replace(/^failure_audit_/, "").replaceAll("_", " ").toUpperCase();
+      return <Badge variant="outline" className="text-[10px] bg-red-500/10 text-red-400 border-red-500/40" data-testid="badge-pfl-failure">{label}</Badge>;
+    }
     switch (action) {
       case "open":
         return <Badge variant="outline" className="text-[10px] bg-emerald-500/10 text-emerald-400 border-emerald-500/30" data-testid={`badge-pfl-${action}`}>OPEN</Badge>;
@@ -1941,16 +1987,23 @@ function ProcessFlowLogSheet({ isOpen, setIsOpen }: { isOpen: boolean; setIsOpen
       toast({ title: "No data to export", variant: "destructive" });
       return;
     }
-    const headers = ["Time (IST)", "Plan", "Alert", "Signal", "Action", "Block", "Result", "Message", "Order ID", "ms"];
+    const headers = ["Time (IST)", "Plan", "Alert", "Signal", "Action", "Block", "Result", "Message", "Failure Stage", "Webhook Data ID", "Trade ID", "Order ID", "Broker", "Broker Error Evidence", "ms"];
     const planName = selectedPlan === "all"
       ? "All"
       : plans.find((p) => p.planId === selectedPlan)?.planName || selectedPlan;
     const csvContent = [
       headers.join(","),
       ...logs.map((log) => {
-        const esc = (v: string) => v.replace(/"/g, '""');
+        const esc = (v: unknown) => {
+          const value = String(v ?? "-");
+          const safeValue = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+          return safeValue.replace(/"/g, '""');
+        };
         const time = formatTimestampIST(log.timestamp);
-        return `"${esc(time)}","${esc(log.planName || "-")}","${esc(log.alert || "-")}","${esc(log.signalType || "-")}","${esc(log.resolvedAction || "-")}","${esc(log.blockType || "-")}","${esc(log.actionTaken || "-")}","${esc(log.message || "-")}","${esc(log.orderId || "-")}","${log.executionTimeMs ?? "-"}"`;
+        const brokerEvidence = (log.brokerErrors || [])
+          .map((event) => `${event.operation} / ${event.source}: ${event.kotakStatus || "-"} ${event.kotakCode || ""} ${event.errorMessage || ""}`.trim())
+          .join(" | ");
+        return `"${esc(time)}","${esc(log.planName)}","${esc(log.alert)}","${esc(log.signalType)}","${esc(log.resolvedAction)}","${esc(log.blockType)}","${esc(log.actionTaken)}","${esc(log.message)}","${esc(log.failureStage)}","${esc(log.webhookDataId)}","${esc(log.tradeId)}","${esc(log.orderId)}","${esc(log.broker)}","${esc(brokerEvidence)}","${log.executionTimeMs ?? "-"}"`;
       }),
     ].join("\n");
     const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
@@ -1982,7 +2035,7 @@ function ProcessFlowLogSheet({ isOpen, setIsOpen }: { isOpen: boolean; setIsOpen
                 )}
               </SheetTitle>
               <SheetDescription>
-                Trade signal processing decisions (in-memory, resets on restart)
+                Persisted execution steps and correlated trade-failure audits
               </SheetDescription>
             </div>
             <div className="flex items-center gap-2 shrink-0">
@@ -2037,17 +2090,20 @@ function ProcessFlowLogSheet({ isOpen, setIsOpen }: { isOpen: boolean; setIsOpen
             <Button
               variant="outline"
               size="sm"
-              onClick={() => queryClient.invalidateQueries({ queryKey: ["/api/process-flow-logs", selectedPlan] })}
-              disabled={pflQuery.isLoading}
+              onClick={() => {
+                queryClient.invalidateQueries({ queryKey: ["/api/process-flow-logs", selectedPlan] });
+                queryClient.invalidateQueries({ queryKey: ["/api/admin/trade-failure-audits"] });
+              }}
+              disabled={isLoading}
               data-testid="button-refresh-pfl"
             >
-              <RefreshCw className={`w-4 h-4 mr-1 ${pflQuery.isLoading ? "animate-spin" : ""}`} />
+              <RefreshCw className={`w-4 h-4 mr-1 ${isLoading ? "animate-spin" : ""}`} />
               Refresh
             </Button>
           </div>
 
           <div className="flex-1 min-h-0 overflow-auto border border-border rounded-md">
-            {pflQuery.isLoading ? (
+            {isLoading ? (
               <div className="flex items-center justify-center py-12">
                 <Loader2 className="w-5 h-5 animate-spin text-muted-foreground" />
                 <span className="ml-2 text-sm text-muted-foreground">Loading process flow logs...</span>
@@ -2076,7 +2132,12 @@ function ProcessFlowLogSheet({ isOpen, setIsOpen }: { isOpen: boolean; setIsOpen
                 </thead>
                 <tbody>
                   {logs.map((log) => (
-                    <tr key={log.id} className="border-b border-border/50 last:border-0 hover:bg-muted/20" data-testid={`row-pfl-${log.id}`}>
+                    <tr
+                      key={log.id}
+                      className={`border-b border-border/50 last:border-0 hover:bg-muted/20 ${isFailureEntry(log.actionTaken) ? "bg-red-500/5 border-l-2 border-l-red-500" : ""}`}
+                      data-testid={`row-pfl-${log.id}`}
+                      data-failure={isFailureEntry(log.actionTaken) ? "true" : "false"}
+                    >
                       <td className="py-2 px-3 font-mono whitespace-nowrap text-muted-foreground">{formatTimestampIST(log.timestamp)}</td>
                       <td className="py-2 px-3 whitespace-nowrap font-medium">{log.planName}</td>
                       <td className="py-2 px-3 whitespace-nowrap font-mono text-blue-400">{log.alert || "—"}</td>
@@ -2086,7 +2147,31 @@ function ProcessFlowLogSheet({ isOpen, setIsOpen }: { isOpen: boolean; setIsOpen
                       <td className="py-2 px-3 whitespace-nowrap font-mono">{log.resolvedAction}</td>
                       <td className="py-2 px-3 whitespace-nowrap text-muted-foreground text-[10px]">{log.blockType || "—"}</td>
                       <td className="py-2 px-3">{getResultBadge(log.actionTaken)}</td>
-                      <td className="py-2 px-3 max-w-[300px] truncate" title={log.message}>{log.message}</td>
+                      <td className="py-2 px-3 max-w-[300px]">
+                        <div className="truncate" title={log.message}>{log.message}</div>
+                        {(log.webhookDataId || log.tradeId || log.failureStage || (log.brokerErrors && log.brokerErrors.length > 0)) && (
+                          <details className="mt-1">
+                            <summary className="cursor-pointer text-blue-400">Failure details</summary>
+                            <div className="mt-2 space-y-2 whitespace-normal break-words rounded-md bg-muted/40 p-2">
+                              <div className="grid grid-cols-1 gap-1 text-muted-foreground">
+                                {log.failureStage && <span>Stage: {log.failureStage.replaceAll("_", " ")}</span>}
+                                <span>Webhook: {log.webhookDataId || "—"}</span>
+                                <span>Trade: {log.tradeId || "—"}</span>
+                                <span>Order: {log.orderId || "—"}</span>
+                                <span>Broker: {log.broker || "—"}</span>
+                              </div>
+                              {log.brokerErrors?.map((event) => (
+                                <div key={event.id} className="border-t border-border/60 pt-2">
+                                  <div className="text-muted-foreground">
+                                    {event.operation} · {event.source} · HTTP {event.httpStatus ?? "—"} · Kotak {event.kotakStatus || "—"} / {event.kotakCode || "—"} · {event.reconciliationStatus}
+                                  </div>
+                                  {event.errorMessage && <p className="mt-1">{event.errorMessage}</p>}
+                                </div>
+                              ))}
+                            </div>
+                          </details>
+                        )}
+                      </td>
                       <td className="py-2 px-3 whitespace-nowrap font-mono text-muted-foreground">{log.orderId || "—"}</td>
                       <td className="py-2 px-3 whitespace-nowrap font-mono text-muted-foreground">{log.executionTimeMs ?? "—"}</td>
                     </tr>
@@ -2095,124 +2180,14 @@ function ProcessFlowLogSheet({ isOpen, setIsOpen }: { isOpen: boolean; setIsOpen
               </table>
             )}
           </div>
+          {auditError && (
+            <Alert variant="destructive">
+              <AlertDescription>Failure audit details could not be loaded. The standard Process Flow Log remains available; refresh to retry.</AlertDescription>
+            </Alert>
+          )}
         </div>
       </SheetContent>
     </Sheet>
-  );
-}
-
-function TradeFailureAuditCard() {
-  const { user } = useAuth();
-  const isSuperAdmin = (user as any)?.role === "super_admin" || (user as any)?.isSuperAdmin === true;
-  const auditQuery = useQuery<{ audits: PFLEntry[] }>({
-    queryKey: ["/api/admin/trade-failure-audits"],
-    queryFn: async () => {
-      const response = await fetch("/api/admin/trade-failure-audits?limit=50");
-      if (!response.ok) throw new Error("Failed to load trade failure audits");
-      return response.json();
-    },
-    enabled: isSuperAdmin,
-    refetchInterval: isSuperAdmin ? 30_000 : false,
-  });
-  if (!isSuperAdmin) return null;
-
-  const audits = auditQuery.data?.audits || [];
-  const formatTimestampIST = (timestamp: string) => {
-    const date = new Date(timestamp);
-    return Number.isNaN(date.getTime())
-      ? timestamp
-      : date.toLocaleString("en-IN", { timeZone: "Asia/Kolkata", hour12: false });
-  };
-  const outcomeLabel = (actionTaken: string) =>
-    actionTaken.replace(/^failure_audit_/, "").replaceAll("_", " ");
-  const outcomeStyle = (actionTaken: string) => {
-    if (actionTaken.includes("unresolved")) return "bg-amber-500/10 text-amber-400 border-amber-500/30";
-    if (actionTaken.includes("partial")) return "bg-orange-500/10 text-orange-400 border-orange-500/30";
-    return "bg-red-500/10 text-red-400 border-red-500/30";
-  };
-
-  return (
-    <Card className="mt-6" data-testid="card-trade-failure-audit">
-      <CardHeader>
-        <div className="flex items-start justify-between gap-3">
-          <div>
-            <CardTitle className="flex items-center gap-2">
-              <AlertTriangle className="h-5 w-5 text-destructive" />
-              Trade Failure Audit
-              {audits.length > 0 && <Badge variant="destructive">{audits.length}</Badge>}
-            </CardTitle>
-            <CardDescription>
-              Recent webhook trade outcomes with plan, order, and persisted trade correlations. Intentional holds and skips are labeled separately.
-            </CardDescription>
-          </div>
-          <Button
-            variant="outline"
-            size="sm"
-            aria-label="Refresh trade failure audit"
-            onClick={() => auditQuery.refetch()}
-            disabled={auditQuery.isFetching}
-          >
-            <RefreshCw className={`h-4 w-4 ${auditQuery.isFetching ? "animate-spin" : ""}`} />
-            <span className="ml-2 hidden sm:inline">Refresh</span>
-          </Button>
-        </div>
-      </CardHeader>
-      <CardContent>
-        {auditQuery.isLoading ? (
-          <p className="text-sm text-muted-foreground">Loading recent audits…</p>
-        ) : auditQuery.isError ? (
-          <Alert variant="destructive">
-            <AlertDescription>Trade failure audits could not be loaded. Refresh to retry.</AlertDescription>
-          </Alert>
-        ) : audits.length === 0 ? (
-          <p className="text-sm text-muted-foreground">No trade failures have been recorded.</p>
-        ) : (
-          <div className="space-y-3">
-            {audits.map((audit) => (
-              <article key={audit.id} className="rounded-lg border border-border/70 p-3 space-y-2" data-testid={`trade-failure-audit-${audit.id}`}>
-                <div className="flex flex-wrap items-center gap-2">
-                  <Badge variant="outline" className={`capitalize ${outcomeStyle(audit.actionTaken)}`}>
-                    {outcomeLabel(audit.actionTaken)}
-                  </Badge>
-                  {audit.failureStage && <Badge variant="outline">{audit.failureStage.replaceAll("_", " ")}</Badge>}
-                  <span className="text-xs text-muted-foreground">{formatTimestampIST(audit.timestamp)} IST</span>
-                </div>
-                <div className="text-sm font-medium break-words">
-                  {audit.planName || audit.planId || "Unknown plan"}
-                  {audit.signalType ? <span className="ml-2 text-muted-foreground font-normal">· {audit.signalType.toUpperCase()}</span> : null}
-                  {audit.resolvedAction && audit.resolvedAction !== "N/A" ? (
-                    <span className="ml-2 text-muted-foreground font-normal">· {audit.resolvedAction}</span>
-                  ) : null}
-                </div>
-                <p className="text-sm text-muted-foreground break-words">{audit.message}</p>
-                <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-x-4 gap-y-1 text-xs">
-                  <div className="break-all"><span className="text-muted-foreground">Webhook: </span>{audit.webhookDataId || "—"}</div>
-                  <div className="break-all"><span className="text-muted-foreground">Trade: </span>{audit.tradeId || "—"}</div>
-                  <div className="break-all"><span className="text-muted-foreground">Order: </span>{audit.orderId || "—"}</div>
-                  <div className="break-all"><span className="text-muted-foreground">Broker: </span>{audit.broker || "—"}</div>
-                </div>
-                {audit.brokerErrors && audit.brokerErrors.length > 0 && (
-                  <div className="space-y-2 border-t border-border/60 pt-2" data-testid={`trade-failure-broker-evidence-${audit.id}`}>
-                    <div className="text-xs font-medium">Matched broker-error evidence</div>
-                    {audit.brokerErrors.map((event) => (
-                      <div key={event.id} className="rounded-md bg-muted/40 p-2 text-xs">
-                        <div className="flex flex-wrap gap-x-3 gap-y-1 text-muted-foreground">
-                          <span>{event.operation} · {event.source}</span>
-                          <span>HTTP {event.httpStatus ?? "—"}</span>
-                          <span>Kotak {event.kotakStatus || "—"} / {event.kotakCode || "—"}</span>
-                          <span>{event.reconciliationStatus}</span>
-                        </div>
-                        {event.errorMessage && <p className="mt-1 break-words">{event.errorMessage}</p>}
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </article>
-            ))}
-          </div>
-        )}
-      </CardContent>
-    </Card>
   );
 }
 
@@ -4887,6 +4862,14 @@ export default function BrokerApi() {
     select: (data: { logs: PFLEntry[]; plans: PFLPlan[]; total: number }) => data.total,
     refetchInterval: 30000,
   });
+  const auditQuery = useQuery<{ audits: PFLEntry[] }>({
+    queryKey: ["/api/admin/trade-failure-audits"],
+    queryFn: fetchTradeFailureAudits,
+    enabled: isSuperAdmin,
+    refetchInterval: isSuperAdmin ? 30000 : false,
+  });
+  const auditEntries = isSuperAdmin ? auditQuery.data?.audits || [] : [];
+  const pflDisplayTotal = pflTotal + auditEntries.length;
 
   const { toast } = useToast();
 
@@ -5076,13 +5059,13 @@ export default function BrokerApi() {
               <div>
                 <h3 className="text-2xl font-semibold leading-none tracking-tight flex items-center gap-2">
                   Process Flow Log
-                  {pflTotal > 0 && (
+                  {pflDisplayTotal > 0 && (
                     <Badge variant="secondary" className="font-mono text-[10px] px-1.5 py-0 h-4" data-testid="badge-pfl-count">
-                      {pflTotal}
+                      {pflDisplayTotal}
                     </Badge>
                   )}
                 </h3>
-                <p className="text-xs text-muted-foreground">Recent persisted trade signal processing decisions</p>
+                <p className="text-xs text-muted-foreground">Recent execution trace and correlated failure audits</p>
               </div>
             </div>
             <Button
@@ -5095,10 +5078,14 @@ export default function BrokerApi() {
               Open Log Viewer
             </Button>
           </div>
-          <ProcessFlowLogSheet isOpen={isPflSheetOpen} setIsOpen={setIsPflSheetOpen} />
+          <ProcessFlowLogSheet
+            isOpen={isPflSheetOpen}
+            setIsOpen={setIsPflSheetOpen}
+            audits={auditEntries}
+            auditLoading={auditQuery.isLoading}
+            auditError={isSuperAdmin && auditQuery.isError}
+          />
         </div>
-
-        {isSuperAdmin && <TradeFailureAuditCard />}
 
         <div className="mt-6">
           <ErrorLogCard />
