@@ -1158,3 +1158,20 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 2. Margin logs must explicitly report `[source=SFeed index_value=... age=...ms]` when SFeed is fresh, or `[source=ScripMaster parity fallback; SFeed absent|stale]` when falling back.
 3. Invalid legs or missing contracts/premiums must log `invalid margin inputs (...); skipping DB update` and leave `strategy_plans.estimated_margin` untouched.
 4. Run `pnpm --filter @workspace/api-server run test:kotak` and `pnpm run test:regression-gates` to verify all 61 Kotak/SFeed/margin checks pass without placing broker orders.
+
+### [MILESTONE] Complete the per-UCC Dashboard and strategy risk audit — verified 2026-12-17
+
+**Task:** #393 — Audit Per-UCC Dashboard and Strategy Risk
+
+**What changed:** Completed a read-only audit of subscriber/UCC access, Dashboard data lineage, SFeed/HSI/REST roles, and SL/PT/MTM/TSL calculations. The report identifies missing per-subscriber server-side scoping, symbol-only quote and strategy matching, a TSL restart baseline risk, and limits on what could be verified from Development and Production.
+
+**Key files:**
+- `docs/audits/per-ucc-dashboard-strategy-risk-2026-12-17.md` — evidence, cadence/source matrix, calculation trace, segment coverage, limitations, and recommendations.
+- `replit.md` — this audit milestone and follow-up diagnostics.
+
+**How it works:** Development database queries returned aggregate counts only (2 broker profiles, 1 UCC, 6 plans, 6 trades, 3 daily-P&L rows). Production database access was denied for lack of an authenticated read-only user, and no live broker account was queried. Code inspection shows SFeed for live quotes, HSI for order/fill events, and REST for account snapshots/reconciliation; their current cache, authorization, and risk calculation limitations are documented in the report.
+
+**Diagnostic — before relying on subscriber dashboards or risk values:**
+1. Verify distinct test subscribers can access only their assigned broker profile and cannot receive another profile's API response or SSE events.
+2. Compare a trade's immutable fill, high-water mark, current stop, and activation/lock state across a controlled server restart; do not place a live order for this check.
+3. Repeat broker-to-project reconciliation with authenticated Production read-only access and an explicitly authorized broker sample; current Production and live-account results remain unverified.
