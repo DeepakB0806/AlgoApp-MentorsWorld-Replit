@@ -9,3 +9,4 @@
 - [Team MFA baseline](team-mfa-baseline.md) — Team Member 2FA is confirmed working; preserve it while adding SuperAdmin MFA.
 - [App-managed key settings](app-managed-key-settings.md) — use the project table only; masked saved values load for SuperAdmins through a no-cache endpoint.
 - [Drizzle push safety](drizzle-push-safety.md) — do not let an unrelated schema prompt truncate populated tables or approve broad data-loss changes.
+- [Per-subscriber UCC dashboards](per-subscriber-ucc-dashboards.md) — each subscriber must see only their own separately scoped UCC dashboard and strategy risk data.
