@@ -11,6 +11,7 @@ export function AuthenticatedPageShell({ children, testId }: AuthenticatedPageSh
     <div
       className={cn("h-screen h-dvh min-h-0 w-full overflow-y-auto overscroll-y-contain bg-background")}
       data-testid={testId ?? "authenticated-page-shell"}
+      data-authenticated-page-shell="true"
     >
       {children}
     </div>

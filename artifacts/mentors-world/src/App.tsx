@@ -1,4 +1,4 @@
-import { lazy, Suspense, Component, type ComponentType, type ReactNode } from "react";
+import { lazy, Suspense, Component, type ComponentType, type ReactNode, useEffect } from "react";
 import { Switch, Route, Router as WouterRouter } from "wouter";
 import { queryClient, apiRequest } from "./lib/queryClient";
 import { QueryClientProvider, useQuery, useMutation } from "@tanstack/react-query";
@@ -125,6 +125,20 @@ function TradingHaltBanner() {
     retry: false,
     enabled: isAuthenticated,
   });
+  const isHalted = isAuthenticated && data?.value === "true";
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (isHalted) {
+      root.dataset.tradingHalted = "true";
+    } else {
+      delete root.dataset.tradingHalted;
+    }
+
+    return () => {
+      delete root.dataset.tradingHalted;
+    };
+  }, [isHalted]);
 
   const resumeMutation = useMutation({
     mutationFn: () => apiRequest("POST", "/api/settings/resume-trading"),
@@ -133,11 +147,11 @@ function TradingHaltBanner() {
     },
   });
 
-  if (!isAuthenticated || data?.value !== "true") return null;
+  if (!isHalted) return null;
 
   return (
     <div
-      className="fixed top-0 left-0 right-0 z-50 bg-red-600 text-white px-4 py-3 flex items-center justify-between gap-4 shadow-lg"
+      className="fixed top-0 left-0 right-0 z-[60] h-14 bg-red-600 text-white px-4 flex items-center justify-between gap-4 shadow-lg"
       data-testid="banner-trading-halted"
     >
       <div className="flex items-center gap-3 min-w-0">

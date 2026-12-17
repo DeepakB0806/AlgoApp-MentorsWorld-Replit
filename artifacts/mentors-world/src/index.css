@@ -299,3 +299,7 @@
     inset: -1px;
   }
 }
+
+html[data-trading-halted="true"] [data-authenticated-page-shell] header.sticky {
+  top: 3.5rem;
+}

@@ -55,6 +55,18 @@ test("authenticated pages use the shared scroll shell", async () => {
   }
 });
 
+test("trading halt banner stays visible above authenticated sticky headers", async () => {
+  const app = await readSource("App.tsx");
+  const shell = await readSource("components/authenticated-page-shell.tsx");
+  const css = await readSource("index.css");
+
+  assert.match(app, /data-testid="banner-trading-halted"/);
+  assert.match(app, /fixed top-0 left-0 right-0 z-\[60\] h-14/);
+  assert.match(app, /root\.dataset\.tradingHalted = "true"/);
+  assert.match(shell, /data-authenticated-page-shell="true"/);
+  assert.match(css, /html\[data-trading-halted="true"\]\s+\[data-authenticated-page-shell\]\s+header\.sticky\s*\{\s*top:\s*3\.5rem;/);
+});
+
 test("public home page owns a production-safe scroll shell", async () => {
   const source = await readSource("pages/home.tsx");
 
