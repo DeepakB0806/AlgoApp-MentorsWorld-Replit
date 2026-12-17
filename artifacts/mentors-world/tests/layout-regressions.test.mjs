@@ -232,6 +232,28 @@ test("Broker API shows HSI-parity SFeed diagnostics without exposing feed creden
   assert.doesNotMatch(source, /<VersionedGatewayStatusCard gateway="hsm" \/>/);
 });
 
+test("WebSocket Test Harness uses SFeed status and keeps HSM credentials out of the demo", async () => {
+  const source = await readSource("pages/broker-api.tsx");
+  const harnessStart = source.indexOf("function KotakTestHarnessCard()");
+  const harnessEnd = source.indexOf("\ntype EngineStep", harnessStart);
+  assert.notEqual(harnessStart, -1);
+  assert.notEqual(harnessEnd, -1);
+  const harness = source.slice(harnessStart, harnessEnd);
+  const demo = await readFile(join(here, "../../../artifacts/api-server/public/kotak-test/demo.html"), "utf8");
+  const monitor = await readFile(join(here, "../../../artifacts/api-server/public/kotak-test/sfeed-monitor.js"), "utf8");
+  const adminRoutes = await readFile(join(here, "../../../artifacts/api-server/src/routes/admin-routes.ts"), "utf8");
+
+  assert.match(harness, /probe-result-sfeed/);
+  assert.match(harness, /probe-result-hsi/);
+  assert.match(harness, /target: "hsi"/);
+  assert.match(harness, /Uses the existing server connection; no extra socket is opened/);
+  assert.doesNotMatch(harness, /hsm/i);
+  assert.match(demo, /Kotak SFeed Test Harness/);
+  assert.doesNotMatch(demo, /hsm|hslib|accessToken|sessionId/i);
+  assert.match(monitor, /\/api\/kotak-native-feed\/status/);
+  assert.doesNotMatch(adminRoutes, /\/api\/admin\/broker-credentials\/active/);
+});
+
 test("SFeed headings and compact summaries identify saved profiles rather than API versions", async () => {
   const source = await readSource("pages/broker-api.tsx");
   const start = source.indexOf("function SFeedHealthCard()");

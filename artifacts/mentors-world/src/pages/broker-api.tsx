@@ -59,7 +59,7 @@ function brokerConfigUpdatePayload(data: Partial<InsertBrokerConfig>): Partial<I
 }
 
 interface ProbeResult {
-  target: "hsm" | "hsi";
+  target: "hsi";
   status: "auth_ok" | "auth_failed" | "unreachable" | "timeout";
   endpoint: string;
   testedAt: string;
@@ -69,14 +69,24 @@ interface ProbeResult {
 function KotakTestHarnessCard() {
   const { toast } = useToast();
 
-  const { data: probeStatus, isLoading: probeLoading } = useQuery<{ hsm: ProbeResult | null; hsi: ProbeResult | null }>({
+  const { data: probeStatus, isLoading: probeLoading } = useQuery<{ hsi: ProbeResult | null }>({
     queryKey: ["/api/admin/probe/status"],
     refetchInterval: 30_000,
   });
+  const {
+    data: sfeedStatus,
+    isLoading: sfeedLoading,
+    isError: sfeedError,
+    dataUpdatedAt: sfeedUpdatedAt,
+  } = useQuery<{ feeds: SFeedStatus[] }>({
+    queryKey: ["/api/kotak-native-feed/status"],
+    refetchInterval: 10_000,
+  });
   const probeMutation = useMutation({
-    mutationFn: () => apiRequest("POST", "/api/admin/probe/run", { target: "both" }),
+    mutationFn: () => apiRequest("POST", "/api/admin/probe/run", { target: "hsi" }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["/api/admin/probe/status"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/kotak-native-feed/status"] });
       toast({ title: "Probe complete", description: "Results updated below." });
     },
     onError: (err: any) => {
@@ -104,6 +114,30 @@ function KotakTestHarnessCard() {
     return new Date(iso).toLocaleTimeString();
   }
 
+  function feedLabel(feed: SFeedStatus) {
+    if (!feed.endpointConfigured) return "Not configured";
+    if (feed.lifecycle === "not_running") return "Not running";
+    if (feed.connected && feed.authenticated) {
+      return feed.status === "healthy" && feed.subscriptions > 0 && feed.heartbeatStatus === "healthy"
+        ? "Market data OK"
+        : "Authenticated · needs attention";
+    }
+    if (feed.connected) return "Awaiting authentication";
+    if (feed.connecting || feed.reconnecting) return "Connecting";
+    return "Disconnected";
+  }
+
+  function feedColor(feed: SFeedStatus) {
+    if (!feed.endpointConfigured || feed.lifecycle === "not_running") return "text-muted-foreground";
+    if (feed.connected && feed.authenticated && feed.status === "healthy" && feed.subscriptions > 0 && feed.heartbeatStatus === "healthy") {
+      return "text-green-600 dark:text-green-400";
+    }
+    if (feed.connected || feed.connecting || feed.reconnecting) return "text-amber-600 dark:text-amber-400";
+    return "text-destructive";
+  }
+
+  const feeds = sfeedStatus?.feeds ?? [];
+
   return (
     <Card className="mt-6">
       <CardHeader>
@@ -113,17 +147,17 @@ function KotakTestHarnessCard() {
               <Radio className="w-4 h-4 text-primary" />
               WebSocket Test Harness
             </CardTitle>
-            <CardDescription>Official Kotak demo files for manual connection testing and automated diagnostics</CardDescription>
+            <CardDescription>SFeed reads the live native feed; HSI runs as a separate one-shot diagnostic.</CardDescription>
           </div>
           <div className="flex gap-2 flex-wrap">
             <Button
               variant="outline"
               size="sm"
-              onClick={() => window.open("/api/kotak-test/", "_blank")}
+              onClick={() => window.open("/api/kotak-test/", "_blank", "noopener,noreferrer")}
               data-testid="button-open-test-harness"
             >
               <ExternalLink className="w-3.5 h-3.5 mr-1.5" />
-              Open Test Harness
+              Open SFeed Monitor
             </Button>
             <Button
               variant="outline"
@@ -137,38 +171,65 @@ function KotakTestHarnessCard() {
               ) : (
                 <Activity className="w-3.5 h-3.5 mr-1.5" />
               )}
-              Run Probe Now
+              Refresh Checks
             </Button>
           </div>
         </div>
       </CardHeader>
       <CardContent>
-        {probeLoading ? (
-          <div className="flex items-center gap-2 text-sm text-muted-foreground">
-            <Loader2 className="w-4 h-4 animate-spin" /> Loading last probe results...
-          </div>
-        ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            {(["hsm", "hsi"] as const).map((target) => {
-              const r = probeStatus?.[target];
-              return (
-                <div key={target} className="rounded-md border bg-muted/30 px-3 py-2 text-sm space-y-1" data-testid={`probe-result-${target}`}>
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold uppercase text-xs tracking-wider text-muted-foreground">{target}</span>
-                    <span className={`font-semibold text-xs ${statusColor(r?.status)}`}>{statusLabel(r?.status)}</span>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="rounded-md border bg-muted/30 px-3 py-2 text-sm space-y-2" data-testid="probe-result-sfeed">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-xs tracking-wider text-muted-foreground">SFEED · LIVE CONNECTION</span>
+              <span className="text-xs text-muted-foreground">
+                {sfeedLoading ? "Loading…" : sfeedError ? "Unavailable" : `${feeds.length} profile${feeds.length === 1 ? "" : "s"}`}
+              </span>
+            </div>
+            {sfeedLoading ? (
+              <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" /> Reading active SFeed status…
+              </div>
+            ) : sfeedError ? (
+              <p className="text-xs text-destructive">Could not load SFeed status.</p>
+            ) : feeds.length === 0 ? (
+              <p className="text-xs text-muted-foreground">No Kotak SFeed profile is available.</p>
+            ) : (
+              <div className="space-y-2">
+                {feeds.map(feed => (
+                  <div key={feed.brokerConfigId} className="space-y-1 border-t border-border/50 pt-2 first:border-0 first:pt-0">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="min-w-0 truncate text-xs font-medium">{feed.brokerProfileName || "Unnamed Kotak profile"}</span>
+                      <span className={`shrink-0 text-xs font-semibold ${feedColor(feed)}`}>{feedLabel(feed)}</span>
+                    </div>
+                    <div className="flex flex-wrap justify-between gap-x-3 text-[11px] text-muted-foreground">
+                      <span>Heartbeat: {feed.heartbeatStatus.replaceAll("_", " ")}</span>
+                      <span>Last tick: {fmtTime(feed.lastTickAt ?? undefined)}</span>
+                      <span>Subscriptions: {feed.confirmedSubscriptions}/{feed.subscriptions}</span>
+                    </div>
                   </div>
-                  <div className="text-xs text-muted-foreground truncate">{r?.endpoint ?? "—"}</div>
-                  <div className="flex items-center justify-between text-xs text-muted-foreground">
-                    <span>{r ? `${r.durationMs}ms` : "—"}</span>
-                    <span>{fmtTime(r?.testedAt)}</span>
-                  </div>
-                </div>
-              );
-            })}
+                ))}
+              </div>
+            )}
+            <div className="flex items-center justify-between gap-2 border-t border-border/50 pt-2 text-[11px] text-muted-foreground">
+              <span>Uses the existing server connection; no extra socket is opened.</span>
+              <span className="shrink-0">{sfeedUpdatedAt ? fmtTime(new Date(sfeedUpdatedAt).toISOString()) : "—"}</span>
+            </div>
           </div>
-        )}
-        {!probeLoading && !probeStatus?.hsm && !probeStatus?.hsi && (
-          <p className="text-xs text-muted-foreground mt-2">No probe has been run yet. Click "Run Probe Now" to test connectivity.</p>
+          <div className="rounded-md border bg-muted/30 px-3 py-2 text-sm space-y-1" data-testid="probe-result-hsi">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-xs tracking-wider text-muted-foreground">HSI</span>
+              <span className={`font-semibold text-xs ${statusColor(probeStatus?.hsi?.status)}`}>{statusLabel(probeStatus?.hsi?.status)}</span>
+            </div>
+            <div className="text-xs text-muted-foreground truncate">{probeStatus?.hsi?.endpoint ?? "—"}</div>
+            <div className="flex items-center justify-between text-xs text-muted-foreground">
+              <span>{probeStatus?.hsi ? `${probeStatus.hsi.durationMs}ms` : "No probe yet"}</span>
+              <span>{fmtTime(probeStatus?.hsi?.testedAt)}</span>
+            </div>
+            {probeLoading && <p className="text-[11px] text-muted-foreground">Loading HSI probe result…</p>}
+          </div>
+        </div>
+        {!probeLoading && !sfeedLoading && !probeStatus?.hsi && feeds.length === 0 && (
+          <p className="text-xs text-muted-foreground mt-2">No SFeed profile or HSI probe result is available.</p>
         )}
       </CardContent>
     </Card>

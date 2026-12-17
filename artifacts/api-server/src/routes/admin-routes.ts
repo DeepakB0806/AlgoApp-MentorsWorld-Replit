@@ -491,21 +491,6 @@ export function registerAdminRoutes(app: Express, storage: IStorage) {
 
   // ── Kotak Probe & Test Harness ─────────────────────────────────────────────
 
-  app.get("/api/admin/broker-credentials/active", async (_req, res) => {
-    try {
-      const configs = await storage.getBrokerConfigs();
-      const active = configs.find(c => c.brokerName === "kotak_neo" && c.isConnected);
-      if (!active) return res.status(404).json({ error: "No connected Kotak Neo broker found" });
-      res.json({
-        accessToken: active.accessToken ?? null,
-        sessionId: active.sessionId ?? null,
-        dataCenter: active.dataCenter ?? null,
-      });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message });
-    }
-  });
-
   app.post("/api/admin/probe/run", async (req, res) => {
     try {
       const configs = await storage.getBrokerConfigs();
