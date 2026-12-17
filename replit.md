@@ -42,6 +42,7 @@ An automated algorithmic trading platform integrating with Kotak Neo broker API.
 ## Before creating project tasks
 
 - Before creating or proposing any project task, read and apply `.agents/skills/database-first-task-planning/SKILL.md`.
+- Before proposing a task or follow-up, inspect the existing implementation and relevant schema first; verify whether the capability already exists, then propose only a specific, evidenced gap. For broker-dependent behavior, also inspect the applicable broker flow before defining scope.
 - Each task proposal must identify existing database fields/tables, state any new schema work explicitly, and include migration plus verification scope when persistence changes. If no schema change is needed, say why.
 - Before proposing any broker-related task, also complete the skill's **Broker-reference preflight** and include its timestamped source audit in the task description. This applies to Kotak Neo, Binance, and future brokers.
 - Before proposing a broker-related task, manually run `pnpm --filter @workspace/scripts run broker-audit:validate -- .local/tasks/<draft-file>.md`. Add `--broker-related` for a future broker not recognized by the name hints; use `--non-broker` only if the task does not change broker-dependent behavior. This validates metadata completeness only: it does not check whether sources are current and does not block the Replit task service.
