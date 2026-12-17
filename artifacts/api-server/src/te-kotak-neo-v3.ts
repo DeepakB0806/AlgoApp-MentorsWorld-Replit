@@ -65,7 +65,7 @@ import {
 // Build #253: getFillPrice — HSI primary (real-time avgPrc via WS event), REST fallback, 0 last resort.
 // Never returns the raw fallback/ctx.price on total failure — prevents index spot price stored as option fill price.
 // Build #260: REST retry count and delay read from app_settings (fill_price_rest_retry_count, fill_price_rest_retry_delay_ms).
-async function getFillPrice(
+export async function getFillPrice(
   storage: IStorage,
   brokerConfig: BrokerConfig,
   orderId: string,
