@@ -1178,3 +1178,24 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 1. Verify distinct test subscribers can access only their assigned broker profile and cannot receive another profile's API response or SSE events.
 2. Compare a trade's immutable fill, high-water mark, current stop, and activation/lock state across a controlled server restart; do not place a live order for this check.
 3. Repeat broker-to-project reconciliation with authenticated Production read-only access and an explicitly authorized broker sample; current Production and live-account results remain unverified.
+
+### [MILESTONE] Add immediate webhook trade-failure audits — verified 2026-12-17
+
+**Task:** #396 — Agent Audit Trade Failures
+
+**What changed:** Added an immediate, read-only audit for webhook trade failures and intentionally skipped signals. Audit rows correlate webhook, plan, trade, order, and failure stage; outcome aggregation distinguishes full success, partial failure, failure, unresolved outcomes, and skips. SuperAdmins can view recent entries and matched, sanitized broker-error evidence in Broker API. The webhook sender keeps the existing successful acknowledgement, and the auditor adds no broker requests, orders, retries, or remediation.
+
+**Key files:**
+- `lib/db/src/schema/schema.ts` and `artifacts/mentors-world/src/shared/schema.ts` — added nullable webhook/trade correlation and failure-stage fields with foreign keys and lookup indexes.
+- `artifacts/api-server/src/webhook-trade-audit.ts` and `artifacts/api-server/src/routes/webhook-routes.ts` — classify results, recognize actionable unmapped BUY/SELL alerts, persist audit rows, and update completed webhook outcomes.
+- `artifacts/api-server/src/storage.ts` and `artifacts/api-server/src/routes/admin-routes.ts` — retrieve recent audits and matched broker-error evidence through a SuperAdmin-only endpoint.
+- `artifacts/mentors-world/src/pages/broker-api.tsx` — show audit outcomes, correlations, and sanitized broker-error evidence.
+- `artifacts/api-server/tests/webhook-trade-audit.test.ts` and `artifacts/api-server/tests/trade-failure-audit-route.test.ts` — cover classification, skips, unresolved/partial outcomes, write failures, access control, and evidence redaction.
+
+**How it works:** The webhook handler reviews the existing trade results and already-persisted trades before it finishes. It records one audit entry for each distinct failed or unresolved trade, plus explicit skip entries, then writes the aggregate outcome to webhook_data and webhook_logs. Missing trade-book evidence remains unresolved rather than being treated as proof of no fill. The admin endpoint joins matching broker_error_events by trade/order ID and removes credential-shaped values before returning them.
+
+**Diagnostic — if this breaks, check:**
+1. Run `pnpm --filter @workspace/api-server exec tsx --test tests/webhook-trade-audit.test.ts tests/trade-failure-audit-route.test.ts`; all 8 focused tests passed. The configured regression gates passed, the frontend typecheck passed, and the MentorsWorld production build completed.
+2. API workflow rebuilt and started successfully. Full API TypeScript checking still reports 104 existing diagnostics across unrelated code and legacy handler return paths; it reported no new errors in the audit helper, storage, or route changes.
+3. The Development schema was applied with targeted additive DDL after Drizzle push requested truncating 20 existing error-routing rows to add an unrelated unique constraint. The added columns, foreign keys, indexes, and preserved row count were verified; no Production schema/data changes were made.
+4. Authenticated browser verification was unavailable without a disposable SuperAdmin session. The public landing page loaded; the signed-in Broker API audit view was not visually verified. No orders were placed and no Production publish occurred.

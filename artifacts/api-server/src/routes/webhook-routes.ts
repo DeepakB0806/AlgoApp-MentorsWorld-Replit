@@ -7,9 +7,11 @@ import { getBaseUrlFromRequest } from "../services/email";
 import { parseNumeric } from "./helpers";
 import {
   inferTradeFailureStage,
+  isActionableWebhookSignal,
   isFailureTradeStatus,
   isUnresolvedTradeResult,
   isUnresolvedTradeStatus,
+  persistFailureAuditEntries,
   sanitizeTradeFailureMessage,
   summarizeWebhookTradeOutcome,
   type WebhookTradeResultLike,
@@ -407,11 +409,7 @@ export function registerWebhookRoutes(app: Express, storage: IStorage) {
         }
       }
 
-      const hasActionableSignal =
-        signalType === "buy" ||
-        signalType === "sell" ||
-        parsedData.actionBinary === 1 ||
-        parsedData.actionBinary === 0;
+      const hasActionableSignal = isActionableWebhookSignal(signalType, parsedData.actionBinary, parsedData.alert);
       const routingFailure = linkedConfigs.length === 0 && hasActionableSignal;
       let relatedTrades: any[] = [];
       let auditPersistenceWarning = false;
@@ -508,7 +506,7 @@ export function registerWebhookRoutes(app: Express, storage: IStorage) {
         );
       }
 
-      for (const candidate of candidates) {
+      const auditRows = candidates.map((candidate) => {
         const trade = candidate.trade;
         const result = candidate.result;
         const planId = trade?.planId || result.planId || "";
@@ -518,8 +516,7 @@ export function registerWebhookRoutes(app: Express, storage: IStorage) {
           trade?.status ? `Trade status: ${trade.status}.` : "",
           sanitizeTradeFailureMessage(baseMessage),
         ].filter(Boolean).join(" ");
-        try {
-          await storage.addProcessFlowLogToDB({
+        return {
             timestamp: new Date().toISOString(),
             planId,
             planName: planId || (routingFailure ? "No linked strategy" : "Unknown plan"),
@@ -538,21 +535,23 @@ export function registerWebhookRoutes(app: Express, storage: IStorage) {
             tradeId: trade?.id || result.trade?.id || null,
             failureStage: outcome === "skipped" ? "intentional_hold" : inferTradeFailureStage(result, trade?.status),
             executionTimeMs: result.executionTimeMs,
-          });
-        } catch (auditError) {
-          auditPersistenceWarning = true;
-          console.error("[WEBHOOK] Immediate trade failure audit could not be persisted:", auditError);
-        }
-      }
+          };
+      });
+      const failedAuditWrites = await persistFailureAuditEntries(
+        auditRows,
+        (auditRow) => storage.addProcessFlowLogToDB(auditRow),
+        (auditError) => console.error("[WEBHOOK] Immediate trade failure audit could not be persisted:", auditError),
+      );
+      if (failedAuditWrites > 0) auditPersistenceWarning = true;
 
-      // Keep the existing startup recovery contract: only successful result batches are marked processed,
-      // while a webhook with no returned results remains pending for the existing recovery path.
+      // Every completed processing attempt gets its actual outcome. Only exceptions before this point leave
+      // the initial "pending" status for the existing startup recovery path.
       if (savedSignal.id) {
         try {
           const anySuccess = tradeResults.some((result) => result.success);
           await storage.updateWebhookData(savedSignal.id, {
             isProcessed: anySuccess,
-            processStatus: tradeResults.length === 0 ? "pending" : outcome,
+            processStatus: outcome,
             processedAt: anySuccess ? new Date().toISOString() : undefined,
             signalType,
           });

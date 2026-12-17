@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  isActionableWebhookSignal,
   inferTradeFailureStage,
   isFailureTradeStatus,
   isUnresolvedTradeResult,
+  persistFailureAuditEntries,
   sanitizeTradeFailureMessage,
   summarizeWebhookTradeOutcome,
 } from "../src/webhook-trade-audit";
@@ -32,6 +34,9 @@ test("keeps unknown broker outcomes unresolved instead of calling them zero-fill
 test("marks missing strategy routing as a failure, while empty intentional signals remain skipped", () => {
   assert.equal(summarizeWebhookTradeOutcome([], { routingFailure: true }), "failed");
   assert.equal(summarizeWebhookTradeOutcome([]), "skipped");
+  assert.equal(isActionableWebhookSignal("hold", undefined, "BUY_UT"), true);
+  assert.equal(isActionableWebhookSignal("hold", undefined, "SELL DT"), true);
+  assert.equal(isActionableWebhookSignal("hold", undefined, "market status update"), false);
 });
 
 test("classifies failure stages from persisted status and available order identity", () => {
@@ -45,4 +50,21 @@ test("classifies failure stages from persisted status and available order identi
 test("redacts credential-shaped values and bounds diagnostic text", () => {
   assert.equal(sanitizeTradeFailureMessage("Auth: abc123, Bearer eyJhbGciOiJIUzI1NiJ9"), "Auth=[REDACTED], Bearer [REDACTED]");
   assert.equal(sanitizeTradeFailureMessage("x".repeat(12), 8), "xxxxxxxx");
+});
+
+test("audit persistence continues after a write failure and reports it", async () => {
+  const attempted: number[] = [];
+  const errors: unknown[] = [];
+  const failedWrites = await persistFailureAuditEntries(
+    [1, 2, 3],
+    async (entry) => {
+      attempted.push(entry);
+      if (entry === 2) throw new Error("database unavailable");
+    },
+    (error) => errors.push(error),
+  );
+
+  assert.deepEqual(attempted, [1, 2, 3]);
+  assert.equal(failedWrites, 1);
+  assert.equal(errors.length, 1);
 });

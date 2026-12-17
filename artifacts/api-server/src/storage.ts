@@ -236,6 +236,7 @@ export interface IStorage {
   updateBrokerErrorEventsByTradeId(tradeId: string, patch: Partial<InsertBrokerErrorEvent>): Promise<void>;
   updateBrokerErrorEvent(id: string, patch: Partial<InsertBrokerErrorEvent>): Promise<void>;
   getBrokerErrorEvents(limit?: number): Promise<BrokerErrorEvent[]>;
+  getBrokerErrorEventsForTradeOrOrderIds(tradeIds: string[], orderIds: string[]): Promise<BrokerErrorEvent[]>;
   deleteBrokerErrorEventsOlderThan(days: number): Promise<number>;
   deleteAuthAuditEventsOlderThan(days: number, subjectUserId?: string): Promise<number>;
   deleteAuthMfaRecoveryEventsOlderThan(days: number, targetUserId?: string): Promise<number>;
@@ -1930,6 +1931,17 @@ export class DatabaseStorage implements IStorage {
 
   async getBrokerErrorEvents(limit = 50): Promise<BrokerErrorEvent[]> {
     return db.select().from(brokerErrorEvents).orderBy(desc(brokerErrorEvents.occurredAt)).limit(Math.min(100, Math.max(1, limit)));
+  }
+
+  async getBrokerErrorEventsForTradeOrOrderIds(tradeIds: string[], orderIds: string[]): Promise<BrokerErrorEvent[]> {
+    const conditions = [];
+    if (tradeIds.length > 0) conditions.push(inArray(brokerErrorEvents.tradeId, tradeIds));
+    if (orderIds.length > 0) conditions.push(inArray(brokerErrorEvents.orderId, orderIds));
+    if (conditions.length === 0) return [];
+    return db.select().from(brokerErrorEvents)
+      .where(conditions.length === 1 ? conditions[0] : or(...conditions))
+      .orderBy(desc(brokerErrorEvents.occurredAt))
+      .limit(100);
   }
 
   async deleteBrokerErrorEventsOlderThan(days: number): Promise<number> {

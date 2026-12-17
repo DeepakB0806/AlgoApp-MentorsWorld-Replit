@@ -1773,6 +1773,18 @@ interface PFLEntry {
   tradeId?: string | null;
   failureStage?: string | null;
   executionTimeMs?: number;
+  brokerErrors?: Array<{
+    id: string;
+    occurredAt: string | Date;
+    operation: string;
+    source: string;
+    httpStatus: number | null;
+    kotakStatus: string | null;
+    kotakCode: string | null;
+    errorMessage: string | null;
+    actionTaken: string | null;
+    reconciliationStatus: string;
+  }>;
 }
 
 function ScripMasterCard({ brokerConfigs }: { brokerConfigs: BrokerConfigView[] }) {
@@ -2179,6 +2191,22 @@ function TradeFailureAuditCard() {
                   <div className="break-all"><span className="text-muted-foreground">Order: </span>{audit.orderId || "—"}</div>
                   <div className="break-all"><span className="text-muted-foreground">Broker: </span>{audit.broker || "—"}</div>
                 </div>
+                {audit.brokerErrors && audit.brokerErrors.length > 0 && (
+                  <div className="space-y-2 border-t border-border/60 pt-2" data-testid={`trade-failure-broker-evidence-${audit.id}`}>
+                    <div className="text-xs font-medium">Matched broker-error evidence</div>
+                    {audit.brokerErrors.map((event) => (
+                      <div key={event.id} className="rounded-md bg-muted/40 p-2 text-xs">
+                        <div className="flex flex-wrap gap-x-3 gap-y-1 text-muted-foreground">
+                          <span>{event.operation} · {event.source}</span>
+                          <span>HTTP {event.httpStatus ?? "—"}</span>
+                          <span>Kotak {event.kotakStatus || "—"} / {event.kotakCode || "—"}</span>
+                          <span>{event.reconciliationStatus}</span>
+                        </div>
+                        {event.errorMessage && <p className="mt-1 break-words">{event.errorMessage}</p>}
+                      </div>
+                    ))}
+                  </div>
+                )}
               </article>
             ))}
           </div>

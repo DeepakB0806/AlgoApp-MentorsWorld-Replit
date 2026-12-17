@@ -26,6 +26,18 @@ export function isUnresolvedTradeStatus(status: string | null | undefined): bool
   return ["unresolved", "pending_basket", "rolling_back"].includes((status || "").toLowerCase());
 }
 
+export function isActionableWebhookSignal(
+  signalType: string | null | undefined,
+  actionBinary: number | null | undefined,
+  alert: string | null | undefined,
+): boolean {
+  return signalType === "buy" ||
+    signalType === "sell" ||
+    actionBinary === 1 ||
+    actionBinary === 0 ||
+    /\b(?:BUY|SELL)(?:[_\s-](?:UT|DT))?\b/i.test(alert || "");
+}
+
 export function summarizeWebhookTradeOutcome(
   results: WebhookTradeResultLike[],
   options: { routingFailure?: boolean; unresolvedTradeCount?: number } = {},
@@ -71,4 +83,21 @@ export function sanitizeTradeFailureMessage(value: string, maxLength = 1000): st
     .replace(/(authorization|auth|sid|access[_ -]?token|refresh[_ -]?token|consumer[_ -]?secret|mpin|password|secret[_ -]?key)\s*[:=]\s*[^\s,;]+/gi, "$1=[REDACTED]")
     .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [REDACTED]")
     .slice(0, maxLength);
+}
+
+export async function persistFailureAuditEntries<T>(
+  entries: T[],
+  writeEntry: (entry: T) => Promise<unknown>,
+  onError?: (error: unknown, entry: T) => void,
+): Promise<number> {
+  let failedWrites = 0;
+  for (const entry of entries) {
+    try {
+      await writeEntry(entry);
+    } catch (error) {
+      failedWrites += 1;
+      onError?.(error, entry);
+    }
+  }
+  return failedWrites;
 }

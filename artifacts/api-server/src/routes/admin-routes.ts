@@ -37,6 +37,7 @@ import {
   saveAppManagedKeys,
   type AppManagedKeyName,
 } from "../key-settings";
+import { sanitizeTradeFailureMessage } from "../webhook-trade-audit";
 
 const errorRouteInput = insertErrorRoutingSchema.extend({
   errorPattern: z.string().trim().max(500),
@@ -393,7 +394,28 @@ export function registerAdminRoutes(app: Express, storage: IStorage) {
     const requestedLimit = Number.parseInt(String(req.query.limit ?? "50"), 10);
     const limit = Number.isFinite(requestedLimit) ? Math.min(100, Math.max(1, requestedLimit)) : 50;
     try {
-      return res.json({ audits: await storage.getTradeFailureAuditsFromDB(limit) });
+      const audits = await storage.getTradeFailureAuditsFromDB(limit);
+      const tradeIds = [...new Set(audits.map((audit) => audit.tradeId).filter((id): id is string => Boolean(id)))];
+      const orderIds = [...new Set(audits.map((audit) => audit.orderId).filter((id): id is string => Boolean(id)))];
+      const brokerEvents = await storage.getBrokerErrorEventsForTradeOrOrderIds(tradeIds, orderIds);
+      const auditsWithBrokerEvidence = audits.map((audit) => ({
+        ...audit,
+        brokerErrors: brokerEvents
+          .filter((event) => (audit.tradeId && event.tradeId === audit.tradeId) || (audit.orderId && event.orderId === audit.orderId))
+          .map((event) => ({
+            id: event.id,
+            occurredAt: event.occurredAt,
+            operation: event.operation,
+            source: event.source,
+            httpStatus: event.httpStatus,
+            kotakStatus: event.kotakStatus,
+            kotakCode: event.kotakCode,
+            errorMessage: event.errorMessage ? sanitizeTradeFailureMessage(event.errorMessage, 1000) : null,
+            actionTaken: event.actionTaken,
+            reconciliationStatus: event.reconciliationStatus,
+          })),
+      }));
+      return res.json({ audits: auditsWithBrokerEvidence });
     } catch {
       return res.status(500).json({ error: "Failed to fetch trade failure audits" });
     }
