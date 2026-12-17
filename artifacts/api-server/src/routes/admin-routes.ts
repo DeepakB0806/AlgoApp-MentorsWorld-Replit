@@ -202,6 +202,18 @@ export function registerAdminRoutes(app: Express, storage: IStorage) {
     }
   });
 
+  // Register the bodyless action before the generic POST /api/settings/:key
+  // route, which otherwise matches this path first.
+  app.post("/api/settings/resume-trading", async (req, res) => {
+    try {
+      await storage.setSetting("trading_halted", "false");
+      resetTradingHaltCache();
+      res.json({ success: true, message: "Trading Resumed" });
+    } catch (error) {
+      res.status(500).json({ error: "Failed to resume trading" });
+    }
+  });
+
   app.post("/api/settings/:key", async (req, res) => {
     try {
       if (isAppManagedKeySettingName(req.params.key)) {
@@ -372,16 +384,6 @@ export function registerAdminRoutes(app: Express, storage: IStorage) {
       res.json(await storage.getBrokerErrorEvents(50));
     } catch {
       res.status(500).json({ error: "Failed to fetch broker error events" });
-    }
-  });
-
-  app.post("/api/settings/resume-trading", async (req, res) => {
-    try {
-      await storage.setSetting("trading_halted", "false");
-      resetTradingHaltCache();
-      res.json({ success: true, message: "Trading Resumed" });
-    } catch (error) {
-      res.status(500).json({ error: "Failed to resume trading" });
     }
   });
 

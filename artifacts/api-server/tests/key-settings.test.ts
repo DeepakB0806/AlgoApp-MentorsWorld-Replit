@@ -62,15 +62,17 @@ function makeStorage(initial: Record<string, string> = {}) {
 
 function makeRouteApp() {
   const handlers = new Map<string, (req: any, res: any) => Promise<void> | void>();
+  const registrations: string[] = [];
   const app = new Proxy({}, {
     get(_target, method) {
       return (path: string, ...callbacks: Array<(...args: any[]) => unknown>) => {
+        registrations.push(`${String(method)} ${path}`);
         const handler = callbacks[callbacks.length - 1];
         if (typeof handler === "function") handlers.set(`${String(method)} ${path}`, handler as any);
       };
     },
   }) as Express;
-  return { app, handlers };
+  return { app, handlers, registrations };
 }
 
 function makeResponse() {
@@ -274,6 +276,30 @@ test("generic settings endpoint cannot read managed Key Settings ciphertext", as
   assert.equal(getResponse.statusCode, 404);
   assert.equal(postResponse.statusCode, 404);
   assert.equal(calls.reads, 0);
+});
+
+test("bodyless Resume Trading route precedes the generic settings POST route", async () => {
+  const { app, handlers, registrations } = makeRouteApp();
+  const { storage, values, calls } = makeStorage({ trading_halted: "true" });
+  registerAdminRoutes(app, storage as any);
+
+  const resumeRoute = "post /api/settings/resume-trading";
+  const genericRoute = "post /api/settings/:key";
+  const resumeIndex = registrations.indexOf(resumeRoute);
+  const genericIndex = registrations.indexOf(genericRoute);
+  assert.notEqual(resumeIndex, -1);
+  assert.notEqual(genericIndex, -1);
+  assert.ok(resumeIndex < genericIndex);
+
+  const resume = handlers.get(resumeRoute);
+  assert.ok(resume);
+  const response = makeResponse();
+  await resume!({ body: undefined }, response);
+
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(response.body, { success: true, message: "Trading Resumed" });
+  assert.equal(values.get("trading_halted"), "false");
+  assert.deepEqual(calls.writes, [{ key: "trading_halted", value: "false" }]);
 });
 
 test("Key Settings rejects an invalid relay URL without saving", async () => {
