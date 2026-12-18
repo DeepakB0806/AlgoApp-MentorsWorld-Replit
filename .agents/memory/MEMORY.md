@@ -10,3 +10,4 @@
 - [App-managed key settings](app-managed-key-settings.md) — use the project table only; masked saved values load for SuperAdmins through a no-cache endpoint.
 - [Drizzle push safety](drizzle-push-safety.md) — do not let an unrelated schema prompt truncate populated tables or approve broad data-loss changes.
 - [Per-subscriber UCC dashboards](per-subscriber-ucc-dashboards.md) — each subscriber must see only their own separately scoped UCC dashboard and strategy risk data.
+- [Kotak static IP validity](kotak-static-ip-validity.md) — when production order auth fails, verify whitelist status/validity and create the session from the same registered egress IP.
