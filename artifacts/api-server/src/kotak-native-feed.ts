@@ -835,6 +835,17 @@ export function snapshotNativeSymbol(symbol: string) {
   for (const state of states.values()) send(state, "snapshotScripsLite", `nse_fo|${token}`);
 }
 
+function getNativeFeedServer(feedUrl?: string | null): string | null {
+  if (!feedUrl?.trim()) return null;
+  try {
+    const endpoint = new URL(feedUrl);
+    if (endpoint.protocol !== "ws:" && endpoint.protocol !== "wss:") return null;
+    return endpoint.host || null;
+  } catch {
+    return null;
+  }
+}
+
 export function getNativeFeedStatus(configs?: BrokerConfig[]) {
   const now = Date.now();
   const sourceConfigs = configs?.filter((config) => config.brokerName === "kotak_neo" && !config.isArchived)
@@ -863,6 +874,7 @@ export function getNativeFeedStatus(configs?: BrokerConfig[]) {
     return {
       brokerConfigId: config.id,
       brokerProfileName: config.name,
+      feedServer: getNativeFeedServer(config.feedUrl),
       apiVersion: config.apiVersion ?? null,
       lifecycle,
       configuredCount: 1,

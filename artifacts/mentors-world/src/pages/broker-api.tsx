@@ -287,6 +287,13 @@ function KotakTestHarnessCard() {
                       <span className="min-w-0 truncate text-xs font-medium">{feed.brokerProfileName || "Unnamed Kotak profile"}</span>
                       <span className={`shrink-0 text-xs font-semibold ${feedColor(feed)}`}>{feedLabel(feed)}</span>
                     </div>
+                    <div
+                      className="break-all text-[11px] text-muted-foreground"
+                      data-testid={`text-sfeed-server-${feed.brokerConfigId}`}
+                    >
+                      <span className="font-medium">SFeed server:</span>{" "}
+                      {feed.feedServer ?? (feed.endpointConfigured ? "Unavailable" : "Not configured")}
+                    </div>
                     <div className="flex flex-wrap justify-between gap-x-3 text-[11px] text-muted-foreground">
                       <span>Heartbeat: {feed.heartbeatStatus.replaceAll("_", " ")}</span>
                       <span>Last tick: {fmtTime(feed.lastTickAt ?? undefined)}</span>
@@ -2821,6 +2828,7 @@ type SFeedLifecycle = "running" | "not_running" | "not_configured";
 interface SFeedStatus {
   brokerConfigId: string;
   brokerProfileName: string | null;
+  feedServer: string | null;
   apiVersion: string | null;
   lifecycle: SFeedLifecycle;
   configuredCount: number;

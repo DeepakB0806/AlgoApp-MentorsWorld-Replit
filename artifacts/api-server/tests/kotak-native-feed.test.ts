@@ -59,7 +59,7 @@ test("SFeed status exposes HSI-parity connection details without leaking credent
     brokerName: "kotak_neo",
     apiVersion: "v3_current",
     isConnected: true,
-    feedUrl: "wss://feed.example.test/private-path",
+    feedUrl: "wss://feed-user:feed-password@feed.example.test:9443/private-path?token=private-feed-token",
     sessionId: "private-session",
     accessToken: "private-token",
     ucc: "private-ucc",
@@ -76,12 +76,22 @@ test("SFeed status exposes HSI-parity connection details without leaking credent
   assert.equal(feed.lastDisconnectedAt, null);
   assert.equal(feed.reconnectDelayMs, 0);
   assert.equal(feed.endpointConfigured, true);
+  assert.equal(feed.feedServer, "feed.example.test:9443");
   assert.deepEqual(feed.connectionHistory, []);
   assert.equal(feed.heartbeatStatus, "disconnected");
   assert.equal(feed.lastTickAt, null);
 
   const serialized = JSON.stringify(status);
-  for (const secret of [config.feedUrl, config.sessionId, config.accessToken, config.ucc]) {
+  for (const secret of [
+    config.feedUrl,
+    "feed-user",
+    "feed-password",
+    "private-path",
+    "private-feed-token",
+    config.sessionId,
+    config.accessToken,
+    config.ucc,
+  ]) {
     assert.equal(serialized.includes(secret), false);
   }
 });
@@ -107,6 +117,16 @@ test("SFeed distinguishes saved profile names even when API versions match", () 
   assert.equal(getNativeFeedStatus([renamed] as any).feeds[0].brokerProfileName, renamed.name);
   assert.equal(getNativeFeedStatus([{ ...renamed, name: null }] as any).feeds[0].brokerProfileName, null);
   assert.deepEqual(getNativeFeedStatus([]).feeds, []);
+});
+
+test("SFeed server is unavailable for missing or malformed feed URLs", () => {
+  const base = {
+    id: "broker-config-server-test",
+    brokerName: "kotak_neo",
+    isConnected: false,
+  };
+  assert.equal(getNativeFeedStatus([{ ...base, feedUrl: null }] as any).feeds[0].feedServer, null);
+  assert.equal(getNativeFeedStatus([{ ...base, feedUrl: "not-a-websocket-url" }] as any).feeds[0].feedServer, null);
 });
 
 test("manual SFeed reconnect refuses an unconfigured feed", () => {

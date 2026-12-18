@@ -252,6 +252,8 @@ test("Broker API hides Legacy v2 while archived and restores it after restore", 
 test("Broker API shows HSI-parity SFeed diagnostics without exposing feed credentials", async () => {
   const source = await readSource("pages/broker-api.tsx");
   assert.match(source, /function SFeedHealthCard\(\)/);
+  assert.match(source, /SFeed server:/);
+  assert.match(source, /feed\.feedServer/);
   assert.match(source, /heartbeatLabel\(feed\.heartbeatStatus\)/);
   assert.match(source, /Last Market Tick/);
   assert.match(source, /Last Disconnected At/);
