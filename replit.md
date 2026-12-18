@@ -1251,3 +1251,23 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 2. The session file must be valid Playwright-style JSON with cookies matching the Development host. Missing, expired, or mismatched cookies must fail without producing a screenshot.
 3. Run `pnpm --filter @workspace/mentors-world run test:agent-ui-viewer`; the disposable browser tests must confirm valid capture, auth failure, cleanup, and blocked writes.
 4. Frontend typecheck, UI layout checks, and configured regression gates passed. No local signed-in session-state file was configured, so the actual Development account Dashboard was not captured; existing authenticated browser checks were skipped. No Production app/database access or broker orders were performed.
+
+### [MILESTONE] Share Dashboard captures privately from Development — verified 2026-12-18
+
+**Task:** #405 — Share Development Dashboard Capture
+
+**What changed:** Added a Development-only Dashboard capture action for signed-in SuperAdmins. It captures the Dashboard DOM, requires preview confirmation before upload, and stores the PNG privately with automatic 24-hour cleanup; no database or broker behavior changed.
+
+**Key files:**
+- `artifacts/mentors-world/src/pages/dashboard.tsx` — gated the capture button to Development SuperAdmins, added local preview/confirmation, bounded PNG upload, and visible success/failure messages.
+- `artifacts/api-server/src/routes/agent-ui-viewer-routes.ts` — enforced Development origin and SuperAdmin access, validated PNG content and size, rejected symlink paths, generated private filenames, and expired captures after 24 hours.
+- `artifacts/api-server/src/routes/index.ts` — registered the capture endpoint behind the existing application API authentication gate.
+- `artifacts/mentors-world/tests/layout-regressions.test.mjs` and `artifacts/api-server/tests/agent-ui-viewer-capture.test.ts` — covered preview-before-upload structure, privacy boundaries, role/environment/origin checks, invalid and oversized requests, no public read route, path safety, and retention.
+
+**How it works:** The browser captures only the rendered Dashboard element and holds it locally until the SuperAdmin confirms sharing. The API accepts only same-origin Development PNG uploads, saves them under the ignored `.local/agent-ui-viewer` directory with private permissions, and exposes no read URL. The existing `agent:ui-viewer -- --cleanup` command removes temporary capture files immediately.
+
+**Diagnostic — if this breaks, check:**
+1. Run `pnpm --filter @workspace/api-server run test:agent-ui-viewer-capture`; all five route/security tests must pass.
+2. Run `pnpm --filter @workspace/mentors-world run test:ui-layout` and `pnpm run test:regression-gates`; both configured workflows passed. The browser-only authenticated layout checks were skipped because no disposable SuperAdmin session state was available.
+3. The MentorsWorld typecheck and production build, and the API production build, passed. API-wide typecheck still reports existing unrelated errors across legacy files; it reported no diagnostics in the capture route or its test.
+4. The signed-in Dashboard capture UI was not visually verified; the public preview redirected to Sign In. No credentials or authentication bypass were used.

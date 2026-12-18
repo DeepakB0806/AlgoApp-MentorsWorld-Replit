@@ -99,6 +99,31 @@ test("Dashboard shows snapshot fetch ages and SFeed tick freshness", async () =>
   assert.match(source, /getFreshLivePrices\(livePriceTicks, clock\)/);
 });
 
+test("Development Dashboard capture previews before upload and reports capture failures", async () => {
+  const source = await readSource("pages/dashboard.tsx");
+  const prepareStart = source.indexOf("const handlePrepareCapture");
+  const shareStart = source.indexOf("const handleShareCapture");
+  const shareEnd = source.indexOf("\n  useEffect(", shareStart);
+  assert.ok(prepareStart >= 0 && shareStart > prepareStart && shareEnd > shareStart);
+  const prepareHandler = source.slice(prepareStart, shareStart);
+  const shareHandler = source.slice(shareStart, shareEnd);
+
+  assert.match(source, /const canShareCapture = import\.meta\.env\.DEV && user\?\.role === "super_admin"/);
+  assert.match(source, /data-agent-capture-root/);
+  assert.match(prepareHandler, /await import\("html2canvas"\)/);
+  assert.match(prepareHandler, /setCapturePreviewUrl\(URL\.createObjectURL\(image\)\)/);
+  assert.match(prepareHandler, /setCaptureDialogOpen\(true\)/);
+  assert.doesNotMatch(prepareHandler, /fetch\s*\(/, "Preparing a capture must not upload it");
+  assert.match(prepareHandler, /toast\.error\(/, "Capture failures must be visible to the user");
+
+  assert.match(source, /Review Dashboard capture/);
+  assert.match(source, /Confirm and share/);
+  assert.match(shareHandler, /fetch\("\/api\/agent-ui-viewer\/captures"/);
+  assert.match(shareHandler, /body: captureImage/);
+  assert.match(shareHandler, /toast\.error\(/, "Upload failures must be visible to the user");
+  assert.doesNotMatch(source, /document\.cookie|localStorage|sessionStorage/);
+});
+
 test("TOTP setup explains the experimental logo URL parameter", async () => {
   const ui = await readSource("pages/totp-setup.tsx");
   const authRoutes = await readFile(

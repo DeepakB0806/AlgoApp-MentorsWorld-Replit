@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createServer, type Server } from "node:http";
-import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import express, { type Express } from "express";
@@ -97,6 +97,8 @@ test("Development Super Admin can upload a private PNG; other roles cannot", asy
     const capturePath = join(workspaceRoot, AGENT_UI_CAPTURE_DIRECTORY, result.captureId);
     assert.deepEqual(await readFile(capturePath), PNG_1X1);
     assert.equal((await stat(capturePath)).mode & 0o777, 0o600);
+    const noPublicRead = await fetch(`${baseUrl}${AGENT_UI_CAPTURE_PATH}/${result.captureId}`);
+    assert.equal(noPublicRead.status, 404);
 
     const teamServer = await startCaptureServer(workspaceRoot, "team_member");
     try {
@@ -132,6 +134,13 @@ test("rejects missing authentication, cross-origin requests, invalid images, and
 
     const authenticatedServer = await startCaptureServer(workspaceRoot);
     try {
+      const nonImage = await fetch(`${authenticatedServer.baseUrl}${AGENT_UI_CAPTURE_PATH}`, {
+        method: "POST",
+        headers: { ...makeRequestHeaders(authenticatedServer.baseUrl), "content-type": "application/json" },
+        body: JSON.stringify({ image: "not-a-png" }),
+      });
+      assert.equal(nonImage.status, 415);
+
       const crossOrigin = await fetch(`${authenticatedServer.baseUrl}${AGENT_UI_CAPTURE_PATH}`, {
         method: "POST",
         headers: makeRequestHeaders("https://attacker.replit.dev"),
@@ -164,6 +173,32 @@ test("rejects missing authentication, cross-origin requests, invalid images, and
   }
 });
 
+test("refuses symlink capture directories without writing outside the private workspace path", async () => {
+  const workspaceRoot = await mkdtemp(join(tmpdir(), "agent-ui-capture-symlink-"));
+  const previousNodeEnv = process.env.NODE_ENV;
+  process.env.NODE_ENV = "development";
+  const outsideDirectory = join(workspaceRoot, "outside");
+  const captureDirectory = join(workspaceRoot, AGENT_UI_CAPTURE_DIRECTORY);
+  await mkdir(outsideDirectory, { recursive: true });
+  await mkdir(join(workspaceRoot, ".local"), { recursive: true });
+  await symlink(outsideDirectory, captureDirectory);
+  const { baseUrl, server } = await startCaptureServer(workspaceRoot);
+  try {
+    const response = await fetch(`${baseUrl}${AGENT_UI_CAPTURE_PATH}`, {
+      method: "POST",
+      headers: makeRequestHeaders(baseUrl),
+      body: PNG_1X1,
+    });
+    assert.equal(response.status, 500);
+    assert.deepEqual(await readdir(outsideDirectory), []);
+  } finally {
+    await closeServer(server);
+    if (previousNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = previousNodeEnv;
+    await rm(workspaceRoot, { recursive: true, force: true });
+  }
+});
+
 test("Production requests receive no capture route and PNG captures expire after 24 hours", async () => {
   const workspaceRoot = await mkdtemp(join(tmpdir(), "agent-ui-capture-expiry-"));
   const previousNodeEnv = process.env.NODE_ENV;
@@ -179,7 +214,7 @@ test("Production requests receive no capture route and PNG captures expire after
     assert.equal(response.status, 404);
 
     const now = Date.now();
-    await import("node:fs/promises").then(({ mkdir }) => mkdir(captureDirectory, { recursive: true }));
+    await mkdir(captureDirectory, { recursive: true });
     await writeFile(join(captureDirectory, `capture-${now - AGENT_UI_CAPTURE_MAX_AGE_MS - 1}-1.png`), PNG_1X1);
     await writeFile(join(captureDirectory, `capture-${now - 1000}-1.png`), PNG_1X1);
     await writeFile(join(captureDirectory, "not-a-capture.png"), PNG_1X1);
