@@ -470,9 +470,10 @@ test("Kotak IP diagnostics show relay comparison status in results and saved his
   const source = await readSource("pages/broker-api.tsx");
   assert.match(source, /status-kotak-relay-ip-comparison/);
   assert.match(source, /Relay Public IP comparison:/);
-  assert.match(source, /Relay IP result/);
   assert.match(source, /ipComparisonLabel\(entry\.comparisonStatus\)/);
-  assert.match(source, /"Relay IP comparison"/);
+  assert.match(source, /<th className="whitespace-nowrap px-3 py-2 text-left font-medium text-muted-foreground">Schema match status<\/th>/);
+  assert.match(source, /Schema match status/);
+  assert.match(source, /"Schema match status"/);
   assert.match(source, /comparisonStatus: KotakIpComparisonStatus/);
 });
 

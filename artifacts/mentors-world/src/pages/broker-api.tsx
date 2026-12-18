@@ -334,7 +334,7 @@ function KotakTestHarnessCard({ brokerConfigs }: { brokerConfigs: BrokerConfigVi
       return `"${safeText.replace(/"/g, '""')}"`;
     };
     const rows = [
-      ["Checked at (IST)", "Status", "Relay IP comparison", "Kotak-observed IP", "Kotak time", "HTTP status", "Kotak code", "Response time (ms)", "Error"],
+      ["Checked at (IST)", "Status", "Schema match status", "Kotak-observed IP", "Kotak time", "HTTP status", "Kotak code", "Response time (ms)", "Error"],
       ...entries.map((entry) => [
         formatHistoryTime(entry.checkedAt),
         entry.status === "success" ? "Success" : "Failed",
@@ -707,7 +707,7 @@ function KotakTestHarnessCard({ brokerConfigs }: { brokerConfigs: BrokerConfigVi
                             <tr className="border-b border-border">
                               <th className="whitespace-nowrap px-3 py-2 text-left font-medium text-muted-foreground">Checked (IST)</th>
                               <th className="whitespace-nowrap px-3 py-2 text-left font-medium text-muted-foreground">Status</th>
-                              <th className="whitespace-nowrap px-3 py-2 text-left font-medium text-muted-foreground">Relay IP result</th>
+                              <th className="whitespace-nowrap px-3 py-2 text-left font-medium text-muted-foreground">Schema match status</th>
                               <th className="whitespace-nowrap px-3 py-2 text-left font-medium text-muted-foreground">IP seen by Kotak</th>
                               <th className="whitespace-nowrap px-3 py-2 text-left font-medium text-muted-foreground">Kotak time</th>
                               <th className="whitespace-nowrap px-3 py-2 text-left font-medium text-muted-foreground">Response</th>
