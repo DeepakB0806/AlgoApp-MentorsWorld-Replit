@@ -1271,3 +1271,24 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 2. Run `pnpm --filter @workspace/mentors-world run test:ui-layout` and `pnpm run test:regression-gates`; both configured workflows passed. The browser-only authenticated layout checks were skipped because no disposable SuperAdmin session state was available.
 3. The MentorsWorld typecheck and production build, and the API production build, passed. API-wide typecheck still reports existing unrelated errors across legacy files; it reported no diagnostics in the capture route or its test.
 4. The signed-in Dashboard capture UI was not visually verified; the public preview redirected to Sign In. No credentials or authentication bypass were used.
+
+### [MILESTONE] Add a manual Kotak IP diagnostic through the relay — verified 2026-12-18
+
+**Task:** #409 — Add a manual Kotak IP diagnostic card
+
+**What changed:** Added a manual Broker API card to ask Kotak which public IP it sees for a single authenticated Current v3 diagnostic request. The result is request-specific; it does not establish which IP Kotak saw for a past order, and it does not place or alter orders.
+
+**Key files:**
+- `artifacts/mentors-world/src/pages/broker-api.tsx` — added profile selection, manual check action, safe result display, and the historical-request caveat.
+- `artifacts/api-server/src/routes/broker-routes.ts` — added an authenticated, profile-scoped endpoint that accepts only the broker profile ID.
+- `artifacts/api-server/src/el-kotak-neo-v3.ts` — added the fixed Kotak client-IP GET through the existing relay-only dispatcher and sanitized response handling.
+- `artifacts/api-server/src/seed-broker-el.ts` — seeded the `get_client_ip` endpoint through the existing catalog path.
+- `artifacts/api-server/tests/kotak-client-ip.test.ts` and `artifacts/mentors-world/tests/layout-regressions.test.mjs` — covered headers, relay dispatch, invalid IPs, credential redaction, missing credentials, and card presence.
+
+**How it works:** The manual route resolves an authorized connected Current v3 profile, then calls Kotak's documented `GET /login/1.0/get-client-ip` using stored session headers. The endpoint registry is seeded at startup; no schema migration or result persistence was added.
+
+**Diagnostic — if this breaks, check:**
+1. Confirm API startup logs show `get_client_ip` in the endpoint registry and that the response contains a valid `data[0].ip`.
+2. Run `pnpm --filter @workspace/api-server exec tsx --test tests/kotak-client-ip.test.ts`, `pnpm --filter @workspace/mentors-world run test:ui-layout`, and `pnpm run test:regression-gates`; all passed.
+3. The API production build and MentorsWorld production build passed. API-wide typecheck still reports existing unrelated legacy diagnostics; none referenced the new route or execution-layer method.
+4. The signed-in Broker API card was not visually verified because the preview browser is unauthenticated. No live IP check was run, no orders were placed, and no Production changes were made.

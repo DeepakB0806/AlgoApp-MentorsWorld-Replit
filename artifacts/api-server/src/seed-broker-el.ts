@@ -215,8 +215,11 @@ export async function ensureBrokerEndpoints(): Promise<{ endpoints: number; exch
 
   const existingEndpointNames = new Set(existingEndpoints.map(e => e.endpointName));
   const missingEndpoints: { brokerName: string; category: string; endpointName: string; endpointPath: string; httpMethod: string; baseUrlType: string; contentType: string; bodyFormat: string; authType: string; description: string; sortOrder: number }[] = [];
-  if (!existingEndpointNames.has("scrip_master_file_paths")) {
+  if (existingEndpoints.length > 0 && !existingEndpointNames.has("scrip_master_file_paths")) {
     missingEndpoints.push({ brokerName: BROKER_NAME, category: "data_get", endpointName: "scrip_master_file_paths", endpointPath: "/script-details/1.0/masterscrip/file-paths", httpMethod: "GET", baseUrlType: "trading", contentType: "application/json", bodyFormat: "none", authType: "consumer_key_only", description: "Get scrip master file download URLs", sortOrder: 16 });
+  }
+  if (existingEndpoints.length > 0 && !existingEndpointNames.has("get_client_ip")) {
+    missingEndpoints.push({ brokerName: BROKER_NAME, category: "data_get", endpointName: "get_client_ip", endpointPath: "/login/1.0/get-client-ip", httpMethod: "GET", baseUrlType: "login", contentType: "application/json", bodyFormat: "none", authType: "session", description: "Get Kotak-observed client IP for relay diagnostics", sortOrder: 17 });
   }
   if (missingEndpoints.length > 0) {
     const added = await db.insert(broker_api_endpoints).values(missingEndpoints).returning();
@@ -250,6 +253,7 @@ export async function ensureBrokerEndpoints(): Promise<{ endpoints: number; exch
       { brokerName: BROKER_NAME, category: "limits", endpointName: "limits", endpointPath: "/quick/user/limits", httpMethod: "POST", baseUrlType: "trading", contentType: "application/x-www-form-urlencoded", bodyFormat: "jdata_urlencoded", authType: "session", description: "Get available funds/limits", sortOrder: 14 },
       { brokerName: BROKER_NAME, category: "quotes", endpointName: "quotes", endpointPath: "/script-details/1.0/quotes/neosymbol/{exchange}|{token}/all", httpMethod: "GET", baseUrlType: "trading", contentType: "application/x-www-form-urlencoded", bodyFormat: "none", authType: "consumer_key_only", description: "Get live quotes", sortOrder: 15 },
       { brokerName: BROKER_NAME, category: "data_get", endpointName: "scrip_master_file_paths", endpointPath: "/script-details/1.0/masterscrip/file-paths", httpMethod: "GET", baseUrlType: "trading", contentType: "application/json", bodyFormat: "none", authType: "consumer_key_only", description: "Get scrip master file download URLs", sortOrder: 16 },
+      { brokerName: BROKER_NAME, category: "data_get", endpointName: "get_client_ip", endpointPath: "/login/1.0/get-client-ip", httpMethod: "GET", baseUrlType: "login", contentType: "application/json", bodyFormat: "none", authType: "session", description: "Get Kotak-observed client IP for relay diagnostics", sortOrder: 17 },
     ];
     const inserted = await db.insert(broker_api_endpoints).values(endpoints).returning();
     endpointCount = inserted.length;

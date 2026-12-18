@@ -88,6 +88,15 @@ test("Broker API keeps its scroll-container marker", async () => {
   assert.match(source, /<AuthenticatedPageShell testId="broker-api-scroll-container">/);
 });
 
+test("Broker API provides a manual Kotak-observed IP diagnostic", async () => {
+  const source = await readSource("pages/broker-api.tsx");
+  assert.match(source, /Check IP seen by Kotak/);
+  assert.match(source, /data-testid="button-check-kotak-ip"/);
+  assert.match(source, /data-testid="select-kotak-ip-profile"/);
+  assert.match(source, /\/api\/kotak-diagnostics\/client-ip/);
+  assert.match(source, /This reports the IP for this request only/);
+});
+
 test("Dashboard shows snapshot fetch ages and SFeed tick freshness", async () => {
   const source = await readSource("pages/dashboard.tsx");
   assert.match(source, /data-testid="dashboard-data-freshness"/);
@@ -292,7 +301,7 @@ test("Broker API shows saved credential states and reveals saved values on deman
 
 test("WebSocket Test Harness uses SFeed status and keeps HSM credentials out of the demo", async () => {
   const source = await readSource("pages/broker-api.tsx");
-  const harnessStart = source.indexOf("function KotakTestHarnessCard()");
+  const harnessStart = source.indexOf("function KotakTestHarnessCard(");
   const harnessEnd = source.indexOf("\ntype EngineStep", harnessStart);
   assert.notEqual(harnessStart, -1);
   assert.notEqual(harnessEnd, -1);

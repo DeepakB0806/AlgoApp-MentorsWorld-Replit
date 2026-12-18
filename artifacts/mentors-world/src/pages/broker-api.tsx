@@ -152,8 +152,31 @@ interface ProbeResult {
   durationMs: number;
 }
 
-function KotakTestHarnessCard() {
+interface KotakIpDiagnosticResult {
+  success: boolean;
+  brokerConfigId: string;
+  profileName: string;
+  environment: string;
+  checkedAt: string;
+  ip?: string;
+  kotakTime?: string | null;
+  httpStatus?: number | null;
+  kotakCode?: string | null;
+  error?: string;
+}
+
+function KotakTestHarnessCard({ brokerConfigs }: { brokerConfigs: BrokerConfigView[] }) {
   const { toast } = useToast();
+  const [selectedIpProfileId, setSelectedIpProfileId] = useState("");
+  const [ipDiagnosticResult, setIpDiagnosticResult] = useState<KotakIpDiagnosticResult | null>(null);
+  const connectedKotakProfiles = brokerConfigs.filter((config) =>
+    config.brokerName === "kotak_neo" &&
+    config.apiVersion === "v3_current" &&
+    !config.isArchived &&
+    config.isConnected,
+  );
+  const selectedIpProfile = connectedKotakProfiles.find((config) => config.id === selectedIpProfileId)
+    ?? connectedKotakProfiles[0];
 
   const { data: probeStatus, isLoading: probeLoading } = useQuery<{ hsi: ProbeResult | null }>({
     queryKey: ["/api/admin/probe/status"],
@@ -177,6 +200,24 @@ function KotakTestHarnessCard() {
     },
     onError: (err: any) => {
       toast({ title: "Probe failed", description: err.message, variant: "destructive" });
+    },
+  });
+  const ipDiagnosticMutation = useMutation({
+    mutationFn: async (brokerConfigId: string) => {
+      const response = await apiRequest("POST", "/api/kotak-diagnostics/client-ip", { brokerConfigId });
+      return response.json() as Promise<KotakIpDiagnosticResult>;
+    },
+    onSuccess: (result) => {
+      setIpDiagnosticResult(result);
+      if (result.success) {
+        toast({ title: "Kotak IP check complete", description: "Kotak's observed IP is shown below." });
+      } else {
+        toast({ title: "Kotak IP check failed", description: result.error, variant: "destructive" });
+      }
+    },
+    onError: (error: Error) => {
+      setIpDiagnosticResult(null);
+      toast({ title: "Kotak IP check failed", description: error.message, variant: "destructive" });
     },
   });
 
@@ -324,6 +365,90 @@ function KotakTestHarnessCard() {
         {!probeLoading && !sfeedLoading && !probeStatus?.hsi && feeds.length === 0 && (
           <p className="text-xs text-muted-foreground mt-2">No SFeed profile or HSI probe result is available.</p>
         )}
+        <div className="mt-4 rounded-md border bg-muted/30 p-3 space-y-3" data-testid="kotak-observed-ip-check">
+          <div>
+            <p className="text-xs font-semibold tracking-wider text-muted-foreground">KOTAK-OBSERVED IP</p>
+            <p className="mt-1 text-xs text-muted-foreground">
+              Manual, read-only check through the relay. This reports the IP for this request only.
+            </p>
+          </div>
+          {connectedKotakProfiles.length === 0 ? (
+            <p className="text-sm text-muted-foreground">Connect a Current v3 Kotak profile to check its observed IP.</p>
+          ) : (
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+              <div className="min-w-0 flex-1 space-y-1">
+                <Label htmlFor="kotak-ip-profile">Kotak profile</Label>
+                <Select
+                  value={selectedIpProfile?.id}
+                  onValueChange={(value) => {
+                    setSelectedIpProfileId(value);
+                    setIpDiagnosticResult(null);
+                  }}
+                >
+                  <SelectTrigger id="kotak-ip-profile" data-testid="select-kotak-ip-profile">
+                    <SelectValue placeholder="Choose a connected profile" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {connectedKotakProfiles.map((profile) => (
+                      <SelectItem key={profile.id} value={profile.id}>
+                        {profile.name || "Unnamed Kotak profile"} · {(profile.environment || "unknown").toUpperCase()}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => selectedIpProfile && ipDiagnosticMutation.mutate(selectedIpProfile.id)}
+                disabled={!selectedIpProfile || ipDiagnosticMutation.isPending}
+                data-testid="button-check-kotak-ip"
+              >
+                {ipDiagnosticMutation.isPending ? (
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                ) : (
+                  <Activity className="mr-2 h-4 w-4" />
+                )}
+                {ipDiagnosticMutation.isPending ? "Checking…" : "Check IP seen by Kotak"}
+              </Button>
+            </div>
+          )}
+          {ipDiagnosticResult && (
+            <div
+              className={`rounded-md border px-3 py-2 text-sm ${
+                ipDiagnosticResult.success
+                  ? "border-emerald-500/30 bg-emerald-500/5"
+                  : "border-destructive/30 bg-destructive/5"
+              }`}
+              data-testid="result-kotak-observed-ip"
+              aria-live="polite"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className={`font-semibold ${ipDiagnosticResult.success ? "text-emerald-600 dark:text-emerald-400" : "text-destructive"}`}>
+                  {ipDiagnosticResult.success ? "Check successful" : "Check failed"}
+                </span>
+                <span className="text-xs text-muted-foreground">
+                  {ipDiagnosticResult.profileName} · {ipDiagnosticResult.environment.toUpperCase()}
+                </span>
+              </div>
+              {ipDiagnosticResult.success ? (
+                <div className="mt-2 grid gap-1 text-xs sm:grid-cols-2">
+                  <span><span className="font-medium">IP seen by Kotak:</span> <span className="font-mono">{ipDiagnosticResult.ip}</span></span>
+                  <span><span className="font-medium">Kotak time:</span> {ipDiagnosticResult.kotakTime || "Not provided"}</span>
+                </div>
+              ) : (
+                <p className="mt-2 text-xs text-destructive">{ipDiagnosticResult.error || "Kotak did not return an IP."}</p>
+              )}
+              <p className="mt-1 text-[11px] text-muted-foreground">
+                Checked {new Date(ipDiagnosticResult.checkedAt).toLocaleString()}
+                {ipDiagnosticResult.httpStatus !== null && ipDiagnosticResult.httpStatus !== undefined
+                  ? ` · HTTP ${ipDiagnosticResult.httpStatus}`
+                  : ""}
+                {ipDiagnosticResult.kotakCode ? ` · Kotak code ${ipDiagnosticResult.kotakCode}` : ""}
+              </p>
+            </div>
+          )}
+        </div>
       </CardContent>
     </Card>
   );
@@ -5512,7 +5637,7 @@ export default function BrokerApi() {
         </div>
 
         {brokerConfigs.some(c => c.brokerName === "kotak_neo") && (
-          <KotakTestHarnessCard />
+          <KotakTestHarnessCard brokerConfigs={activeBrokerConfigs} />
         )}
 
         {brokerConfigs.some(c => c.brokerName === "kotak_neo") && (

@@ -2,6 +2,7 @@
 // IMPORTS & CONSTANTS
 // ═══════════════════════════════════════════════════════════════════════════════
 import { db } from "./db";
+import { isIP } from "node:net";
 import { broker_api_endpoints, broker_exchange_maps, broker_headers } from "@workspace/db";
 import type { BrokerConfig } from "@workspace/db";
 import { eq, and } from "drizzle-orm";
@@ -951,6 +952,68 @@ class ExecutionLayer {
         success: false,
         error: error.message || "Network error",
         message: "Unable to reach Kotak Neo API servers",
+      };
+    }
+  }
+
+  async getKotakObservedIp(config: BrokerConfig): Promise<ApiResponse<{
+    ip?: string;
+    kotakTime?: string | null;
+    httpStatus: number | null;
+    kotakCode?: string | null;
+  }>> {
+    if (!this.ready && !(await this.ensureReady())) {
+      return { success: false, error: `EL not ready: ${this.initError || "initialization failed"}` };
+    }
+
+    const endpoint = this.getEndpoint("get_client_ip");
+    if (!endpoint) return { success: false, error: "get_client_ip endpoint not configured" };
+    if (!config.consumerKey || !config.accessToken || !config.sessionId) {
+      return { success: false, error: "A connected Kotak session with required credentials is needed." };
+    }
+
+    const responseInfo = { httpStatus: null as number | null };
+    const secrets = [config.consumerKey, config.accessToken, config.sessionId];
+    try {
+      const body = await this.executeRequest(endpoint, {
+        Authorization: config.consumerKey,
+        Sid: config.sessionId,
+        Auth: config.accessToken,
+        accept: "application/json",
+      }, null, undefined, responseInfo);
+      const ipValue = body?.data?.[0]?.ip;
+      const ip = typeof ipValue === "string" ? ipValue.trim() : "";
+      const kotakTimeValue = body?.data?.[0]?.time;
+      const kotakTime = typeof kotakTimeValue === "string" ? kotakTimeValue.slice(0, 80) : null;
+      const kotakCode = body?.stCode === undefined || body?.stCode === null
+        ? null
+        : safeErrorMessage(String(body.stCode), secrets);
+      if (
+        responseInfo.httpStatus !== null &&
+        responseInfo.httpStatus >= 200 &&
+        responseInfo.httpStatus < 300 &&
+        isIP(ip)
+      ) {
+        return {
+          success: true,
+          data: { ip, kotakTime, httpStatus: responseInfo.httpStatus, kotakCode },
+        };
+      }
+
+      const brokerMessage = body?.errMsg ?? body?.message ?? body?.errorMessage;
+      return {
+        success: false,
+        error: safeErrorMessage(
+          brokerMessage ?? `Kotak did not return a valid client IP (HTTP ${responseInfo.httpStatus ?? "unknown"}).`,
+          secrets,
+        ),
+        data: { httpStatus: responseInfo.httpStatus, kotakCode },
+      };
+    } catch (error: any) {
+      return {
+        success: false,
+        error: safeErrorMessage(error?.message || "Kotak IP check failed.", secrets),
+        data: { httpStatus: responseInfo.httpStatus },
       };
     }
   }

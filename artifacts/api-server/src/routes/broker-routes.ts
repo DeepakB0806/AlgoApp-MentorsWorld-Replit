@@ -114,6 +114,53 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
     })));
   });
 
+  app.post("/api/kotak-diagnostics/client-ip", async (req, res): Promise<void> => {
+    const parsed = z.object({ brokerConfigId: z.string().trim().min(1).max(36) }).safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ success: false, error: "Select a Kotak broker profile." });
+      return;
+    }
+
+    const access = await getDashboardProfiles(req, storage);
+    if (access.status !== "ok") {
+      res.status(access.status === "unauthenticated" ? 401 : 403).json({
+        success: false,
+        error: access.status === "unauthenticated" ? "Authentication required" : "Dashboard access is not allowed",
+      });
+      return;
+    }
+
+    const config = access.profiles.find((profile) => profile.id === parsed.data.brokerConfigId);
+    if (!config) {
+      res.status(404).json({ success: false, error: "Broker profile not found." });
+      return;
+    }
+    if (config.brokerName !== "kotak_neo" || normalizeKotakApiVersion(config.apiVersion) !== "v3_current") {
+      res.status(400).json({ success: false, error: "Select a Current v3 Kotak profile." });
+      return;
+    }
+    if (!config.isConnected || !config.consumerKey || !config.accessToken || !config.sessionId) {
+      res.status(409).json({ success: false, error: "Connect this Kotak profile before checking its observed IP." });
+      return;
+    }
+
+    res.setHeader("Cache-Control", "private, no-store");
+    const checkedAt = new Date().toISOString();
+    const result = await EL.getKotakObservedIp(config);
+    res.json({
+      success: result.success,
+      brokerConfigId: config.id,
+      profileName: config.name || "Kotak profile",
+      environment: config.environment || "unknown",
+      checkedAt,
+      ip: result.data?.ip,
+      kotakTime: result.data?.kotakTime ?? null,
+      httpStatus: result.data?.httpStatus ?? null,
+      kotakCode: result.data?.kotakCode ?? null,
+      error: result.success ? undefined : result.error || "Kotak IP check failed.",
+    });
+  });
+
   app.get("/api/dashboard/owner-options", async (req, res): Promise<void> => {
     const admin = requireSuperAdmin(req, res);
     if (!admin) return;
