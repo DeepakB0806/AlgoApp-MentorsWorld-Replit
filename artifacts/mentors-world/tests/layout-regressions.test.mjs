@@ -97,6 +97,18 @@ test("Broker API provides a manual Kotak-observed IP diagnostic", async () => {
   assert.match(source, /This reports the IP for this request only/);
 });
 
+test("Kotak IP history uses the responsive log-viewer pattern", async () => {
+  const source = await readSource("pages/broker-api.tsx");
+  assert.match(source, /\/api\/kotak-diagnostics\/client-ip\/history/);
+  assert.match(source, /data-testid="button-open-kotak-ip-history"/);
+  assert.match(source, /data-testid="button-refresh-kotak-ip-history"/);
+  assert.match(source, /data-testid="button-expand-kotak-ip-history"/);
+  assert.match(source, /data-testid="button-export-kotak-ip-history"/);
+  assert.match(source, /data-testid="table-kotak-ip-history"/);
+  assert.match(source, /data-testid="empty-kotak-ip-history"/);
+  assert.match(source, /Each IP belongs to its own check request/);
+});
+
 test("Dashboard shows snapshot fetch ages and SFeed tick freshness", async () => {
   const source = await readSource("pages/dashboard.tsx");
   assert.match(source, /data-testid="dashboard-data-freshness"/);

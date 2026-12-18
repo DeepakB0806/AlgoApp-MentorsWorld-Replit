@@ -41,6 +41,8 @@ import {
   toPublicBrokerConfig,
 } from "./broker-config-security";
 import { getUserFromRequest, requireSuperAdmin } from "./helpers";
+import { safeErrorMessage } from "../kotak-error-policy";
+import { decodeKotakIpHistoryLog, encodeKotakIpHistoryMetadata } from "../kotak-ip-history";
 import {
   getDashboardProfiles,
   resolveDashboardProfile,
@@ -146,9 +148,39 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
 
     res.setHeader("Cache-Control", "private, no-store");
     const checkedAt = new Date().toISOString();
+    const startedAt = Date.now();
     const result = await EL.getKotakObservedIp(config);
+    const responseTime = Math.max(0, Date.now() - startedAt);
+    const safeError = result.success
+      ? null
+      : safeErrorMessage(result.error || "Kotak IP check failed.", [
+          config.consumerKey,
+          config.accessToken,
+          config.sessionId,
+        ]);
+    let historySaved = false;
+    try {
+      await storage.createBrokerTestLog({
+        brokerConfigId: config.id,
+        status: result.success ? "success" : "failed",
+        message: encodeKotakIpHistoryMetadata({
+          ip: result.success ? result.data?.ip ?? null : null,
+          kotakTime: result.success ? result.data?.kotakTime ?? null : null,
+          httpStatus: result.data?.httpStatus ?? null,
+          kotakCode: result.data?.kotakCode ?? null,
+        }),
+        errorMessage: safeError,
+        responseTime,
+        testedAt: checkedAt,
+      });
+      historySaved = true;
+    } catch {
+      console.error(`[KOTAK-IP] Could not save diagnostic history for profile ${config.id}`);
+    }
     res.json({
       success: result.success,
+      historySaved,
+      historySaveError: historySaved ? undefined : "The IP check completed, but its history could not be saved.",
       brokerConfigId: config.id,
       profileName: config.name || "Kotak profile",
       environment: config.environment || "unknown",
@@ -157,8 +189,51 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
       kotakTime: result.data?.kotakTime ?? null,
       httpStatus: result.data?.httpStatus ?? null,
       kotakCode: result.data?.kotakCode ?? null,
-      error: result.success ? undefined : result.error || "Kotak IP check failed.",
+      error: result.success ? undefined : safeError || "Kotak IP check failed.",
     });
+  });
+
+  app.get("/api/kotak-diagnostics/client-ip/history", async (req, res): Promise<void> => {
+    const parsed = z.object({ brokerConfigId: z.string().trim().min(1).max(36) }).safeParse(req.query);
+    if (!parsed.success) {
+      res.status(400).json({ error: "Select a Kotak broker profile." });
+      return;
+    }
+
+    const access = await getDashboardProfiles(req, storage);
+    if (access.status !== "ok") {
+      res.status(access.status === "unauthenticated" ? 401 : 403).json({
+        error: access.status === "unauthenticated" ? "Authentication required" : "Dashboard access is not allowed",
+      });
+      return;
+    }
+
+    const config = access.profiles.find((profile) => profile.id === parsed.data.brokerConfigId);
+    if (!config) {
+      res.status(404).json({ error: "Broker profile not found." });
+      return;
+    }
+    if (config.brokerName !== "kotak_neo" || normalizeKotakApiVersion(config.apiVersion) !== "v3_current") {
+      res.status(400).json({ error: "Select a Current v3 Kotak profile." });
+      return;
+    }
+
+    try {
+      const rows = await storage.getKotakIpDiagnosticLogs(config.id, 100);
+      const secrets = [config.consumerKey, config.accessToken, config.sessionId];
+      const logs = rows
+        .map((row) => decodeKotakIpHistoryLog(row, secrets))
+        .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+      res.setHeader("Cache-Control", "private, no-store");
+      res.json({
+        brokerConfigId: config.id,
+        profileName: config.name || "Kotak profile",
+        logs,
+        total: logs.length,
+      });
+    } catch {
+      res.status(500).json({ error: "Failed to load Kotak IP check history." });
+    }
   });
 
   app.get("/api/dashboard/owner-options", async (req, res): Promise<void> => {

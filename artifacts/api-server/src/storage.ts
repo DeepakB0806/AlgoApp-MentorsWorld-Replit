@@ -1,6 +1,7 @@
 import { randomUUID, randomBytes } from "crypto";
-import { eq, desc, and, or, inArray, lt, ne, sql, isNotNull, isNull, gt, not } from "drizzle-orm";
+import { eq, desc, and, or, inArray, lt, ne, sql, isNotNull, isNull, gt, not, like } from "drizzle-orm";
 import { db } from "./db";
+import { KOTAK_IP_HISTORY_MARKER } from "./kotak-ip-history";
 import { 
   strategies, webhooks, webhookLogs, webhookStatusLogs, webhookData, appSettings, keySettings, brokerConfigs, webhookRegistry,
   brokerTestLogs, brokerSessionLogs, strategyConfigs, strategyPlans, strategyTrades, strategyDailyPnl,
@@ -132,6 +133,7 @@ export interface IStorage {
 
   // Broker Test Logs
   getBrokerTestLogs(brokerConfigId: string): Promise<BrokerTestLog[]>;
+  getKotakIpDiagnosticLogs(brokerConfigId: string, limit?: number): Promise<BrokerTestLog[]>;
   createBrokerTestLog(log: InsertBrokerTestLog): Promise<BrokerTestLog>;
   deleteBrokerTestLogs(brokerConfigId: string, days?: number): Promise<number>;
   deleteBrokerTestLogsOlderThan(days: number): Promise<number>;
@@ -867,6 +869,17 @@ export class DatabaseStorage implements IStorage {
     return await db.select().from(brokerTestLogs)
       .where(eq(brokerTestLogs.brokerConfigId, brokerConfigId))
       .orderBy(desc(brokerTestLogs.testedAt));
+  }
+
+  async getKotakIpDiagnosticLogs(brokerConfigId: string, limit = 100): Promise<BrokerTestLog[]> {
+    const boundedLimit = Math.max(1, Math.min(Math.floor(limit), 200));
+    return await db.select().from(brokerTestLogs)
+      .where(and(
+        eq(brokerTestLogs.brokerConfigId, brokerConfigId),
+        like(brokerTestLogs.message, `${KOTAK_IP_HISTORY_MARKER}%`),
+      ))
+      .orderBy(desc(brokerTestLogs.testedAt))
+      .limit(boundedLimit);
   }
 
   async createBrokerTestLog(log: InsertBrokerTestLog): Promise<BrokerTestLog> {

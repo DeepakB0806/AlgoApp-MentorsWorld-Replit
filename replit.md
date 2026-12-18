@@ -1292,3 +1292,24 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 2. Run `pnpm --filter @workspace/api-server exec tsx --test tests/kotak-client-ip.test.ts`, `pnpm --filter @workspace/mentors-world run test:ui-layout`, and `pnpm run test:regression-gates`; all passed.
 3. The API production build and MentorsWorld production build passed. API-wide typecheck still reports existing unrelated legacy diagnostics; none referenced the new route or execution-layer method.
 4. The signed-in Broker API card was not visually verified because the preview browser is unauthenticated. No live IP check was run, no orders were placed, and no Production changes were made.
+
+### [MILESTONE] Keep a short, safe history of Kotak IP checks — verified 2026-12-18
+
+**Task:** #412 — Kotak IP Check History
+
+**What changed:** Manual Kotak client-IP checks now save sanitized, profile-scoped results in the existing broker test-log table. The Broker API page shows a compact history trigger and a Process Flow Log-style viewer with refresh, expand, status details, and CSV export.
+
+**Key files:**
+- `artifacts/api-server/src/kotak-ip-history.ts` — added a namespaced metadata format with IP, timestamp, HTTP status, and Kotak code validation; rejected unsafe timestamps and redacted error values.
+- `artifacts/api-server/src/storage.ts` — added a profile- and marker-filtered history query over existing broker test logs.
+- `artifacts/api-server/src/routes/broker-routes.ts` — persisted manual diagnostic outcomes and added an authenticated, profile-authorized history response that returns only safe fields.
+- `artifacts/mentors-world/src/pages/broker-api.tsx` — added the short history trigger and responsive log viewer with refresh, expand, and spreadsheet-safe CSV export.
+- `artifacts/api-server/tests/kotak-ip-history.test.ts` and `artifacts/mentors-world/tests/layout-regressions.test.mjs` — covered redaction, profile access, unrelated-row filtering, retention, save failures, and viewer layout.
+
+**How it works:** The implementation reuses `broker_test_logs` and its existing retention job, which defaults to seven days. Diagnostic rows use a stable marker so general connectivity results do not appear in the viewer. The history endpoint checks the user's access to the selected unarchived Current v3 profile and never returns raw broker responses, credentials, or the storage marker. A failed save is shown explicitly instead of silently losing history.
+
+**Diagnostic — if this breaks, check:**
+1. Run `pnpm --filter @workspace/api-server exec tsx --test tests/kotak-ip-history.test.ts`; all four tests must pass.
+2. Run `pnpm --filter @workspace/api-server run build` and `pnpm run test:regression-gates`; both passed. The API server restarted and served on port 8080.
+3. API-wide typecheck still reports existing unrelated legacy diagnostics; it reported none in the changed history helper, storage method, or added route.
+4. The signed-in Broker API viewer was not visually verified because no disposable SuperAdmin browser session was available; the preview showed Sign In. No live IP check or order was run, and no schema migration was needed.

@@ -1,0 +1,246 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import type { Express } from "express";
+import type { BrokerTestLog } from "@workspace/db";
+import EL from "../src/kotak-api-adapter";
+import {
+  KOTAK_IP_HISTORY_MARKER,
+  decodeKotakIpHistoryLog,
+  encodeKotakIpHistoryMetadata,
+} from "../src/kotak-ip-history";
+import { registerBrokerRoutes } from "../src/routes/broker-routes";
+
+const now = "2026-12-18T13:00:00.000Z";
+const config = {
+  id: "profile-1",
+  ownerUserId: "customer-1",
+  name: "Production",
+  brokerName: "kotak_neo",
+  apiVersion: "v3_current",
+  environment: "prod",
+  isConnected: true,
+  isArchived: false,
+  consumerKey: "consumer-secret",
+  accessToken: "session-token-secret",
+  sessionId: "sid-secret",
+} as any;
+
+function createRouteApp() {
+  const handlers = new Map<string, (req: any, res: any) => Promise<void> | void>();
+  const app = new Proxy({}, {
+    get(_target, method) {
+      return (path: string, ...callbacks: Array<(...args: any[]) => unknown>) => {
+        const handler = callbacks[callbacks.length - 1];
+        if (typeof handler === "function") handlers.set(`${String(method)} ${path}`, handler as any);
+      };
+    },
+  }) as Express;
+  return { app, handlers };
+}
+
+function createResponse() {
+  return {
+    statusCode: 200,
+    body: undefined as any,
+    headers: {} as Record<string, string>,
+    status(code: number) {
+      this.statusCode = code;
+      return this;
+    },
+    setHeader(name: string, value: string) {
+      this.headers[name.toLowerCase()] = value;
+      return this;
+    },
+    json(body: unknown) {
+      this.body = body;
+      return this;
+    },
+  };
+}
+
+function createLog(overrides: Partial<BrokerTestLog> = {}): BrokerTestLog {
+  return {
+    id: "ip-log-1",
+    brokerConfigId: config.id,
+    status: "success",
+    message: encodeKotakIpHistoryMetadata({
+      ip: "168.144.0.191",
+      kotakTime: "2026-12-18 18:30:00.000",
+      httpStatus: 200,
+      kotakCode: "1000",
+    }),
+    errorMessage: null,
+    responseTime: 34,
+    testedAt: now,
+    ...overrides,
+  } as BrokerTestLog;
+}
+
+test("IP history metadata is namespaced, validated, and credential-redacted", () => {
+  const log = createLog({
+    errorMessage: "Authorization=session-token-secret Sid=sid-secret",
+  });
+  const entry = decodeKotakIpHistoryLog(log, [
+    config.consumerKey,
+    config.accessToken,
+    config.sessionId,
+  ]);
+
+  assert.ok(entry);
+  assert.equal(entry.ip, "168.144.0.191");
+  assert.equal(entry.checkedAt, new Date(now).toISOString());
+  assert.doesNotMatch(JSON.stringify(entry), /consumer-secret|session-token-secret|sid-secret/);
+  const unsafeTimestampEntry = decodeKotakIpHistoryLog({
+    ...log,
+    message: `${KOTAK_IP_HISTORY_MARKER}${JSON.stringify({
+      ip: "168.144.0.191",
+      kotakTime: "Sid=sid-secret",
+      httpStatus: 200,
+      kotakCode: "1000",
+    })}`,
+  }, [config.consumerKey, config.accessToken, config.sessionId]);
+  assert.equal(unsafeTimestampEntry?.kotakTime, null);
+  assert.equal(decodeKotakIpHistoryLog({ ...log, message: "unrelated connectivity test" }), null);
+  assert.equal(
+    decodeKotakIpHistoryLog({
+      ...log,
+      message: encodeKotakIpHistoryMetadata({
+        ip: "not-an-ip",
+        kotakTime: null,
+        httpStatus: 200,
+        kotakCode: null,
+      }),
+    }),
+    null,
+  );
+});
+
+test("manual IP checks persist only safe results and return a visible save failure", async () => {
+  const { app, handlers } = createRouteApp();
+  const stored: any[] = [];
+  let nextResult: any = {
+    success: true,
+    data: { ip: "168.144.0.191", kotakTime: "2026-12-18 18:30:00.000", httpStatus: 200, kotakCode: "1000" },
+  };
+  let failStorage = false;
+  const storage = {
+    getBrokerConfigs: async () => [config],
+    async createBrokerTestLog(log: unknown) {
+      if (failStorage) throw new Error("database unavailable");
+      stored.push(log);
+      return log;
+    },
+  };
+  const originalGetKotakObservedIp = (EL as any).getKotakObservedIp;
+  (EL as any).getKotakObservedIp = async () => nextResult;
+  try {
+    registerBrokerRoutes(app, storage as any);
+    const handler = handlers.get("post /api/kotak-diagnostics/client-ip");
+    assert.ok(handler);
+
+    const successResponse = createResponse();
+    await handler!({
+      teamUser: { id: "admin-1", role: "super_admin" },
+      body: { brokerConfigId: config.id },
+    }, successResponse);
+
+    assert.equal(successResponse.statusCode, 200);
+    assert.equal(successResponse.body.historySaved, true);
+    assert.equal(stored.length, 1);
+    assert.equal(stored[0].brokerConfigId, config.id);
+    assert.equal(stored[0].status, "success");
+    assert.equal(stored[0].responseTime >= 0, true);
+    assert.doesNotMatch(stored[0].message, /consumer-secret|session-token-secret|sid-secret/);
+    assert.equal(decodeKotakIpHistoryLog(stored[0])?.ip, "168.144.0.191");
+
+    nextResult = {
+      success: false,
+      error: "Auth=session-token-secret Sid=sid-secret",
+      data: { httpStatus: 401, kotakCode: "1037" },
+    };
+    const failureResponse = createResponse();
+    await handler!({
+      teamUser: { id: "admin-1", role: "super_admin" },
+      body: { brokerConfigId: config.id },
+    }, failureResponse);
+
+    assert.equal(failureResponse.body.historySaved, true);
+    assert.equal(stored[1].status, "failed");
+    assert.doesNotMatch(stored[1].errorMessage, /consumer-secret|session-token-secret|sid-secret/);
+    assert.equal(decodeKotakIpHistoryLog(stored[1])?.status, "failed");
+
+    failStorage = true;
+    const unsavedResponse = createResponse();
+    await handler!({
+      teamUser: { id: "admin-1", role: "super_admin" },
+      body: { brokerConfigId: config.id },
+    }, unsavedResponse);
+    assert.equal(unsavedResponse.body.success, false);
+    assert.equal(unsavedResponse.body.historySaved, false);
+    assert.match(unsavedResponse.body.historySaveError, /could not be saved/i);
+  } finally {
+    (EL as any).getKotakObservedIp = originalGetKotakObservedIp;
+  }
+});
+
+test("history route enforces profile access and returns only safe diagnostic rows", async () => {
+  const { app, handlers } = createRouteApp();
+  let requestedProfileId = "";
+  let requestedLimit = 0;
+  const storage = {
+    getBrokerConfigs: async () => [config],
+    getBrokerConfigsByOwnerUserId: async (ownerUserId: string) =>
+      ownerUserId === config.ownerUserId ? [config] : [],
+    async getKotakIpDiagnosticLogs(profileId: string, limit: number) {
+      requestedProfileId = profileId;
+      requestedLimit = limit;
+      return [
+        createLog(),
+        createLog({
+          id: "other-test",
+          message: "General connectivity test",
+          errorMessage: "consumer-secret must not be returned",
+        }),
+      ];
+    },
+  };
+  registerBrokerRoutes(app, storage as any);
+  const handler = handlers.get("get /api/kotak-diagnostics/client-ip/history");
+  assert.ok(handler);
+
+  const anonymousResponse = createResponse();
+  await handler!({ query: { brokerConfigId: config.id } }, anonymousResponse);
+  assert.equal(anonymousResponse.statusCode, 401);
+  assert.equal(requestedProfileId, "");
+
+  const wrongOwnerResponse = createResponse();
+  await handler!({
+    teamUser: { id: "customer-other", role: "customer" },
+    query: { brokerConfigId: config.id },
+  }, wrongOwnerResponse);
+  assert.equal(wrongOwnerResponse.statusCode, 404);
+  assert.equal(requestedProfileId, "");
+
+  const authorizedResponse = createResponse();
+  await handler!({
+    teamUser: { id: "admin-1", role: "super_admin" },
+    query: { brokerConfigId: config.id },
+  }, authorizedResponse);
+  assert.equal(authorizedResponse.statusCode, 200);
+  assert.equal(authorizedResponse.headers["cache-control"], "private, no-store");
+  assert.equal(requestedProfileId, config.id);
+  assert.equal(requestedLimit, 100);
+  assert.equal(authorizedResponse.body.total, 1);
+  assert.equal(authorizedResponse.body.logs[0].ip, "168.144.0.191");
+  const responseText = JSON.stringify(authorizedResponse.body);
+  assert.doesNotMatch(responseText, /General connectivity test|consumer-secret|session-token-secret|sid-secret/);
+  assert.doesNotMatch(responseText, /KOTAK-IP-CHECK:v1:/);
+});
+
+test("Kotak IP history remains covered by the existing broker-test-log retention job", async () => {
+  const source = await readFile(new URL("../src/data-retention.ts", import.meta.url), "utf8");
+  assert.match(source, /retention_broker_test_logs_days:\s+7/);
+  assert.match(source, /deleteBrokerTestLogsOlderThan\(s\.retention_broker_test_logs_days\)/);
+});
+

@@ -154,6 +154,8 @@ interface ProbeResult {
 
 interface KotakIpDiagnosticResult {
   success: boolean;
+  historySaved: boolean;
+  historySaveError?: string;
   brokerConfigId: string;
   profileName: string;
   environment: string;
@@ -165,18 +167,38 @@ interface KotakIpDiagnosticResult {
   error?: string;
 }
 
+interface KotakIpHistoryEntry {
+  id: string;
+  status: "success" | "failed";
+  ip: string | null;
+  kotakTime: string | null;
+  checkedAt: string;
+  responseTime: number | null;
+  httpStatus: number | null;
+  kotakCode: string | null;
+  error: string | null;
+}
+
+interface KotakIpHistoryResponse {
+  brokerConfigId: string;
+  profileName: string;
+  logs: KotakIpHistoryEntry[];
+  total: number;
+}
+
 function KotakTestHarnessCard({ brokerConfigs }: { brokerConfigs: BrokerConfigView[] }) {
   const { toast } = useToast();
   const [selectedIpProfileId, setSelectedIpProfileId] = useState("");
   const [ipDiagnosticResult, setIpDiagnosticResult] = useState<KotakIpDiagnosticResult | null>(null);
-  const connectedKotakProfiles = brokerConfigs.filter((config) =>
+  const [isIpHistoryOpen, setIsIpHistoryOpen] = useState(false);
+  const [isIpHistoryExpanded, setIsIpHistoryExpanded] = useState(false);
+  const kotakCurrentProfiles = brokerConfigs.filter((config) =>
     config.brokerName === "kotak_neo" &&
     config.apiVersion === "v3_current" &&
-    !config.isArchived &&
-    config.isConnected,
+    !config.isArchived,
   );
-  const selectedIpProfile = connectedKotakProfiles.find((config) => config.id === selectedIpProfileId)
-    ?? connectedKotakProfiles[0];
+  const selectedIpProfile = kotakCurrentProfiles.find((config) => config.id === selectedIpProfileId)
+    ?? kotakCurrentProfiles[0];
 
   const { data: probeStatus, isLoading: probeLoading } = useQuery<{ hsi: ProbeResult | null }>({
     queryKey: ["/api/admin/probe/status"],
@@ -190,6 +212,19 @@ function KotakTestHarnessCard({ brokerConfigs }: { brokerConfigs: BrokerConfigVi
   } = useQuery<{ feeds: SFeedStatus[] }>({
     queryKey: ["/api/kotak-native-feed/status"],
     refetchInterval: 10_000,
+  });
+  const ipHistoryQuery = useQuery<KotakIpHistoryResponse>({
+    queryKey: ["/api/kotak-diagnostics/client-ip/history", selectedIpProfile?.id],
+    queryFn: async () => {
+      if (!selectedIpProfile) throw new Error("Select a Kotak profile to view history.");
+      const response = await fetch(
+        `/api/kotak-diagnostics/client-ip/history?brokerConfigId=${encodeURIComponent(selectedIpProfile.id)}`,
+      );
+      if (!response.ok) throw new Error("Failed to load Kotak IP check history.");
+      return response.json();
+    },
+    enabled: !!selectedIpProfile,
+    refetchInterval: isIpHistoryOpen ? 30_000 : false,
   });
   const probeMutation = useMutation({
     mutationFn: () => apiRequest("POST", "/api/admin/probe/run", { target: "hsi" }),
@@ -209,10 +244,19 @@ function KotakTestHarnessCard({ brokerConfigs }: { brokerConfigs: BrokerConfigVi
     },
     onSuccess: (result) => {
       setIpDiagnosticResult(result);
-      if (result.success) {
+      queryClient.invalidateQueries({
+        queryKey: ["/api/kotak-diagnostics/client-ip/history", result.brokerConfigId],
+      });
+      if (!result.historySaved) {
+        toast({
+          title: "IP check completed, but history was not saved",
+          description: result.historySaveError || "Refresh the history viewer and try again.",
+          variant: "destructive",
+        });
+      } else if (result.success) {
         toast({ title: "Kotak IP check complete", description: "Kotak's observed IP is shown below." });
       } else {
-        toast({ title: "Kotak IP check failed", description: result.error, variant: "destructive" });
+        toast({ title: "Kotak IP check failed", description: "The failed check was added to history.", variant: "destructive" });
       }
     },
     onError: (error: Error) => {
@@ -239,6 +283,46 @@ function KotakTestHarnessCard({ brokerConfigs }: { brokerConfigs: BrokerConfigVi
   function fmtTime(iso: string | undefined) {
     if (!iso) return "—";
     return new Date(iso).toLocaleTimeString();
+  }
+
+  function formatHistoryTime(iso: string) {
+    const date = new Date(iso);
+    return Number.isNaN(date.getTime())
+      ? iso
+      : date.toLocaleString("en-IN", { timeZone: "Asia/Kolkata", hour12: false });
+  }
+
+  function exportIpHistoryCsv() {
+    const entries = ipHistoryQuery.data?.logs ?? [];
+    if (entries.length === 0) return;
+    const escapeCell = (value: unknown) => {
+      const text = String(value ?? "");
+      const safeText = /^[=+\-@\t\r]/.test(text) ? `'${text}` : text;
+      return `"${safeText.replace(/"/g, '""')}"`;
+    };
+    const rows = [
+      ["Checked at (IST)", "Status", "Kotak-observed IP", "Kotak time", "HTTP status", "Kotak code", "Response time (ms)", "Error"],
+      ...entries.map((entry) => [
+        formatHistoryTime(entry.checkedAt),
+        entry.status === "success" ? "Success" : "Failed",
+        entry.ip || "",
+        entry.kotakTime || "",
+        entry.httpStatus ?? "",
+        entry.kotakCode || "",
+        entry.responseTime ?? "",
+        entry.error || "",
+      ]),
+    ];
+    const csv = rows.map((row) => row.map(escapeCell).join(",")).join("\n");
+    const file = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const objectUrl = URL.createObjectURL(file);
+    const link = document.createElement("a");
+    link.href = objectUrl;
+    link.download = `Kotak_IP_Check_History_${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(objectUrl);
   }
 
   function feedLabel(feed: SFeedStatus) {
@@ -372,46 +456,54 @@ function KotakTestHarnessCard({ brokerConfigs }: { brokerConfigs: BrokerConfigVi
               Manual, read-only check through the relay. This reports the IP for this request only.
             </p>
           </div>
-          {connectedKotakProfiles.length === 0 ? (
-            <p className="text-sm text-muted-foreground">Connect a Current v3 Kotak profile to check its observed IP.</p>
+          {kotakCurrentProfiles.length === 0 ? (
+            <p className="text-sm text-muted-foreground">Add a Current v3 Kotak profile to check its observed IP.</p>
           ) : (
-            <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
-              <div className="min-w-0 flex-1 space-y-1">
-                <Label htmlFor="kotak-ip-profile">Kotak profile</Label>
-                <Select
-                  value={selectedIpProfile?.id}
-                  onValueChange={(value) => {
-                    setSelectedIpProfileId(value);
-                    setIpDiagnosticResult(null);
-                  }}
+            <>
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+                <div className="min-w-0 flex-1 space-y-1">
+                  <Label htmlFor="kotak-ip-profile">Kotak profile</Label>
+                  <Select
+                    value={selectedIpProfile?.id}
+                    onValueChange={(value) => {
+                      setSelectedIpProfileId(value);
+                      setIpDiagnosticResult(null);
+                    }}
+                  >
+                    <SelectTrigger id="kotak-ip-profile" data-testid="select-kotak-ip-profile">
+                      <SelectValue placeholder="Choose a Kotak profile" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {kotakCurrentProfiles.map((profile) => (
+                        <SelectItem key={profile.id} value={profile.id}>
+                          {profile.name || "Unnamed Kotak profile"} · {(profile.environment || "unknown").toUpperCase()}
+                          {!profile.isConnected ? " · Disconnected" : ""}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => selectedIpProfile && ipDiagnosticMutation.mutate(selectedIpProfile.id)}
+                  disabled={!selectedIpProfile?.isConnected || ipDiagnosticMutation.isPending}
+                  data-testid="button-check-kotak-ip"
                 >
-                  <SelectTrigger id="kotak-ip-profile" data-testid="select-kotak-ip-profile">
-                    <SelectValue placeholder="Choose a connected profile" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {connectedKotakProfiles.map((profile) => (
-                      <SelectItem key={profile.id} value={profile.id}>
-                        {profile.name || "Unnamed Kotak profile"} · {(profile.environment || "unknown").toUpperCase()}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
+                  {ipDiagnosticMutation.isPending ? (
+                    <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                  ) : (
+                    <Activity className="mr-2 h-4 w-4" />
+                  )}
+                  {ipDiagnosticMutation.isPending ? "Checking…" : "Check IP seen by Kotak"}
+                </Button>
               </div>
-              <Button
-                type="button"
-                variant="outline"
-                onClick={() => selectedIpProfile && ipDiagnosticMutation.mutate(selectedIpProfile.id)}
-                disabled={!selectedIpProfile || ipDiagnosticMutation.isPending}
-                data-testid="button-check-kotak-ip"
-              >
-                {ipDiagnosticMutation.isPending ? (
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                ) : (
-                  <Activity className="mr-2 h-4 w-4" />
-                )}
-                {ipDiagnosticMutation.isPending ? "Checking…" : "Check IP seen by Kotak"}
-              </Button>
-            </div>
+              {selectedIpProfile && !selectedIpProfile.isConnected && (
+                <p className="text-xs text-muted-foreground">
+                  Connect this profile to run a new check. Its saved history remains available.
+                </p>
+              )}
+            </>
           )}
           {ipDiagnosticResult && (
             <div
@@ -446,7 +538,149 @@ function KotakTestHarnessCard({ brokerConfigs }: { brokerConfigs: BrokerConfigVi
                   : ""}
                 {ipDiagnosticResult.kotakCode ? ` · Kotak code ${ipDiagnosticResult.kotakCode}` : ""}
               </p>
+              {!ipDiagnosticResult.historySaved && (
+                <p className="mt-1 text-[11px] text-destructive">
+                  {ipDiagnosticResult.historySaveError || "This check could not be saved to history."}
+                </p>
+              )}
             </div>
+          )}
+          {selectedIpProfile && (
+            <>
+              <div className="flex flex-col gap-2 border-t border-border/50 pt-3 sm:flex-row sm:items-center sm:justify-between">
+                <div>
+                  <p className="text-xs font-medium">Recent IP checks</p>
+                  <p className="text-[11px] text-muted-foreground">History follows Broker test log retention (default: 7 days).</p>
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setIsIpHistoryOpen(true)}
+                  data-testid="button-open-kotak-ip-history"
+                >
+                  Open Log Viewer
+                  <Badge variant="secondary" className="ml-2 font-mono" data-testid="badge-kotak-ip-history-count">
+                    {ipHistoryQuery.data?.total ?? 0}
+                  </Badge>
+                </Button>
+              </div>
+              <Sheet open={isIpHistoryOpen} onOpenChange={setIsIpHistoryOpen}>
+                <SheetContent
+                  className={`${isIpHistoryExpanded ? "w-full sm:max-w-full" : "w-full max-w-[800px]"} h-full max-h-screen overflow-hidden flex flex-col`}
+                  side="right"
+                >
+                  <SheetHeader>
+                    <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                      <div className="min-w-0">
+                        <SheetTitle className="flex flex-wrap items-center gap-2">
+                          Kotak IP Check History
+                          <Badge variant="secondary" className="font-mono" data-testid="badge-kotak-ip-history-sheet-count">
+                            {ipHistoryQuery.data?.total ?? 0}
+                          </Badge>
+                        </SheetTitle>
+                        <SheetDescription className="break-words">
+                          Kotak-observed IP for each diagnostic request · {selectedIpProfile.name || "Kotak profile"}
+                        </SheetDescription>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-2">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={exportIpHistoryCsv}
+                          disabled={!ipHistoryQuery.data?.logs.length}
+                          data-testid="button-export-kotak-ip-history"
+                        >
+                          <Download className="mr-1 h-4 w-4" />
+                          Export CSV
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon"
+                          onClick={() => setIsIpHistoryExpanded((expanded) => !expanded)}
+                          title={isIpHistoryExpanded ? "Restore width" : "Expand to fullscreen"}
+                          data-testid="button-expand-kotak-ip-history"
+                        >
+                          <ExternalLink className="h-4 w-4" />
+                        </Button>
+                      </div>
+                    </div>
+                  </SheetHeader>
+                  <div className="mt-4 flex min-h-0 flex-1 flex-col gap-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-xs text-muted-foreground">
+                        Up to 100 recent checks · {ipHistoryQuery.data?.profileName || selectedIpProfile.name || "Kotak profile"}
+                      </p>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => void ipHistoryQuery.refetch()}
+                        disabled={ipHistoryQuery.isFetching}
+                        data-testid="button-refresh-kotak-ip-history"
+                      >
+                        <RefreshCw className={`mr-1 h-4 w-4 ${ipHistoryQuery.isFetching ? "animate-spin" : ""}`} />
+                        Refresh
+                      </Button>
+                    </div>
+                    <div className="min-h-0 flex-1 overflow-auto rounded-md border border-border">
+                      {ipHistoryQuery.isLoading ? (
+                        <div className="flex items-center justify-center py-12 text-sm text-muted-foreground" data-testid="loading-kotak-ip-history">
+                          <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                          Loading Kotak IP checks…
+                        </div>
+                      ) : ipHistoryQuery.isError ? (
+                        <div className="space-y-2 p-6 text-center" data-testid="error-kotak-ip-history">
+                          <p className="text-sm text-destructive">Could not load Kotak IP check history.</p>
+                          <Button type="button" variant="outline" size="sm" onClick={() => void ipHistoryQuery.refetch()}>
+                            Try again
+                          </Button>
+                        </div>
+                      ) : !ipHistoryQuery.data?.logs.length ? (
+                        <div className="py-12 text-center text-sm text-muted-foreground" data-testid="empty-kotak-ip-history">
+                          No Kotak IP checks are recorded for this profile yet.
+                        </div>
+                      ) : (
+                        <table className="w-full text-xs" data-testid="table-kotak-ip-history">
+                          <thead className="sticky top-0 z-10 bg-muted/90 backdrop-blur">
+                            <tr className="border-b border-border">
+                              <th className="whitespace-nowrap px-3 py-2 text-left font-medium text-muted-foreground">Checked (IST)</th>
+                              <th className="whitespace-nowrap px-3 py-2 text-left font-medium text-muted-foreground">Status</th>
+                              <th className="whitespace-nowrap px-3 py-2 text-left font-medium text-muted-foreground">IP seen by Kotak</th>
+                              <th className="whitespace-nowrap px-3 py-2 text-left font-medium text-muted-foreground">Kotak time</th>
+                              <th className="whitespace-nowrap px-3 py-2 text-left font-medium text-muted-foreground">Response</th>
+                              <th className="min-w-48 px-3 py-2 text-left font-medium text-muted-foreground">Error</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {ipHistoryQuery.data.logs.map((entry) => (
+                              <tr key={entry.id} className="border-b border-border/50 last:border-0" data-testid={`row-kotak-ip-history-${entry.id}`}>
+                                <td className="whitespace-nowrap px-3 py-2 font-mono text-muted-foreground">{formatHistoryTime(entry.checkedAt)}</td>
+                                <td className={`whitespace-nowrap px-3 py-2 font-medium ${entry.status === "success" ? "text-emerald-600 dark:text-emerald-400" : "text-destructive"}`}>
+                                  {entry.status === "success" ? "Success" : "Failed"}
+                                </td>
+                                <td className="whitespace-nowrap px-3 py-2 font-mono">{entry.ip || "—"}</td>
+                                <td className="whitespace-nowrap px-3 py-2">{entry.kotakTime || "—"}</td>
+                                <td className="whitespace-nowrap px-3 py-2 font-mono">
+                                  {entry.responseTime === null ? "—" : `${entry.responseTime}ms`}
+                                  {entry.httpStatus !== null ? ` · HTTP ${entry.httpStatus}` : ""}
+                                </td>
+                                <td className="max-w-72 break-words px-3 py-2 text-destructive">{entry.error || "—"}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-muted-foreground">
+                      Each IP belongs to its own check request; it does not prove which IP Kotak saw for an earlier order.
+                    </p>
+                  </div>
+                </SheetContent>
+              </Sheet>
+            </>
           )}
         </div>
       </CardContent>
