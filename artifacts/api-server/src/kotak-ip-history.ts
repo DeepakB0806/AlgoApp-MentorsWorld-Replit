@@ -4,11 +4,27 @@ import { safeErrorMessage } from "./kotak-error-policy";
 
 export const KOTAK_IP_HISTORY_MARKER = "KOTAK-IP-CHECK:v1:";
 
+export type KotakIpComparisonStatus =
+  | "matched"
+  | "mismatch"
+  | "not_configured"
+  | "invalid_configuration"
+  | "check_failed";
+
+const KOTAK_IP_COMPARISON_STATUSES = new Set<KotakIpComparisonStatus>([
+  "matched",
+  "mismatch",
+  "not_configured",
+  "invalid_configuration",
+  "check_failed",
+]);
+
 export interface KotakIpHistoryMetadata {
   ip: string | null;
   kotakTime: string | null;
   httpStatus: number | null;
   kotakCode: string | null;
+  comparisonStatus: KotakIpComparisonStatus | null;
 }
 
 export interface KotakIpHistoryEntry {
@@ -20,7 +36,26 @@ export interface KotakIpHistoryEntry {
   responseTime: number | null;
   httpStatus: number | null;
   kotakCode: string | null;
+  comparisonStatus: KotakIpComparisonStatus | null;
   error: string | null;
+}
+
+export function compareKotakObservedIp(
+  observedIp: unknown,
+  expectedIp: unknown,
+  requestSucceeded: boolean,
+): KotakIpComparisonStatus {
+  if (!requestSucceeded || typeof observedIp !== "string" || isIP(observedIp) !== 4) {
+    return "check_failed";
+  }
+  if (typeof expectedIp !== "string" || expectedIp.trim() === "") {
+    return "not_configured";
+  }
+  const normalizedExpectedIp = expectedIp.trim();
+  if (isIP(normalizedExpectedIp) !== 4) {
+    return "invalid_configuration";
+  }
+  return observedIp === normalizedExpectedIp ? "matched" : "mismatch";
 }
 
 function safeText(value: unknown, maxLength: number): string | null {
@@ -46,6 +81,7 @@ export function encodeKotakIpHistoryMetadata(metadata: KotakIpHistoryMetadata): 
     kotakTime: safeKotakTime(metadata.kotakTime),
     httpStatus,
     kotakCode: safeErrorMessage(safeText(metadata.kotakCode, 40) ?? ""),
+    comparisonStatus: metadata.comparisonStatus,
   })}`;
 }
 
@@ -77,6 +113,10 @@ export function decodeKotakIpHistoryLog(
   const httpStatus = Number.isInteger(rawHttpStatus) && Number(rawHttpStatus) >= 0
     ? Number(rawHttpStatus)
     : null;
+  const comparisonStatus = typeof metadata.comparisonStatus === "string" &&
+    KOTAK_IP_COMPARISON_STATUSES.has(metadata.comparisonStatus as KotakIpComparisonStatus)
+    ? metadata.comparisonStatus as KotakIpComparisonStatus
+    : null;
 
   return {
     id: String(log.id).slice(0, 80),
@@ -89,6 +129,7 @@ export function decodeKotakIpHistoryLog(
       : null,
     httpStatus,
     kotakCode: safeErrorMessage(safeText(metadata.kotakCode, 40) ?? "", secrets) || null,
+    comparisonStatus,
     error: log.errorMessage ? safeErrorMessage(log.errorMessage, secrets) : null,
   };
 }

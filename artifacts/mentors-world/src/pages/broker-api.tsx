@@ -152,6 +152,13 @@ interface ProbeResult {
   durationMs: number;
 }
 
+type KotakIpComparisonStatus =
+  | "matched"
+  | "mismatch"
+  | "not_configured"
+  | "invalid_configuration"
+  | "check_failed";
+
 interface KotakIpDiagnosticResult {
   success: boolean;
   historySaved: boolean;
@@ -164,6 +171,7 @@ interface KotakIpDiagnosticResult {
   kotakTime?: string | null;
   httpStatus?: number | null;
   kotakCode?: string | null;
+  comparisonStatus: KotakIpComparisonStatus;
   error?: string;
 }
 
@@ -176,6 +184,7 @@ interface KotakIpHistoryEntry {
   responseTime: number | null;
   httpStatus: number | null;
   kotakCode: string | null;
+  comparisonStatus: KotakIpComparisonStatus | null;
   error: string | null;
 }
 
@@ -184,6 +193,26 @@ interface KotakIpHistoryResponse {
   profileName: string;
   logs: KotakIpHistoryEntry[];
   total: number;
+}
+
+function ipComparisonLabel(status: KotakIpComparisonStatus | null | undefined): string {
+  switch (status) {
+    case "matched": return "OK";
+    case "mismatch": return "Mismatch";
+    case "not_configured": return "Relay Public IP not configured";
+    case "invalid_configuration": return "Relay Public IP setting is invalid";
+    case "check_failed": return "Not compared — Kotak check failed";
+    default: return "Not compared";
+  }
+}
+
+function ipComparisonClass(status: KotakIpComparisonStatus | null | undefined): string {
+  if (status === "matched") return "text-emerald-600 dark:text-emerald-400";
+  if (status === "not_configured") return "text-amber-600 dark:text-amber-400";
+  if (status === "mismatch" || status === "invalid_configuration" || status === "check_failed") {
+    return "text-destructive";
+  }
+  return "text-muted-foreground";
 }
 
 function KotakTestHarnessCard({ brokerConfigs }: { brokerConfigs: BrokerConfigView[] }) {
@@ -254,7 +283,10 @@ function KotakTestHarnessCard({ brokerConfigs }: { brokerConfigs: BrokerConfigVi
           variant: "destructive",
         });
       } else if (result.success) {
-        toast({ title: "Kotak IP check complete", description: "Kotak's observed IP is shown below." });
+        toast({
+          title: result.comparisonStatus === "matched" ? "Relay IP comparison: OK" : "Kotak IP check complete",
+          description: ipComparisonLabel(result.comparisonStatus),
+        });
       } else {
         toast({ title: "Kotak IP check failed", description: "The failed check was added to history.", variant: "destructive" });
       }
@@ -301,10 +333,11 @@ function KotakTestHarnessCard({ brokerConfigs }: { brokerConfigs: BrokerConfigVi
       return `"${safeText.replace(/"/g, '""')}"`;
     };
     const rows = [
-      ["Checked at (IST)", "Status", "Kotak-observed IP", "Kotak time", "HTTP status", "Kotak code", "Response time (ms)", "Error"],
+      ["Checked at (IST)", "Status", "Relay IP comparison", "Kotak-observed IP", "Kotak time", "HTTP status", "Kotak code", "Response time (ms)", "Error"],
       ...entries.map((entry) => [
         formatHistoryTime(entry.checkedAt),
         entry.status === "success" ? "Success" : "Failed",
+        ipComparisonLabel(entry.comparisonStatus),
         entry.ip || "",
         entry.kotakTime || "",
         entry.httpStatus ?? "",
@@ -531,6 +564,12 @@ function KotakTestHarnessCard({ brokerConfigs }: { brokerConfigs: BrokerConfigVi
               ) : (
                 <p className="mt-2 text-xs text-destructive">{ipDiagnosticResult.error || "Kotak did not return an IP."}</p>
               )}
+              <p
+                className={`mt-2 text-xs font-semibold ${ipComparisonClass(ipDiagnosticResult.comparisonStatus)}`}
+                data-testid="status-kotak-relay-ip-comparison"
+              >
+                Relay Public IP comparison: {ipComparisonLabel(ipDiagnosticResult.comparisonStatus)}
+              </p>
               <p className="mt-1 text-[11px] text-muted-foreground">
                 Checked {new Date(ipDiagnosticResult.checkedAt).toLocaleString()}
                 {ipDiagnosticResult.httpStatus !== null && ipDiagnosticResult.httpStatus !== undefined
@@ -648,6 +687,7 @@ function KotakTestHarnessCard({ brokerConfigs }: { brokerConfigs: BrokerConfigVi
                             <tr className="border-b border-border">
                               <th className="whitespace-nowrap px-3 py-2 text-left font-medium text-muted-foreground">Checked (IST)</th>
                               <th className="whitespace-nowrap px-3 py-2 text-left font-medium text-muted-foreground">Status</th>
+                              <th className="whitespace-nowrap px-3 py-2 text-left font-medium text-muted-foreground">Relay IP result</th>
                               <th className="whitespace-nowrap px-3 py-2 text-left font-medium text-muted-foreground">IP seen by Kotak</th>
                               <th className="whitespace-nowrap px-3 py-2 text-left font-medium text-muted-foreground">Kotak time</th>
                               <th className="whitespace-nowrap px-3 py-2 text-left font-medium text-muted-foreground">Response</th>
@@ -660,6 +700,9 @@ function KotakTestHarnessCard({ brokerConfigs }: { brokerConfigs: BrokerConfigVi
                                 <td className="whitespace-nowrap px-3 py-2 font-mono text-muted-foreground">{formatHistoryTime(entry.checkedAt)}</td>
                                 <td className={`whitespace-nowrap px-3 py-2 font-medium ${entry.status === "success" ? "text-emerald-600 dark:text-emerald-400" : "text-destructive"}`}>
                                   {entry.status === "success" ? "Success" : "Failed"}
+                                </td>
+                                <td className={`whitespace-nowrap px-3 py-2 font-medium ${ipComparisonClass(entry.comparisonStatus)}`}>
+                                  {ipComparisonLabel(entry.comparisonStatus)}
                                 </td>
                                 <td className="whitespace-nowrap px-3 py-2 font-mono">{entry.ip || "—"}</td>
                                 <td className="whitespace-nowrap px-3 py-2">{entry.kotakTime || "—"}</td>

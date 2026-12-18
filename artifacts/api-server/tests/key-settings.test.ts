@@ -108,9 +108,9 @@ test("Key Settings encrypt and decrypt values without embedding plaintext", () =
 });
 
 test("saved Key Settings load into server environment only after decrypting", async () => {
-  const name: AppManagedKeyName = "RELAY_SECRET_KEY";
-  const encrypted = encryptAppManagedKey(name, "relay-value-for-test");
-  process.env.RELAY_SECRET_KEY = "must-not-be-used-from-project-secrets";
+  const name: AppManagedKeyName = "RELAY_PUBLIC_IP";
+  const encrypted = encryptAppManagedKey(name, "143.110.241.187");
+  process.env.RELAY_PUBLIC_IP = "must-not-be-used-from-project-secrets";
   const { storage } = makeStorage({ [name]: encrypted });
 
   const result = await loadAppManagedKeysIntoEnvironment(storage as any);
@@ -120,7 +120,7 @@ test("saved Key Settings load into server environment only after decrypting", as
     invalidKeys: [],
     missingKeys: APP_MANAGED_KEY_NAMES.filter((keyName) => keyName !== name),
   });
-  assert.equal(process.env.RELAY_SECRET_KEY, "relay-value-for-test");
+  assert.equal(process.env.RELAY_PUBLIC_IP, "143.110.241.187");
 });
 
 test("same-named project environment values are ignored when database rows are missing", async () => {
@@ -321,4 +321,40 @@ test("Key Settings rejects an invalid relay URL without saving", async () => {
 
   assert.equal(response.statusCode, 400);
   assert.equal(calls.writes.length, 0);
+});
+
+test("Key Settings stores a valid Relay Public IP encrypted and rejects non-IPv4 values", async () => {
+  const { app, handlers } = makeRouteApp();
+  const { storage, values, calls } = makeStorage();
+  registerAdminRoutes(app, storage as any);
+  const save = handlers.get("post /api/settings/key-settings");
+  assert.ok(save);
+
+  const validResponse = makeResponse();
+  await save!(
+    {
+      teamUser: { id: "admin-1", role: "super_admin" },
+      body: { RELAY_PUBLIC_IP: "143.110.241.187" },
+    },
+    validResponse,
+  );
+
+  const stored = values.get("RELAY_PUBLIC_IP");
+  assert.equal(validResponse.statusCode, 200);
+  assert.ok(stored);
+  assert.notEqual(stored, "143.110.241.187");
+  assert.equal(stored!.includes("143.110.241.187"), false);
+  assert.equal(JSON.stringify(validResponse.body).includes("143.110.241.187"), false);
+  assert.deepEqual(calls.writes.map(({ key }) => key), ["RELAY_PUBLIC_IP"]);
+
+  const invalidResponse = makeResponse();
+  await save!(
+    {
+      teamUser: { id: "admin-1", role: "super_admin" },
+      body: { RELAY_PUBLIC_IP: "168.144.0.191:8080" },
+    },
+    invalidResponse,
+  );
+  assert.equal(invalidResponse.statusCode, 400);
+  assert.equal(calls.writes.length, 1);
 });

@@ -169,7 +169,7 @@ function KeySettings() {
       await queryClient.invalidateQueries({ queryKey: ["/api/settings/key-settings"] });
       toast({
         title: "Key Settings saved",
-        description: "Saved values are shown masked. Use the eye button to reveal them.",
+        description: "Saved values are shown masked. Restart the API Server to activate these changes.",
       });
     } catch (error: any) {
       toast({

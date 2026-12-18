@@ -42,7 +42,11 @@ import {
 } from "./broker-config-security";
 import { getUserFromRequest, requireSuperAdmin } from "./helpers";
 import { safeErrorMessage } from "../kotak-error-policy";
-import { decodeKotakIpHistoryLog, encodeKotakIpHistoryMetadata } from "../kotak-ip-history";
+import {
+  compareKotakObservedIp,
+  decodeKotakIpHistoryLog,
+  encodeKotakIpHistoryMetadata,
+} from "../kotak-ip-history";
 import {
   getDashboardProfiles,
   resolveDashboardProfile,
@@ -151,6 +155,11 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
     const startedAt = Date.now();
     const result = await EL.getKotakObservedIp(config);
     const responseTime = Math.max(0, Date.now() - startedAt);
+    const comparisonStatus = compareKotakObservedIp(
+      result.success ? result.data?.ip : null,
+      process.env.RELAY_PUBLIC_IP,
+      result.success,
+    );
     const safeError = result.success
       ? null
       : safeErrorMessage(result.error || "Kotak IP check failed.", [
@@ -168,6 +177,7 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
           kotakTime: result.success ? result.data?.kotakTime ?? null : null,
           httpStatus: result.data?.httpStatus ?? null,
           kotakCode: result.data?.kotakCode ?? null,
+          comparisonStatus,
         }),
         errorMessage: safeError,
         responseTime,
@@ -189,6 +199,7 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
       kotakTime: result.data?.kotakTime ?? null,
       httpStatus: result.data?.httpStatus ?? null,
       kotakCode: result.data?.kotakCode ?? null,
+      comparisonStatus,
       error: result.success ? undefined : safeError || "Kotak IP check failed.",
     });
   });

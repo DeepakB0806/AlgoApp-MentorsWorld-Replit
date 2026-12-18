@@ -435,6 +435,8 @@ test("Key Settings allow Super Admin reveal and copy with collapsible Relay and 
   assert.match(keySettingsSources, /MAILJET_API_KEY/);
   assert.match(keySettingsSources, /MAILJET_SECRET_KEY/);
   assert.match(keySettingsSources, /RELAY_TARGET_URL/);
+  assert.match(keySettingsSources, /RELAY_PUBLIC_IP/);
+  assert.match(keySettings, /Relay Public IP[\s\S]*outbound egress IP/);
   assert.match(keySettings, /name: "RELAY_TARGET_URL"[\s\S]*?name: "RELAY_SECRET_KEY"/);
   assert.match(source, /type=\{visibleInputValues\[setting\.name\] \? "text" : "password"\}/);
   assert.match(source, /Saved values load from the database[\s\S]*?masked by default/);
@@ -458,6 +460,16 @@ test("Key Settings allow Super Admin reveal and copy with collapsible Relay and 
   assert.match(transferPanel, /The passphrase is never sent to the server/);
   assert.match(transferCrypto, /AES-256-GCM/);
   assert.match(transferCrypto, /PBKDF2-SHA-256/);
+});
+
+test("Kotak IP diagnostics show relay comparison status in results and saved history", async () => {
+  const source = await readSource("pages/broker-api.tsx");
+  assert.match(source, /status-kotak-relay-ip-comparison/);
+  assert.match(source, /Relay Public IP comparison:/);
+  assert.match(source, /Relay IP result/);
+  assert.match(source, /ipComparisonLabel\(entry\.comparisonStatus\)/);
+  assert.match(source, /"Relay IP comparison"/);
+  assert.match(source, /comparisonStatus: KotakIpComparisonStatus/);
 });
 
 test("Process Flow Log includes SuperAdmin audits and highlights failures in red", async () => {

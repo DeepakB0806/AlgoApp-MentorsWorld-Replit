@@ -6,6 +6,7 @@ export const APP_MANAGED_KEY_NAMES = [
   "MAILJET_API_KEY",
   "MAILJET_SECRET_KEY",
   "RELAY_TARGET_URL",
+  "RELAY_PUBLIC_IP",
 ] as const;
 
 export type AppManagedKeyName = (typeof APP_MANAGED_KEY_NAMES)[number];

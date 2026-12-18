@@ -12,6 +12,12 @@ export const APP_KEY_SETTINGS = [
     type: "password",
   },
   {
+    name: "RELAY_PUBLIC_IP",
+    label: "Relay Public IP",
+    description: "IPv4 address Kotak should see as the relay's outbound egress IP, not its reserved ingress IP.",
+    type: "password",
+  },
+  {
     name: "MAILJET_API_KEY",
     label: "Mailjet API Key",
     description: "API key used by the email delivery service.",
@@ -34,4 +40,5 @@ export const EMPTY_APP_KEY_SETTINGS: AppKeySettingFormValues = {
   MAILJET_API_KEY: "",
   MAILJET_SECRET_KEY: "",
   RELAY_TARGET_URL: "",
+  RELAY_PUBLIC_IP: "",
 };

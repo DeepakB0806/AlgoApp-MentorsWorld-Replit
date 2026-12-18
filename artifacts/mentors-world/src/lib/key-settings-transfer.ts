@@ -1,10 +1,12 @@
 import {
   APP_KEY_SETTING_NAMES,
+  EMPTY_APP_KEY_SETTINGS,
   type AppKeySettingFormValues,
 } from "./key-settings";
 
 export const KEY_SETTINGS_TRANSFER_FORMAT = "mentorsworld-key-settings";
-export const KEY_SETTINGS_TRANSFER_VERSION = 1;
+export const KEY_SETTINGS_TRANSFER_VERSION = 2;
+const LEGACY_KEY_SETTINGS_TRANSFER_VERSION = 1;
 export const KEY_SETTINGS_TRANSFER_PASSPHRASE_MIN_LENGTH = 12;
 export const KEY_SETTINGS_TRANSFER_MAX_FILE_LENGTH = 32 * 1024;
 
@@ -29,23 +31,30 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function validateKeySettingsValues(value: unknown): AppKeySettingFormValues {
+function validateKeySettingsValues(
+  value: unknown,
+  allowLegacyWithoutRelayPublicIp = false,
+): AppKeySettingFormValues {
   if (!isRecord(value)) {
     throw new Error("Transfer file does not contain a Key Settings object.");
   }
 
   const keys = Object.keys(value);
   const allowedKeys = new Set<string>(APP_KEY_SETTING_NAMES);
-  if (
-    keys.length !== APP_KEY_SETTING_NAMES.length ||
-    keys.some((key) => !allowedKeys.has(key))
-  ) {
-    throw new Error("Transfer file must contain exactly the four supported Key Settings.");
+  const legacyNames = APP_KEY_SETTING_NAMES.filter((name) => name !== "RELAY_PUBLIC_IP");
+  const currentShape = keys.length === APP_KEY_SETTING_NAMES.length &&
+    keys.every((key) => allowedKeys.has(key));
+  const legacyShape = allowLegacyWithoutRelayPublicIp &&
+    keys.length === legacyNames.length &&
+    keys.every((key) => legacyNames.includes(key as typeof legacyNames[number]));
+  if (!currentShape && !legacyShape) {
+    throw new Error("Transfer file must contain exactly all supported Key Settings.");
   }
 
-  const normalized = {} as AppKeySettingFormValues;
+  const normalized: AppKeySettingFormValues = { ...EMPTY_APP_KEY_SETTINGS };
   for (const name of APP_KEY_SETTING_NAMES) {
     const settingValue = value[name];
+    if (name === "RELAY_PUBLIC_IP" && settingValue === undefined && legacyShape) continue;
     if (typeof settingValue !== "string" || settingValue.trim() === "" || settingValue.length > 4096) {
       throw new Error(`Transfer file contains an invalid value for ${name}.`);
     }
@@ -160,7 +169,8 @@ export async function decryptKeySettingsTransfer(
   if (
     !isRecord(candidate) ||
     candidate.format !== KEY_SETTINGS_TRANSFER_FORMAT ||
-    candidate.version !== KEY_SETTINGS_TRANSFER_VERSION ||
+    (candidate.version !== KEY_SETTINGS_TRANSFER_VERSION &&
+      candidate.version !== LEGACY_KEY_SETTINGS_TRANSFER_VERSION) ||
     candidate.cipher !== TRANSFER_CIPHER ||
     candidate.kdf !== TRANSFER_KDF ||
     candidate.iterations !== PBKDF2_ITERATIONS ||
@@ -189,7 +199,10 @@ export async function decryptKeySettingsTransfer(
       toArrayBuffer(ciphertext),
     );
     const values = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(plaintext));
-    return validateKeySettingsValues(values);
+    return validateKeySettingsValues(
+      values,
+      candidate.version === LEGACY_KEY_SETTINGS_TRANSFER_VERSION,
+    );
   } catch {
     throw new Error("Could not decrypt this transfer. Check the file and passphrase.");
   }

@@ -1,4 +1,5 @@
 import type { Express } from "express";
+import { isIP } from "node:net";
 import type { IStorage } from "../storage";
 import { sendEmail } from "../services/email";
 import { rescheduleScripMasterSync } from "../scrip-sync-scheduler";
@@ -120,6 +121,12 @@ export function registerAdminRoutes(app: Express, storage: IStorage) {
         res.status(400).json({ error: "Relay URL must be a valid HTTP or HTTPS URL without embedded credentials" });
         return;
       }
+    }
+
+    const relayPublicIp = updates.RELAY_PUBLIC_IP?.trim();
+    if (relayPublicIp && isIP(relayPublicIp) !== 4) {
+      res.status(400).json({ error: "Relay Public IP must be a valid IPv4 address" });
+      return;
     }
 
     try {

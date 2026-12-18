@@ -1313,3 +1313,25 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 2. Run `pnpm --filter @workspace/api-server run build` and `pnpm run test:regression-gates`; both passed. The API server restarted and served on port 8080.
 3. API-wide typecheck still reports existing unrelated legacy diagnostics; it reported none in the changed history helper, storage method, or added route.
 4. The signed-in Broker API viewer was not visually verified because no disposable SuperAdmin browser session was available; the preview showed Sign In. No live IP check or order was run, and no schema migration was needed.
+
+### [MILESTONE] Compare Kotak's observed IP with the relay egress — verified 2026-12-18
+
+**Task:** #415 — Verify Kotak Sees Relay IP
+
+**What changed:** Added an encrypted `Relay Public IP` Key Setting, IPv4 validation, and an exact comparison against Kotak's observed IP. New checks and the short history now show `OK` only for a match, with separate mismatch, missing/invalid setting, and failed-check states. The expected IP is not stored in diagnostic history or hardcoded in source.
+
+**Key files:**
+- `artifacts/api-server/src/key-settings.ts` and `artifacts/api-server/src/routes/admin-routes.ts` — added the new database-only setting and validated IPv4 values on save.
+- `artifacts/mentors-world/src/lib/key-settings.ts` and `artifacts/mentors-world/src/pages/settings.tsx` — added the masked Relay Public IP field and restart-required save notice.
+- `artifacts/api-server/src/kotak-ip-history.ts` and `artifacts/api-server/src/routes/broker-routes.ts` — compare observed IPs and persist only the comparison status with each history row.
+- `artifacts/mentors-world/src/pages/broker-api.tsx` — display comparison states in the latest result, history viewer, and CSV export.
+- `artifacts/mentors-world/src/lib/key-settings-transfer.ts` — upgraded encrypted settings exports while preserving import support for older files.
+- `artifacts/api-server/tests/key-settings.test.ts`, `artifacts/api-server/tests/kotak-ip-history.test.ts`, and `artifacts/mentors-world/tests/key-settings-transfer.test.ts` — cover validation, matching/mismatch states, history, redaction, and transfer compatibility.
+
+**How it works:** The expected IPv4 is encrypted in the existing `key_settings` table and loaded at API startup. Each successful `What's My IP` response is compared exactly with that saved value; the API returns a match status but never the configured address. Existing `broker_test_logs.message` stores the outcome under the current retention policy, so no schema migration is needed. A match describes that diagnostic request only; it does not prove which IP Kotak saw for a previous order or session.
+
+**Diagnostic — if this breaks, check:**
+1. Save the relay's public egress IP in Key Settings separately for each environment and restart its API Server; settings are not hardcoded or seeded.
+2. Run `pnpm --filter @workspace/api-server exec tsx --test tests/key-settings.test.ts tests/kotak-ip-history.test.ts`; all 16 tests passed.
+3. Run `pnpm --filter @workspace/mentors-world run test:ui-layout` and `pnpm run test:regression-gates`; both completed successfully. The frontend typecheck, API and frontend production builds, and focused UI tests passed.
+4. API-wide typecheck still reports existing errors in unrelated legacy handlers. The signed-in page was not visually verified because no disposable SuperAdmin browser session was available; interactive browser checks were skipped. No live Kotak IP check, order, or Production setting change was performed.
