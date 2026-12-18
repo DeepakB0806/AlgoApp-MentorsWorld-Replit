@@ -232,6 +232,26 @@ test("Broker API shows HSI-parity SFeed diagnostics without exposing feed creden
   assert.doesNotMatch(source, /<VersionedGatewayStatusCard gateway="hsm" \/>/);
 });
 
+test("Broker API shows saved credential states and reveals saved values on demand", async () => {
+  const source = await readSource("pages/broker-api.tsx");
+  const routes = await readFile(join(here, "../../../artifacts/api-server/src/routes/broker-routes.ts"), "utf8");
+  const security = await readFile(join(here, "../../../artifacts/api-server/src/routes/broker-config-security.ts"), "utf8");
+
+  assert.match(source, /function CredentialSaveBadge/);
+  assert.match(source, /required credentials saved/);
+  assert.match(source, /Saved badges show what is stored/);
+  assert.match(source, /button-toggle-credential-/);
+  assert.match(source, /visible \? "text" : "password"/);
+  assert.match(source, /<EyeOff className="h-4 w-4" \/>/);
+  assert.match(source, /Entered · not saved/);
+  assert.match(source, /cache: "no-store"/);
+  assert.match(routes, /\/api\/broker-configs\/:id\/credentials\/:field/);
+  assert.match(routes, /if \(!requireSuperAdmin\(req, res\)\) return;/);
+  assert.match(routes, /Cache-Control.*no-store, no-cache, private/);
+  assert.match(security, /isRevealableBrokerCredentialField/);
+  assert.match(security, /"consumerId"/);
+});
+
 test("WebSocket Test Harness uses SFeed status and keeps HSM credentials out of the demo", async () => {
   const source = await readSource("pages/broker-api.tsx");
   const harnessStart = source.indexOf("function KotakTestHarnessCard()");

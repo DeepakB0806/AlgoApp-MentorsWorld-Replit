@@ -3,6 +3,7 @@ import test from "node:test";
 import type { Request, Response, NextFunction } from "express";
 import type { BrokerConfig, InsertBrokerConfig } from "@workspace/db";
 import {
+  isRevealableBrokerCredentialField,
   preserveConfiguredCredentials,
   requireBrokerReadAccess,
   requireBrokerWriteAccess,
@@ -91,6 +92,14 @@ test("empty secret fields are omitted so profile edits preserve stored credentia
     name: "Kotak Neo Production",
     environment: "prod",
   });
+});
+
+test("saved credential reveal allowlist excludes session and internal fields", () => {
+  assert.equal(isRevealableBrokerCredentialField("consumerKey"), true);
+  assert.equal(isRevealableBrokerCredentialField("consumerId"), true);
+  assert.equal(isRevealableBrokerCredentialField("accessToken"), false);
+  assert.equal(isRevealableBrokerCredentialField("clientId"), false);
+  assert.equal(isRevealableBrokerCredentialField("notAField"), false);
 });
 
 test("broker reads reject anonymous requests but permit authenticated customer status reads", () => {

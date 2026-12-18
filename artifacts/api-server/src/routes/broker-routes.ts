@@ -33,11 +33,13 @@ import {
   type BinanceSession
 } from "../binance-api";
 import {
+  isRevealableBrokerCredentialField,
   preserveConfiguredCredentials,
   requireBrokerReadAccess,
   requireBrokerWriteAccess,
   toPublicBrokerConfig,
 } from "./broker-config-security";
+import { requireSuperAdmin } from "./helpers";
 import {
   archiveLegacyV2,
   getLegacyV2ArchivePreflight,
@@ -169,6 +171,36 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
       res.json(toPublicBrokerConfig(config));
     } catch (error) {
       res.status(500).json({ error: "Failed to fetch broker config" });
+    }
+  });
+
+  app.get("/api/broker-configs/:id/credentials/:field", async (req, res): Promise<void> => {
+    if (!requireSuperAdmin(req, res)) return;
+    res.setHeader("Cache-Control", "no-store, no-cache, private, max-age=0");
+    res.setHeader("Pragma", "no-cache");
+    res.setHeader("Expires", "0");
+
+    const brokerConfigId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+    const field = Array.isArray(req.params.field) ? req.params.field[0] : req.params.field;
+    if (!isRevealableBrokerCredentialField(field)) {
+      res.status(400).json({ error: "Unsupported broker credential field" });
+      return;
+    }
+
+    try {
+      const config = await storage.getBrokerConfig(brokerConfigId);
+      if (!config) {
+        res.status(404).json({ error: "Broker config not found" });
+        return;
+      }
+      const value = config[field];
+      if (typeof value !== "string" || value.length === 0) {
+        res.status(404).json({ error: "Broker credential is not saved" });
+        return;
+      }
+      res.json({ field, value });
+    } catch {
+      res.status(500).json({ error: "Failed to reveal broker credential" });
     }
   });
 

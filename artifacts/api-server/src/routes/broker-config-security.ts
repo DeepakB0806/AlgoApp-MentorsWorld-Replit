@@ -18,6 +18,21 @@ const SECRET_FIELDS = [
   "lastTotpUsed",
 ] as const;
 
+export const REVEALABLE_BROKER_CREDENTIAL_FIELDS = [
+  "consumerKey",
+  "consumerSecret",
+  "mobileNumber",
+  "ucc",
+  "consumerId",
+  "mpin",
+] as const;
+
+export type RevealableBrokerCredentialField = (typeof REVEALABLE_BROKER_CREDENTIAL_FIELDS)[number];
+
+export function isRevealableBrokerCredentialField(field: string): field is RevealableBrokerCredentialField {
+  return (REVEALABLE_BROKER_CREDENTIAL_FIELDS as readonly string[]).includes(field);
+}
+
 export function requireBrokerReadAccess(req: Request, res: Response, next: NextFunction): void {
   if (!getUserFromRequest(req)) {
     res.status(401).json({ error: "Authentication required" });

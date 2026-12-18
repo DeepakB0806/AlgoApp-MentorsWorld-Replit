@@ -7,7 +7,7 @@ import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
-import { Home, Save, CheckCircle, XCircle, RefreshCw, AlertTriangle, LogIn, Key, Clock, Activity, Database, ChevronDown, ChevronRight, BookOpen, Send, Search, BarChart3, ShieldCheck, ArrowRightLeft, FileText, DollarSign, Briefcase, TrendingUp, Loader2, Timer, ExternalLink, Trash2, Info, ArrowDown, Plus, Pencil, Check, X, AlertOctagon, Download, Wifi, WifiOff, Radio } from "lucide-react";
+import { Home, Save, CheckCircle, XCircle, RefreshCw, AlertTriangle, LogIn, Key, Clock, Activity, Database, ChevronDown, ChevronRight, BookOpen, Send, Search, BarChart3, ShieldCheck, ArrowRightLeft, FileText, DollarSign, Briefcase, TrendingUp, Loader2, Timer, ExternalLink, Trash2, Info, ArrowDown, Plus, Pencil, Check, X, AlertOctagon, Download, Wifi, WifiOff, Radio, Eye, EyeOff } from "lucide-react";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipTrigger, TooltipContent } from "@/components/ui/tooltip";
 import { Link } from "wouter";
@@ -48,6 +48,7 @@ const BROKER_CREDENTIAL_FIELDS = [
   "consumerId",
   "mpin",
 ] as const;
+type BrokerCredentialField = (typeof BROKER_CREDENTIAL_FIELDS)[number];
 
 function brokerConfigUpdatePayload(data: Partial<InsertBrokerConfig>): Partial<InsertBrokerConfig> {
   const payload = { ...data };
@@ -58,6 +59,80 @@ function brokerConfigUpdatePayload(data: Partial<InsertBrokerConfig>): Partial<I
     }
   }
   return payload;
+}
+
+function CredentialInputControl({
+  label,
+  value,
+  visible,
+  loading,
+  revealDisabled,
+  placeholder,
+  inputTestId,
+  buttonTestId,
+  onChange,
+  onToggle,
+}: {
+  label: string;
+  value: string;
+  visible: boolean;
+  loading: boolean;
+  revealDisabled: boolean;
+  placeholder: string;
+  inputTestId: string;
+  buttonTestId: string;
+  onChange: (value: string) => void;
+  onToggle: () => void;
+}) {
+  return (
+    <div className="flex items-center gap-2">
+      <Input
+        type={visible ? "text" : "password"}
+        autoComplete="off"
+        aria-label={label}
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        placeholder={placeholder}
+        className="min-w-0 flex-1"
+        data-testid={inputTestId}
+      />
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon"
+        className="shrink-0"
+        aria-label={visible ? `Hide ${label}` : `Reveal ${label}`}
+        aria-pressed={visible}
+        title={visible ? `Hide ${label}` : revealDisabled ? "Only a SuperAdmin can reveal saved credentials" : `Reveal ${label}`}
+        disabled={loading || revealDisabled}
+        onClick={onToggle}
+        data-testid={buttonTestId}
+      >
+        {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : visible ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+      </Button>
+    </div>
+  );
+}
+
+function CredentialSaveBadge({
+  field,
+  idSuffix,
+  state,
+}: {
+  field: BrokerCredentialField;
+  idSuffix: string;
+  state: { label: string; saved: boolean };
+}) {
+  return (
+    <span
+      className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] ${
+        state.saved ? "bg-emerald-500/10 text-emerald-400" : "bg-muted text-muted-foreground"
+      }`}
+      data-testid={`status-credential-${field}-${idSuffix}`}
+    >
+      {state.label}
+    </span>
+  );
 }
 
 interface ProbeResult {
@@ -3515,6 +3590,9 @@ function BrokerConfigCard({ config, onDeleted, legacyV2Unavailable = false }: { 
   const [isSessionLogSheetOpen, setIsSessionLogSheetOpen] = useState(false);
   const [sessionExpandedView, setSessionExpandedView] = useState(false);
   const [showCredentials, setShowCredentials] = useState(!config);
+  const [visibleCredentialFields, setVisibleCredentialFields] = useState<Partial<Record<BrokerCredentialField, boolean>>>({});
+  const [revealedCredentialValues, setRevealedCredentialValues] = useState<Partial<Record<BrokerCredentialField, string>>>({});
+  const [revealingCredential, setRevealingCredential] = useState<BrokerCredentialField | null>(null);
   const [isEditingName, setIsEditingName] = useState(false);
   const brokerName = config?.brokerName || "kotak_neo";
   const isBinance = brokerName === "binance";
@@ -3607,6 +3685,36 @@ function BrokerConfigCard({ config, onDeleted, legacyV2Unavailable = false }: { 
   }, [config]);
 
   useEffect(() => {
+    setVisibleCredentialFields({});
+    setRevealedCredentialValues({});
+    setRevealingCredential(null);
+    setFormData((current) => ({
+      ...current,
+      consumerKey: "",
+      consumerSecret: "",
+      mobileNumber: "",
+      ucc: "",
+      consumerId: "",
+      mpin: "",
+    }));
+  }, [config?.id, (user as any)?.id, isSuperAdmin]);
+
+  const clearCredentialInputState = () => {
+    setVisibleCredentialFields({});
+    setRevealedCredentialValues({});
+    setRevealingCredential(null);
+    setFormData((current) => ({
+      ...current,
+      consumerKey: "",
+      consumerSecret: "",
+      mobileNumber: "",
+      ucc: "",
+      consumerId: "",
+      mpin: "",
+    }));
+  };
+
+  useEffect(() => {
     if (isEditingName && nameInputRef.current) {
       nameInputRef.current.focus();
       nameInputRef.current.select();
@@ -3618,6 +3726,7 @@ function BrokerConfigCard({ config, onDeleted, legacyV2Unavailable = false }: { 
       return apiRequest("POST", "/api/broker-configs", data);
     },
     onSuccess: () => {
+      clearCredentialInputState();
       queryClient.invalidateQueries({ queryKey: ["/api/broker-configs"] });
       toast({ title: "Credentials saved successfully" });
     },
@@ -3631,6 +3740,7 @@ function BrokerConfigCard({ config, onDeleted, legacyV2Unavailable = false }: { 
       return apiRequest("PATCH", `/api/broker-configs/${id}`, data);
     },
     onSuccess: () => {
+      clearCredentialInputState();
       queryClient.invalidateQueries({ queryKey: ["/api/broker-configs"] });
       toast({ title: "Credentials updated successfully" });
     },
@@ -3837,9 +3947,87 @@ function BrokerConfigCard({ config, onDeleted, legacyV2Unavailable = false }: { 
       isConfiguredOrEntered("mobileNumber", config?.hasMobileNumber) &&
       isConfiguredOrEntered("ucc", config?.hasUcc) &&
       isConfiguredOrEntered("mpin", config?.hasMpin);
+  const savedRequiredCredentialFlags = isBinance
+    ? [config?.hasConsumerKey, config?.hasConsumerSecret]
+    : [config?.hasConsumerKey, config?.hasMobileNumber, config?.hasUcc, config?.hasMpin];
+  const savedRequiredCredentialCount = savedRequiredCredentialFlags.filter(Boolean).length;
+  const savedRequiredCredentialTotal = savedRequiredCredentialFlags.length;
   const canLogin = isBinance ? isFormValid : (isFormValid && totp.length === 6);
   const isSaving = createMutation.isPending || updateMutation.isPending;
   const displayName = config?.name || formData.name || defaultName;
+
+  const getCredentialSaveState = (field: BrokerCredentialField, hasSavedValue?: boolean) => {
+    const value = String(formData[field] ?? "");
+    if (!value.trim()) {
+      return hasSavedValue
+        ? { label: "Saved", saved: true }
+        : { label: "Not saved", saved: false };
+    }
+    if (hasSavedValue && revealedCredentialValues[field] === value) {
+      return { label: "Saved", saved: true };
+    }
+    return hasSavedValue
+      ? { label: "Replacement not saved", saved: false }
+      : { label: "Entered · not saved", saved: false };
+  };
+
+  const toggleCredentialSection = () => {
+    const closing = showCredentials;
+    setShowCredentials(!showCredentials);
+    if (!closing) return;
+
+    setVisibleCredentialFields({});
+    setRevealedCredentialValues({});
+    setFormData((current) => {
+      const next = { ...current };
+      for (const field of BROKER_CREDENTIAL_FIELDS) {
+        const revealedValue = revealedCredentialValues[field];
+        if (revealedValue !== undefined && next[field] === revealedValue) {
+          next[field] = "";
+        }
+      }
+      return next;
+    });
+  };
+
+  const toggleCredentialVisibility = async (field: BrokerCredentialField, hasSavedValue?: boolean) => {
+    if (visibleCredentialFields[field]) {
+      setVisibleCredentialFields((current) => ({ ...current, [field]: false }));
+      return;
+    }
+
+    const currentValue = String(formData[field] ?? "");
+    if (config && hasSavedValue && !currentValue.trim()) {
+      if (!isSuperAdmin) return;
+      setRevealingCredential(field);
+      try {
+        const response = await fetch(`/api/broker-configs/${config.id}/credentials/${field}`, {
+          method: "GET",
+          credentials: "include",
+          cache: "no-store",
+          headers: { Accept: "application/json" },
+        });
+        if (!response.ok) throw new Error(`Could not reveal ${field}.`);
+        const result = await response.json() as { field?: string; value?: unknown };
+        if (result.field !== field || typeof result.value !== "string") {
+          throw new Error(`The saved ${field} value could not be loaded.`);
+        }
+        setFormData((current) => ({ ...current, [field]: result.value as string }));
+        setRevealedCredentialValues((current) => ({ ...current, [field]: result.value as string }));
+      } catch (error) {
+        toast({
+          title: "Could not reveal saved credential",
+          description: error instanceof Error ? error.message : "Try again.",
+          variant: "destructive",
+        });
+        return;
+      } finally {
+        setRevealingCredential(null);
+      }
+    }
+
+    setVisibleCredentialFields((current) => ({ ...current, [field]: true }));
+  };
 
   return (
     <>
@@ -4291,29 +4479,46 @@ function BrokerConfigCard({ config, onDeleted, legacyV2Unavailable = false }: { 
             </div>
 
             {config && (
-              <button
-                type="button"
-                className="flex items-center gap-2 text-sm text-muted-foreground hover-elevate rounded-md px-2 py-1.5 -mx-2 w-fit"
-                onClick={() => setShowCredentials(!showCredentials)}
-                data-testid={`button-toggle-credentials-${config.id}`}
-              >
-                {showCredentials ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
-                {showCredentials ? "Hide Credentials" : "Show / Edit Credentials"}
-              </button>
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  className="flex items-center gap-2 text-sm text-muted-foreground hover-elevate rounded-md px-2 py-1.5 -mx-2 w-fit"
+                  onClick={toggleCredentialSection}
+                  disabled={!!revealingCredential}
+                  data-testid={`button-toggle-credentials-${config.id}`}
+                >
+                  {showCredentials ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+                  {showCredentials ? "Hide Credentials" : "Show / Edit Credentials"}
+                </button>
+                <span
+                  className={`rounded-full px-2 py-0.5 text-xs ${
+                    savedRequiredCredentialCount === savedRequiredCredentialTotal
+                      ? "bg-emerald-500/10 text-emerald-400"
+                      : "bg-amber-500/10 text-amber-400"
+                  }`}
+                  data-testid={`status-required-credentials-${config.id}`}
+                >
+                  {savedRequiredCredentialCount} of {savedRequiredCredentialTotal} required credentials saved
+                </span>
+              </div>
             )}
 
             {(!config || showCredentials) && (
               <div className="grid grid-cols-1 md:grid-cols-[1fr_auto] gap-3">
                 <div className="space-y-3">
-                  {config && (
+                  <p className="text-xs text-muted-foreground">
+                    Saved badges show what is stored. Use the eye to reveal or hide values; revealing saved credentials is SuperAdmin-only. Blank fields keep their saved values.
+                  </p>
+                  {!config && (
                     <p className="text-xs text-muted-foreground">
-                      Saved credentials are hidden. Leave a field blank to keep its saved value, or enter a replacement.
+                      New credentials are not saved until you select Save Credentials. Entered values are hidden by default.
                     </p>
                   )}
                   {isBinance ? (
                     <>
                       <div>
-                        <div className="flex items-center gap-1 mb-1">
+                        <div className="flex items-center justify-between gap-2 mb-1">
+                          <div className="flex items-center gap-1">
                           <Label className="mb-0">API Key</Label>
                           <Tooltip>
                             <TooltipTrigger asChild>
@@ -4325,16 +4530,29 @@ function BrokerConfigCard({ config, onDeleted, legacyV2Unavailable = false }: { 
                                 : "Get your API key from Binance > Account > API Management"}
                             </TooltipContent>
                           </Tooltip>
+                          </div>
+                          <CredentialSaveBadge
+                            field="consumerKey"
+                            idSuffix={config?.id || "new"}
+                            state={getCredentialSaveState("consumerKey", config?.hasConsumerKey)}
+                          />
                         </div>
-                        <Input
+                        <CredentialInputControl
+                          label="API Key"
                           value={formData.consumerKey || ""}
-                          onChange={(e) => setFormData({ ...formData, consumerKey: e.target.value })}
-                          placeholder={config?.hasConsumerKey ? "Saved — leave blank to keep" : formData.environment === "uat" ? "Testnet API Key" : "Binance API Key"}
-                          data-testid={`input-api-key-${config?.id || "new"}`}
+                          visible={!!visibleCredentialFields.consumerKey}
+                          loading={revealingCredential === "consumerKey"}
+                          revealDisabled={!!(config?.hasConsumerKey && !isSuperAdmin && !formData.consumerKey?.trim())}
+                          placeholder={config?.hasConsumerKey ? (isSuperAdmin ? "Saved — click eye to reveal, or leave blank to keep" : "Saved — leave blank to keep") : formData.environment === "uat" ? "Testnet API Key" : "Binance API Key"}
+                          inputTestId={`input-api-key-${config?.id || "new"}`}
+                          buttonTestId={`button-toggle-credential-consumerKey-${config?.id || "new"}`}
+                          onChange={(value) => setFormData({ ...formData, consumerKey: value })}
+                          onToggle={() => void toggleCredentialVisibility("consumerKey", config?.hasConsumerKey)}
                         />
                       </div>
                       <div>
-                        <div className="flex items-center gap-1 mb-1">
+                        <div className="flex items-center justify-between gap-2 mb-1">
+                          <div className="flex items-center gap-1">
                           <Label className="mb-0">Secret Key</Label>
                           <Tooltip>
                             <TooltipTrigger asChild>
@@ -4344,30 +4562,55 @@ function BrokerConfigCard({ config, onDeleted, legacyV2Unavailable = false }: { 
                               Your secret key is only shown once when created. Keep it safe and never share it.
                             </TooltipContent>
                           </Tooltip>
+                          </div>
+                          <CredentialSaveBadge
+                            field="consumerSecret"
+                            idSuffix={config?.id || "new"}
+                            state={getCredentialSaveState("consumerSecret", config?.hasConsumerSecret)}
+                          />
                         </div>
-                        <Input
-                          type="password"
+                        <CredentialInputControl
+                          label="Secret Key"
                           value={formData.consumerSecret || ""}
-                          onChange={(e) => setFormData({ ...formData, consumerSecret: e.target.value })}
-                          placeholder={config?.hasConsumerSecret ? "Saved — leave blank to keep" : "Secret Key"}
-                          data-testid={`input-secret-key-${config?.id || "new"}`}
+                          visible={!!visibleCredentialFields.consumerSecret}
+                          loading={revealingCredential === "consumerSecret"}
+                          revealDisabled={!!(config?.hasConsumerSecret && !isSuperAdmin && !formData.consumerSecret?.trim())}
+                          placeholder={config?.hasConsumerSecret ? (isSuperAdmin ? "Saved — click eye to reveal, or leave blank to keep" : "Saved — leave blank to keep") : "Secret Key"}
+                          inputTestId={`input-secret-key-${config?.id || "new"}`}
+                          buttonTestId={`button-toggle-credential-consumerSecret-${config?.id || "new"}`}
+                          onChange={(value) => setFormData({ ...formData, consumerSecret: value })}
+                          onToggle={() => void toggleCredentialVisibility("consumerSecret", config?.hasConsumerSecret)}
                         />
                       </div>
                     </>
                   ) : (
                     <>
                       <div>
-                        <Label>Consumer Key (API Token)</Label>
-                        <Input
+                        <div className="flex items-center justify-between gap-2 mb-1">
+                          <Label className="mb-0">Consumer Key (API Token)</Label>
+                          <CredentialSaveBadge
+                            field="consumerKey"
+                            idSuffix={config?.id || "new"}
+                            state={getCredentialSaveState("consumerKey", config?.hasConsumerKey)}
+                          />
+                        </div>
+                        <CredentialInputControl
+                          label="Consumer Key"
                           value={formData.consumerKey || ""}
-                          onChange={(e) => setFormData({ ...formData, consumerKey: e.target.value })}
-                          placeholder={config?.hasConsumerKey ? "Saved — leave blank to keep" : "From Neo Dashboard > Invest > Trade API"}
-                          data-testid={`input-consumer-key-${config?.id || "new"}`}
+                          visible={!!visibleCredentialFields.consumerKey}
+                          loading={revealingCredential === "consumerKey"}
+                          revealDisabled={!!(config?.hasConsumerKey && !isSuperAdmin && !formData.consumerKey?.trim())}
+                          placeholder={config?.hasConsumerKey ? (isSuperAdmin ? "Saved — click eye to reveal, or leave blank to keep" : "Saved — leave blank to keep") : "From Neo Dashboard > Invest > Trade API"}
+                          inputTestId={`input-consumer-key-${config?.id || "new"}`}
+                          buttonTestId={`button-toggle-credential-consumerKey-${config?.id || "new"}`}
+                          onChange={(value) => setFormData({ ...formData, consumerKey: value })}
+                          onToggle={() => void toggleCredentialVisibility("consumerKey", config?.hasConsumerKey)}
                         />
                       </div>
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                         <div>
-                          <div className="flex items-center gap-1 mb-1">
+                          <div className="flex items-center justify-between gap-2 mb-1">
+                            <div className="flex items-center gap-1">
                             <Label className="mb-0">Mobile #</Label>
                             <Tooltip>
                               <TooltipTrigger asChild>
@@ -4377,16 +4620,29 @@ function BrokerConfigCard({ config, onDeleted, legacyV2Unavailable = false }: { 
                                 Add mobile number with country code. Eg. +91
                               </TooltipContent>
                             </Tooltip>
+                            </div>
+                            <CredentialSaveBadge
+                              field="mobileNumber"
+                              idSuffix={config?.id || "new"}
+                              state={getCredentialSaveState("mobileNumber", config?.hasMobileNumber)}
+                            />
                           </div>
-                          <Input
+                          <CredentialInputControl
+                            label="mobile number"
                             value={formData.mobileNumber || ""}
-                            onChange={(e) => setFormData({ ...formData, mobileNumber: e.target.value })}
-                            placeholder={config?.hasMobileNumber ? "Saved — leave blank to keep" : "+919876543210"}
-                            data-testid={`input-mobile-number-${config?.id || "new"}`}
+                            visible={!!visibleCredentialFields.mobileNumber}
+                            loading={revealingCredential === "mobileNumber"}
+                            revealDisabled={!!(config?.hasMobileNumber && !isSuperAdmin && !formData.mobileNumber?.trim())}
+                            placeholder={config?.hasMobileNumber ? (isSuperAdmin ? "Saved — click eye to reveal" : "Saved — leave blank to keep") : "+919876543210"}
+                            inputTestId={`input-mobile-number-${config?.id || "new"}`}
+                            buttonTestId={`button-toggle-credential-mobileNumber-${config?.id || "new"}`}
+                            onChange={(value) => setFormData({ ...formData, mobileNumber: value })}
+                            onToggle={() => void toggleCredentialVisibility("mobileNumber", config?.hasMobileNumber)}
                           />
                         </div>
                         <div>
-                          <div className="flex items-center gap-1 mb-1">
+                          <div className="flex items-center justify-between gap-2 mb-1">
+                            <div className="flex items-center gap-1">
                             <Label className="mb-0">UCC</Label>
                             <Tooltip>
                               <TooltipTrigger asChild>
@@ -4396,16 +4652,29 @@ function BrokerConfigCard({ config, onDeleted, legacyV2Unavailable = false }: { 
                                 Unique Client Code — Your trading account identifier provided by the broker
                               </TooltipContent>
                             </Tooltip>
+                            </div>
+                            <CredentialSaveBadge
+                              field="ucc"
+                              idSuffix={config?.id || "new"}
+                              state={getCredentialSaveState("ucc", config?.hasUcc)}
+                            />
                           </div>
-                          <Input
+                          <CredentialInputControl
+                            label="UCC"
                             value={formData.ucc || ""}
-                            onChange={(e) => setFormData({ ...formData, ucc: e.target.value })}
-                            placeholder={config?.hasUcc ? "Saved — leave blank to keep" : "Client code"}
-                            data-testid={`input-ucc-${config?.id || "new"}`}
+                            visible={!!visibleCredentialFields.ucc}
+                            loading={revealingCredential === "ucc"}
+                            revealDisabled={!!(config?.hasUcc && !isSuperAdmin && !formData.ucc?.trim())}
+                            placeholder={config?.hasUcc ? (isSuperAdmin ? "Saved — click eye to reveal" : "Saved — leave blank to keep") : "Client code"}
+                            inputTestId={`input-ucc-${config?.id || "new"}`}
+                            buttonTestId={`button-toggle-credential-ucc-${config?.id || "new"}`}
+                            onChange={(value) => setFormData({ ...formData, ucc: value })}
+                            onToggle={() => void toggleCredentialVisibility("ucc", config?.hasUcc)}
                           />
                         </div>
                         <div>
-                          <div className="flex items-center gap-1 mb-1">
+                          <div className="flex items-center justify-between gap-2 mb-1">
+                            <div className="flex items-center gap-1">
                             <Label className="mb-0">MPIN</Label>
                             <Tooltip>
                               <TooltipTrigger asChild>
@@ -4415,19 +4684,33 @@ function BrokerConfigCard({ config, onDeleted, legacyV2Unavailable = false }: { 
                                 The Mobile PIN you use to log in to the mobile app of the broker
                               </TooltipContent>
                             </Tooltip>
+                            </div>
+                            <CredentialSaveBadge
+                              field="mpin"
+                              idSuffix={config?.id || "new"}
+                              state={getCredentialSaveState("mpin", config?.hasMpin)}
+                            />
                           </div>
-                          <Input
-                            type="password"
-                            maxLength={6}
+                          <CredentialInputControl
+                            label="MPIN"
                             value={formData.mpin || ""}
-                            onChange={(e) => setFormData({ ...formData, mpin: e.target.value })}
-                            placeholder={config?.hasMpin ? "Saved — leave blank to keep" : "6-digit"}
-                            data-testid={`input-mpin-${config?.id || "new"}`}
+                            visible={!!visibleCredentialFields.mpin}
+                            loading={revealingCredential === "mpin"}
+                            revealDisabled={!!(config?.hasMpin && !isSuperAdmin && !formData.mpin?.trim())}
+                            placeholder={config?.hasMpin ? (isSuperAdmin ? "Saved — click eye to reveal" : "Saved — leave blank to keep") : "6-digit"}
+                            inputTestId={`input-mpin-${config?.id || "new"}`}
+                            buttonTestId={`button-toggle-credential-mpin-${config?.id || "new"}`}
+                            onChange={(value) => {
+                              const sanitized = value.replace(/\D/g, "").slice(0, 6);
+                              setFormData({ ...formData, mpin: sanitized });
+                            }}
+                            onToggle={() => void toggleCredentialVisibility("mpin", config?.hasMpin)}
                           />
                         </div>
                       </div>
                       <div className="max-w-md">
-                        <div className="flex items-center gap-1 mb-1">
+                        <div className="flex items-center justify-between gap-2 mb-1">
+                          <div className="flex items-center gap-1">
                           <Label className="mb-0">Consumer ID</Label>
                           <Tooltip>
                             <TooltipTrigger asChild>
@@ -4437,14 +4720,24 @@ function BrokerConfigCard({ config, onDeleted, legacyV2Unavailable = false }: { 
                               Optional identifier associated with this UCC. Stored with the broker profile for reference; Kotak’s Current v3 login and order API do not document it as an input.
                             </TooltipContent>
                           </Tooltip>
+                          </div>
+                          <CredentialSaveBadge
+                            field="consumerId"
+                            idSuffix={config?.id || "new"}
+                            state={getCredentialSaveState("consumerId", config?.hasConsumerId)}
+                          />
                         </div>
-                        <Input
-                          type="password"
-                          autoComplete="off"
+                        <CredentialInputControl
+                          label="Consumer ID"
                           value={formData.consumerId || ""}
-                          onChange={(e) => setFormData({ ...formData, consumerId: e.target.value })}
-                          placeholder={config?.hasConsumerId ? "Saved — leave blank to keep" : "Optional"}
-                          data-testid={`input-consumer-id-${config?.id || "new"}`}
+                          visible={!!visibleCredentialFields.consumerId}
+                          loading={revealingCredential === "consumerId"}
+                          revealDisabled={!!(config?.hasConsumerId && !isSuperAdmin && !formData.consumerId?.trim())}
+                          placeholder={config?.hasConsumerId ? (isSuperAdmin ? "Saved — click eye to reveal, or leave blank to keep" : "Saved — leave blank to keep") : "Optional"}
+                          inputTestId={`input-consumer-id-${config?.id || "new"}`}
+                          buttonTestId={`button-toggle-credential-consumerId-${config?.id || "new"}`}
+                          onChange={(value) => setFormData({ ...formData, consumerId: value })}
+                          onToggle={() => void toggleCredentialVisibility("consumerId", config?.hasConsumerId)}
                         />
                       </div>
                     </>
