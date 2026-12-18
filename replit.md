@@ -1231,3 +1231,23 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 3. Confirm live prices expire after 10 seconds and the freshness strip labels last successful REST fetch age. For Investments, daily P&L requires both `prevDayLtp` and a current/snapshot price; Positions realized/total P&L remains unavailable unless a documented source is added.
 4. Frontend typecheck, frontend build, Dashboard metrics tests, and configured regression gates passed. API build and focused Dashboard tests passed; API-wide typecheck still reports existing unrelated legacy diagnostics. Authenticated browser checks were skipped because no test session state was available, so the signed-in UI was not visually verified.
 5. No Production migration, Production database query/write, broker order, or publish was performed. Restarting the Development API reconnected its preconfigured Kotak Production broker profile and ran existing Scrip Master sync, read-only capital refresh, and startup margin calculation; margin/capital estimates may have been refreshed in Development.
+
+### [MILESTONE] Add a safe signed-in Development UI viewer — verified 2026-12-18
+
+**Task:** #402 — View Signed-In Development Pages
+
+**What changed:** Added a command-line Agent UI Viewer that captures approved signed-in Development pages without adding an app route or changing authentication. The viewer uses a local browser session file, allows only approved Development hosts and read-only pages, blocks write requests, and stores private temporary screenshots under the ignored `.local` directory.
+
+**Key files:**
+- `artifacts/mentors-world/tests/agent-ui-viewer.mjs` — added host/route/session-state checks, cookie scoping, read-only request interception, screenshot capture, and private cleanup.
+- `artifacts/mentors-world/tests/agent-ui-viewer.test.mjs` — covered allowed and rejected hosts/routes, missing/expired state, valid screenshot capture, cleanup, and write blocking with a disposable local fixture.
+- `artifacts/mentors-world/package.json` — added the viewer and test commands to the UI browser test workflow.
+- `replit.md` — recorded this milestone and the test-session limitation.
+
+**How it works:** Run `pnpm --filter @workspace/mentors-world run agent:ui-viewer -- --path /dashboard --viewport desktop` with `LAYOUT_TEST_BASE_URL` and `LAYOUT_TEST_STORAGE_STATE` set locally. Screenshots go to `.local/agent-ui-viewer`; read the printed relative path and remove captures with `pnpm --filter @workspace/mentors-world run agent:ui-viewer -- --cleanup`. The Development session file must be outside tracked files or Git-ignored; its contents are never printed. No database fields, tables, or migrations were added. Follow-ups #403 and #404 were proposed for screenshot retention and a sanitized fixture-only Dashboard preview.
+
+**Diagnostic — if this breaks, check:**
+1. Use a loopback HTTP host or an HTTPS `*.replit.dev` host; Production hosts, Key Settings, Broker API credential pages, query strings, and unapproved routes are rejected.
+2. The session file must be valid Playwright-style JSON with cookies matching the Development host. Missing, expired, or mismatched cookies must fail without producing a screenshot.
+3. Run `pnpm --filter @workspace/mentors-world run test:agent-ui-viewer`; the disposable browser tests must confirm valid capture, auth failure, cleanup, and blocked writes.
+4. Frontend typecheck, UI layout checks, and configured regression gates passed. No local signed-in session-state file was configured, so the actual Development account Dashboard was not captured; existing authenticated browser checks were skipped. No Production app/database access or broker orders were performed.

@@ -11,7 +11,9 @@
     "test:layout": "node --test tests/layout-regressions.test.mjs && pnpm run test:key-settings-transfer && pnpm run test:dashboard-metrics",
     "test:key-settings-transfer": "tsx --test tests/key-settings-transfer.test.ts",
     "test:dashboard-metrics": "tsx --test tests/dashboard-metrics.test.ts",
-    "test:layout:browser": "node --test tests/layout-browser-smoke.test.mjs",
+    "test:agent-ui-viewer": "node --test tests/agent-ui-viewer.test.mjs",
+    "test:layout:browser": "pnpm run test:agent-ui-viewer && node --test tests/layout-browser-smoke.test.mjs",
+    "agent:ui-viewer": "node tests/agent-ui-viewer.mjs",
     "test:auth:browser": "node --test tests/auth-logout-browser.test.mjs",
     "test:ui-layout": "pnpm run test:layout && pnpm run test:layout:browser && pnpm run test:auth:browser"
   },
