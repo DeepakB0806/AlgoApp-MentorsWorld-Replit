@@ -61,6 +61,8 @@
     "clsx": "catalog:",
     "cmdk": "^1.1.1",
     "date-fns": "^3.6.0",
+    "drizzle-orm": "catalog:",
+    "drizzle-zod": "^0.8.3",
     "embla-carousel-react": "^8.6.0",
     "framer-motion": "catalog:",
     "input-otp": "^1.4.2",
@@ -81,8 +83,9 @@
     "vaul": "^1.1.2",
     "vite": "catalog:",
     "wouter": "^3.3.5",
-    "zod": "catalog:",
-    "drizzle-orm": "catalog:",
-    "drizzle-zod": "^0.8.3"
+    "zod": "catalog:"
+  },
+  "dependencies": {
+    "html2canvas": "^1.4.1"
   }
 }

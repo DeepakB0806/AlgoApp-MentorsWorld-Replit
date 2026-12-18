@@ -8,7 +8,7 @@ import { Badge } from "@/components/ui/badge";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { TrendingUp, TrendingDown, RefreshCw, Home, Wifi, WifiOff, Search, BarChart3, Activity, Play, Pause, Square, Power, Rocket, Clock, ChevronDown, ChevronUp, Radio } from "lucide-react";
+import { TrendingUp, TrendingDown, RefreshCw, Home, Wifi, WifiOff, Search, BarChart3, Activity, Play, Pause, Square, Power, Rocket, Clock, ChevronDown, ChevronUp, Radio, Camera } from "lucide-react";
 import { Link } from "wouter";
 import { queryClient } from "@/lib/queryClient";
 import { useAuth } from "@/hooks/use-auth";
@@ -19,6 +19,14 @@ import { Target } from "lucide-react";
 import { PageFooter } from "@/components/page-footer";
 import { AuthenticatedPageShell } from "@/components/authenticated-page-shell";
 import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
   aggregateDashboardMetric,
   calculatePositionMetrics,
   getFreshLivePrices,
@@ -27,6 +35,9 @@ import {
   splitPositionsBySegment,
   type TimestampedLivePrice,
 } from "@/lib/dashboard-metrics";
+import { toast } from "sonner";
+
+const AGENT_CAPTURE_MAX_BYTES = 4 * 1024 * 1024;
 
 interface BrokerSessionStatus {
   isAuthenticated: boolean;
@@ -62,6 +73,77 @@ export default function Dashboard() {
   const [searchHoldings, setSearchHoldings] = useState("");
   const { user } = useAuth();
   const [selectedBrokerConfigId, setSelectedBrokerConfigId] = useState("");
+  const captureRootRef = useRef<HTMLDivElement>(null);
+  const [captureDialogOpen, setCaptureDialogOpen] = useState(false);
+  const [capturePreviewUrl, setCapturePreviewUrl] = useState<string | null>(null);
+  const [captureImage, setCaptureImage] = useState<Blob | null>(null);
+  const [isPreparingCapture, setIsPreparingCapture] = useState(false);
+  const [isUploadingCapture, setIsUploadingCapture] = useState(false);
+  const canShareCapture = import.meta.env.DEV && user?.role === "super_admin";
+
+  useEffect(() => {
+    if (!capturePreviewUrl) return;
+    return () => URL.revokeObjectURL(capturePreviewUrl);
+  }, [capturePreviewUrl]);
+
+  const closeCaptureDialog = () => {
+    setCaptureDialogOpen(false);
+    setCaptureImage(null);
+    setCapturePreviewUrl(null);
+  };
+
+  const handlePrepareCapture = async () => {
+    const captureRoot = captureRootRef.current;
+    if (!captureRoot || !canShareCapture) return;
+    setIsPreparingCapture(true);
+    try {
+      const { default: html2canvas } = await import("html2canvas");
+      if (document.fonts?.ready) await document.fonts.ready;
+      const backgroundColor = getComputedStyle(captureRoot).backgroundColor;
+      const canvas = await html2canvas(captureRoot, {
+        backgroundColor: backgroundColor === "rgba(0, 0, 0, 0)" ? "#ffffff" : backgroundColor,
+        allowTaint: false,
+        useCORS: false,
+        logging: false,
+        scale: 1,
+      });
+      const image = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/png"));
+      if (!image) throw new Error("The Dashboard preview could not be created.");
+      if (image.size > AGENT_CAPTURE_MAX_BYTES) {
+        throw new Error("This Dashboard view is too large to share. Close expanded sections and try again.");
+      }
+      setCaptureImage(image);
+      setCapturePreviewUrl(URL.createObjectURL(image));
+      setCaptureDialogOpen(true);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "The Dashboard preview could not be created.");
+    } finally {
+      setIsPreparingCapture(false);
+    }
+  };
+
+  const handleShareCapture = async () => {
+    if (!captureImage || !canShareCapture || isUploadingCapture) return;
+    setIsUploadingCapture(true);
+    try {
+      const response = await fetch("/api/agent-ui-viewer/captures", {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "image/png" },
+        body: captureImage,
+      });
+      const result = await response.json().catch(() => ({})) as { captureId?: string; error?: string };
+      if (!response.ok || !result.captureId) {
+        throw new Error(result.error || "The Dashboard screenshot could not be shared.");
+      }
+      closeCaptureDialog();
+      toast.success(`Dashboard capture ${result.captureId} is ready. Tell the Agent to inspect it.`);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "The Dashboard screenshot could not be shared.");
+    } finally {
+      setIsUploadingCapture(false);
+    }
+  };
 
   useEffect(() => {
     setSelectedBrokerConfigId("");
@@ -350,6 +432,7 @@ export default function Dashboard() {
 
   return (
     <AuthenticatedPageShell>
+      <div ref={captureRootRef} data-agent-capture-root>
       <header className="border-b border-border bg-card/50 backdrop-blur-sm sticky top-0 z-50">
         <div className="container mx-auto px-4 py-3">
           <div className="flex justify-between items-center gap-4 flex-wrap">
@@ -401,6 +484,18 @@ export default function Dashboard() {
                     ))}
                   </SelectContent>
                 </Select>
+              )}
+              {canShareCapture && (
+                <Button
+                  onClick={handlePrepareCapture}
+                  variant="outline"
+                  size="sm"
+                  disabled={isPreparingCapture || isUploadingCapture}
+                  data-testid="button-share-dashboard-capture"
+                >
+                  <Camera className={`w-4 h-4 mr-2 ${isPreparingCapture ? "animate-pulse" : ""}`} />
+                  {isPreparingCapture ? "Preparing…" : "Share with Agent"}
+                </Button>
               )}
               <Button
                 onClick={handleRefresh}
@@ -962,6 +1057,41 @@ export default function Dashboard() {
         </Tabs>
       </div>
       <PageFooter />
+      </div>
+      {canShareCapture && (
+        <Dialog
+          open={captureDialogOpen}
+          onOpenChange={(open) => {
+            if (!open && !isUploadingCapture) closeCaptureDialog();
+          }}
+        >
+          <DialogContent className="max-h-[90vh] max-w-5xl overflow-y-auto">
+            <DialogHeader>
+              <DialogTitle>Review Dashboard capture</DialogTitle>
+              <DialogDescription>
+                This image contains the current Development Dashboard view. It is shared only after you confirm.
+              </DialogDescription>
+            </DialogHeader>
+            {capturePreviewUrl && (
+              <div className="max-h-[60vh] overflow-auto rounded-md border bg-muted/20 p-2">
+                <img
+                  src={capturePreviewUrl}
+                  alt="Preview of the current Development Dashboard"
+                  className="mx-auto h-auto max-w-full"
+                />
+              </div>
+            )}
+            <DialogFooter>
+              <Button variant="outline" onClick={closeCaptureDialog} disabled={isUploadingCapture}>
+                Cancel
+              </Button>
+              <Button onClick={handleShareCapture} disabled={!captureImage || isUploadingCapture}>
+                {isUploadingCapture ? "Sharing…" : "Confirm and share"}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
+      )}
     </AuthenticatedPageShell>
   );
 }

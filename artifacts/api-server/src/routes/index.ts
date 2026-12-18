@@ -10,6 +10,7 @@ import { registerAdminRoutes } from "./admin-routes";
 import { registerSseRoutes } from "./sse-routes";
 import { registerMarketCalendarRoutes } from "./market-calendar-routes";
 import { registerIndexMarginRoutes } from "./index-margin-routes";
+import { registerAgentUiViewerRoutes } from "./agent-ui-viewer-routes";
 import healthRouter from "./health";
 import { requireApplicationApiAccess } from "./api-auth";
 
@@ -28,6 +29,7 @@ export async function registerRoutes(
   registerUniversalFieldRoutes(app, storage);
   registerMarketCalendarRoutes(app, storage);
   registerIndexMarginRoutes(app, storage);
+  registerAgentUiViewerRoutes(app);
 
   return httpServer;
 }
