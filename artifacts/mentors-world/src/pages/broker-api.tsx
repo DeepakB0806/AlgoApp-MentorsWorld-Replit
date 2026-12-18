@@ -217,6 +217,7 @@ function ipComparisonClass(status: KotakIpComparisonStatus | null | undefined): 
 
 function KotakTestHarnessCard({ brokerConfigs }: { brokerConfigs: BrokerConfigView[] }) {
   const { toast } = useToast();
+  const [isHarnessExpanded, setIsHarnessExpanded] = useState(true);
   const [selectedIpProfileId, setSelectedIpProfileId] = useState("");
   const [ipDiagnosticResult, setIpDiagnosticResult] = useState<KotakIpDiagnosticResult | null>(null);
   const [isIpHistoryOpen, setIsIpHistoryOpen] = useState(false);
@@ -386,12 +387,31 @@ function KotakTestHarnessCard({ brokerConfigs }: { brokerConfigs: BrokerConfigVi
     <Card className="mt-6">
       <CardHeader>
         <div className="flex items-center justify-between gap-2 flex-wrap">
-          <div>
-            <CardTitle className="flex items-center gap-2">
-              <Radio className="w-4 h-4 text-primary" />
-              WebSocket Test Harness
-            </CardTitle>
-            <CardDescription>SFeed reads the live native feed; HSI runs as a separate one-shot diagnostic.</CardDescription>
+          <div className="flex min-w-0 flex-1 items-center justify-between gap-2">
+            <div className="min-w-0">
+              <CardTitle className="flex items-center gap-2">
+                <Radio className="w-4 h-4 text-primary" />
+                WebSocket Test Harness
+              </CardTitle>
+              <CardDescription>SFeed reads the live native feed; HSI runs as a separate one-shot diagnostic.</CardDescription>
+            </div>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              onClick={() => setIsHarnessExpanded((expanded) => !expanded)}
+              aria-label={`${isHarnessExpanded ? "Collapse" : "Expand"} WebSocket Test Harness`}
+              aria-expanded={isHarnessExpanded}
+              aria-controls="websocket-test-harness-content"
+              data-testid="button-toggle-websocket-test-harness"
+              className="shrink-0"
+            >
+              {isHarnessExpanded ? (
+                <ChevronDown className="h-4 w-4 text-muted-foreground" />
+              ) : (
+                <ChevronRight className="h-4 w-4 text-muted-foreground" />
+              )}
+            </Button>
           </div>
           <div className="flex gap-2 flex-wrap">
             <Button
@@ -420,7 +440,7 @@ function KotakTestHarnessCard({ brokerConfigs }: { brokerConfigs: BrokerConfigVi
           </div>
         </div>
       </CardHeader>
-      <CardContent>
+      <CardContent id="websocket-test-harness-content" hidden={!isHarnessExpanded}>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div className="rounded-md border bg-muted/30 px-3 py-2 text-sm space-y-2" data-testid="probe-result-sfeed">
             <div className="flex items-center justify-between">

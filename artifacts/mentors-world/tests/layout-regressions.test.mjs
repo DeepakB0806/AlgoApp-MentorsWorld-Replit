@@ -324,6 +324,10 @@ test("WebSocket Test Harness uses SFeed status and keeps HSM credentials out of 
 
   assert.match(harness, /probe-result-sfeed/);
   assert.match(harness, /probe-result-hsi/);
+  assert.match(harness, /const \[isHarnessExpanded, setIsHarnessExpanded\] = useState\(true\)/);
+  assert.match(harness, /button-toggle-websocket-test-harness/);
+  assert.match(harness, /aria-expanded=\{isHarnessExpanded\}/);
+  assert.match(harness, /hidden=\{!isHarnessExpanded\}/);
   assert.match(harness, /target: "hsi"/);
   assert.match(harness, /Uses the existing server connection; no extra socket is opened/);
   assert.doesNotMatch(harness, /hsm/i);
