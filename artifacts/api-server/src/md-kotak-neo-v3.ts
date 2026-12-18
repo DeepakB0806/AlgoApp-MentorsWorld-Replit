@@ -1,6 +1,6 @@
 import EL from "./kotak-api-adapter";
 import type { BrokerConfig } from "@workspace/db";
-import { broadcast } from "./sse-hub";
+import { broadcastToBrokerConfig, broadcastToUnscopedClients } from "./sse-hub";
 
 // ⚠️ SPECIAL INSTRUCTION: NO AI OR DEVELOPER IS PERMITTED TO UNLOCK, MODIFY, OR TAMPER WITH ANY 🔒 LOCKED BLOCK WITHOUT EXPLICIT, PRIOR AUTHORIZATION FROM THE USER.
 // ⚠️ CODING RULE: Any task that requires modifying a 🔒 LOCKED BLOCK MUST (a) explicitly name the locked block in the task description, and (b) obtain the user's written permission before the block is opened. No exceptions.
@@ -19,9 +19,14 @@ interface PriceEntry {
 
 const priceCache = new Map<string, PriceEntry>();
 
-export function updatePrice(symbol: string, ltp: number): void {
+export function updatePrice(symbol: string, ltp: number, brokerConfigId?: string): void {
   priceCache.set(symbol, { ltp, updatedAt: Date.now() });
-  broadcast("price", { symbol, ltp });
+  if (brokerConfigId) {
+    broadcastToBrokerConfig("price", { symbol, ltp }, brokerConfigId);
+  } else {
+    // Older unscoped feeds are visible only to legacy unscoped SSE consumers.
+    broadcastToUnscopedClients("price", { symbol, ltp });
+  }
 }
 
 export function injectPrice(symbol: string, ltp: number): void {

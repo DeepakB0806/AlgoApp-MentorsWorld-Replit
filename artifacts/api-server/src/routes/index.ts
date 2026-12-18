@@ -19,7 +19,7 @@ export async function registerRoutes(
 ): Promise<Server> {
   app.use("/api", healthRouter);
   app.use("/api", requireApplicationApiAccess);
-  registerSseRoutes(app);
+  registerSseRoutes(app, storage);
   registerAdminRoutes(app, storage);
   registerStrategyRoutes(app, storage);
   registerWebhookRoutes(app, storage);

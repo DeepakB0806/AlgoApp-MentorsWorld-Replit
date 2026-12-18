@@ -4,10 +4,11 @@ import zlib from "zlib";
 import { z } from "zod/v4";
 import type { Express } from "express";
 import type { IStorage } from "../storage";
-import { insertBrokerConfigSchema, webhookStatusLogs, brokerTestLogs, brokerSessionLogs } from "@workspace/db";
+import { insertBrokerConfigSchema, webhookStatusLogs, brokerTestLogs, brokerSessionLogs, type BrokerConfig } from "@workspace/db";
 import { tradingCache } from "../cache";
 import { db } from "../db";
-import { desc, eq, sql, or } from "drizzle-orm";
+import { and, desc, eq, isNull, sql, or } from "drizzle-orm";
+import { users } from "../models/auth";
 import EL, {
   getKotakApiProfileInfo,
   isKotakApiVersion,
@@ -39,7 +40,17 @@ import {
   requireBrokerWriteAccess,
   toPublicBrokerConfig,
 } from "./broker-config-security";
-import { requireSuperAdmin } from "./helpers";
+import { getUserFromRequest, requireSuperAdmin } from "./helpers";
+import {
+  getDashboardProfiles,
+  resolveDashboardProfile,
+  sendDashboardAccessError,
+} from "./dashboard-access";
+import {
+  normalizeKotakHolding,
+  normalizeKotakOrder,
+  normalizeKotakPosition,
+} from "../kotak-dashboard-normalization";
 import {
   archiveLegacyV2,
   getLegacyV2ArchivePreflight,
@@ -62,12 +73,117 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
     if (req.method === "GET") return requireBrokerReadAccess(req, res, next);
     return requireBrokerWriteAccess(req, res, next);
   });
+  app.use("/api/broker-configs/:id", async (req, res, next) => {
+    if (req.method !== "GET") {
+      next();
+      return;
+    }
+    const user = getUserFromRequest(req);
+    if (!user) {
+      res.status(401).json({ error: "Authentication required" });
+      return;
+    }
+    if (user.role !== "customer") {
+      next();
+      return;
+    }
+    const configId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+    const config = await storage.getBrokerConfigIncludingArchived(configId);
+    if (!config || config.ownerUserId !== user.id) {
+      res.status(404).json({ error: "Broker profile not found" });
+      return;
+    }
+    next();
+  });
+
+  app.get("/api/dashboard/broker-profiles", async (req, res): Promise<void> => {
+    const access = await getDashboardProfiles(req, storage);
+    if (access.status !== "ok") {
+      res.status(access.status === "unauthenticated" ? 401 : 403).json({
+        error: access.status === "unauthenticated" ? "Authentication required" : "Dashboard access is not allowed",
+      });
+      return;
+    }
+    res.setHeader("Cache-Control", "private, no-store");
+    res.json(access.profiles.map(({ id, name, brokerName, environment, isConnected }) => ({
+      id,
+      name,
+      brokerName,
+      environment,
+      isConnected,
+    })));
+  });
+
+  app.get("/api/dashboard/owner-options", async (req, res): Promise<void> => {
+    const admin = requireSuperAdmin(req, res);
+    if (!admin) return;
+    const customers = await db.select({
+      id: users.id,
+      email: users.email,
+      firstName: users.firstName,
+      lastName: users.lastName,
+      isActive: users.isActive,
+      archivedAt: users.archivedAt,
+    }).from(users)
+      .where(eq(users.role, "customer"));
+    res.setHeader("Cache-Control", "private, no-store");
+    res.json(customers.sort((left, right) =>
+      String(left.email || "").localeCompare(String(right.email || "")),
+    ));
+  });
+
+  app.patch("/api/broker-configs/:id/dashboard-owner", async (req, res): Promise<void> => {
+    const admin = requireSuperAdmin(req, res);
+    if (!admin) return;
+
+    const configId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
+    const ownerUserId = req.body?.ownerUserId;
+    if (ownerUserId !== null && (typeof ownerUserId !== "string" || ownerUserId.trim() === "")) {
+      res.status(400).json({ error: "ownerUserId must be a customer id or null" });
+      return;
+    }
+
+    const config = await storage.getBrokerConfigIncludingArchived(configId);
+    if (!config) {
+      res.status(404).json({ error: "Broker profile not found" });
+      return;
+    }
+
+    if (typeof ownerUserId === "string") {
+      const [customer] = await db.select({ id: users.id }).from(users).where(and(
+        eq(users.id, ownerUserId),
+        eq(users.role, "customer"),
+        eq(users.isActive, true),
+        isNull(users.archivedAt),
+      ));
+      if (!customer) {
+        res.status(400).json({ error: "Select an active customer account" });
+        return;
+      }
+    }
+
+    const updated = await storage.updateBrokerConfig(configId, {
+      ownerUserId: ownerUserId === null ? null : ownerUserId,
+    });
+    if (!updated) {
+      res.status(404).json({ error: "Broker profile not found" });
+      return;
+    }
+    tradingCache.invalidateBrokerConfig(configId);
+    res.json(toPublicBrokerConfig(updated));
+  });
+
   app.get("/api/kotak-native-feed/status", requireBrokerReadAccess);
   app.post("/api/kotak-native-feed/:brokerConfigId/reconnect", requireBrokerWriteAccess);
   app.get("/api/binance/proxy-status", requireBrokerReadAccess);
 
-  app.get("/api/kotak-native-feed/status", async (_req, res): Promise<void> => {
-    const configs = (await storage.getBrokerConfigs()).filter((config) => config.brokerName === "kotak_neo");
+  app.get("/api/kotak-native-feed/status", async (req, res): Promise<void> => {
+    const access = await getDashboardProfiles(req, storage);
+    if (access.status !== "ok") {
+      res.status(access.status === "unauthenticated" ? 401 : 403).json({ error: "Dashboard access is not allowed" });
+      return;
+    }
+    const configs = access.profiles.filter((config) => config.brokerName === "kotak_neo");
     res.json(getNativeFeedStatus(configs));
   });
 
@@ -104,7 +220,14 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
 
   app.get("/api/broker-configs", async (req, res) => {
     try {
-      const configs = await storage.getBrokerConfigs(req.query.includeArchived === "true");
+      const user = getUserFromRequest(req);
+      if (!user) {
+        res.status(401).json({ error: "Authentication required" });
+        return;
+      }
+      const configs = user.role === "customer"
+        ? await storage.getBrokerConfigsByOwnerUserId(user.id)
+        : await storage.getBrokerConfigs(req.query.includeArchived === "true");
       res.json(configs.map(toPublicBrokerConfig));
     } catch (error) {
       res.status(500).json({ error: "Failed to fetch broker configs" });
@@ -220,7 +343,7 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
       ) {
         return res.status(409).json({ error: "Legacy v2 is archived. Restore it before creating a Legacy v2 broker profile." });
       }
-      const config = await storage.createBrokerConfig(parsed.data);
+      const config = await storage.createBrokerConfig({ ...parsed.data, ownerUserId: null });
       res.status(201).json(toPublicBrokerConfig(config));
     } catch (error) {
       res.status(500).json({ error: "Failed to create broker config" });
@@ -252,6 +375,8 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
       }
 
       const safeUpdates = preserveConfiguredCredentials(parsed.data);
+      // Ownership changes use the dedicated SuperAdmin-only assignment endpoint.
+      delete safeUpdates.ownerUserId;
       const versionChanged =
         existing.brokerName === "kotak_neo" &&
         safeUpdates.apiVersion !== undefined &&
@@ -1084,186 +1209,149 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
     }
   });
 
-  app.get("/api/positions", async (req, res) => {
+  app.get("/api/positions", async (req, res): Promise<void> => {
     try {
-      const kotakConfig = await findConnectedKotak(storage);
-      
-      if (kotakConfig) {
-        const result = await EL.getPositions(kotakConfig);
-        if (result.success && result.data) {
-          const normalized = (result.data as any[]).map((p: any) => {
-            const buyQty  = Number(p.flBuyQty  || p.buyQuantity  || p.buyQty  || 0);
-            const sellQty = Number(p.flSellQty || p.sellQuantity || p.sellQty || 0);
-            const buyAmt  = Number(p.buyAmt  || p.buyAmount  || 0);
-            const sellAmt = Number(p.sellAmt || p.sellAmount || 0);
-
-            const quantity = Number(p.qty || p.quantity || 0);
-            const buyAvg  = buyQty  > 0 ? buyAmt  / buyQty  : Number(p.upldPrc || p.uploadPrice || p.buy_avg  || 0);
-            const sellAvg = sellQty > 0 ? sellAmt / sellQty : Number(p.sell_avg || 0);
-
-            const kotakLtp  = Number(p.ltp || p.lastTradedPrice || 0);
-            const kotakPnl  = Number(p.pnl || p.mtmPnl || p.mtm || 0);
-            const kotakRpnl = Number(p.rpnl || p.realisedPnl || p.realised_pnl || 0);
-            const unrealisedPnl = p.urmtom !== undefined
-              ? Number(p.urmtom)
-              : (p.unrealisedPnl !== undefined ? Number(p.unrealisedPnl) : undefined);
-
-            // Always derive P&L from actual fill amounts (sell_avg - buy_avg basis),
-            // not Kotak's session-scoped MTM pnl which resets intraday and can be misleading.
-            const amountsKnown  = buyAmt > 0 && sellAmt > 0;
-            const computedRpnl  = amountsKnown ? sellAmt - buyAmt : kotakRpnl;
-            const realisedPnl   = computedRpnl;
-            const totalPnl      = realisedPnl + (unrealisedPnl ?? 0);
-            // For closed positions (qty=0) where Kotak returns ltp=0, show the last execution price.
-            const ltp = kotakLtp !== 0 ? kotakLtp : (quantity === 0 ? (sellAvg || buyAvg) : 0);
-
-            return {
-              trading_symbol: p.trdSym || p.tradingSymbol || p.trading_symbol || p.symbol || "",
-              exchange: p.exSeg || p.exchange || "",
-              product_type: p.prod || p.productType || p.product_type || "NRML",
-              quantity,
-              buy_avg: buyAvg,
-              sell_avg: sellAvg,
-              ltp,
-              option_type: p.optTp || p.optionType || p.option_type || null,
-              strike_price: p.stkPrc || p.strikePrice || p.strike_price || null,
-              expiry: p.expDt || p.expiryDisplay || p.expiry || p.exp || null,
-              pnl: totalPnl,
-              realised_pnl: realisedPnl,
-              unrealised_pnl: unrealisedPnl,
-              instrument_type: p.type || p.instType || "",
-              token: p.tok || p.tknNo || "",
-              timestamp: p.hsUpTm || p.updatedAt || p.lastUpdatedTime || "",
-            };
-          });
-          return res.json(normalized);
-        }
+      const profile = await selectedDashboardProfile(req, res, storage);
+      if (profile === undefined) return;
+      if (!profile) {
+        res.json([]);
+        return;
       }
-      
-      const positions = await storage.getPositions();
-      res.json(positions);
-    } catch (error) {
+      if (!isConnectedKotakProfile(profile)) {
+        res.status(503).json({ error: "This broker profile has no connected live positions source" });
+        return;
+      }
+      const result = await EL.getPositions(profile);
+      if (!result.success || !Array.isArray(result.data)) {
+        res.status(502).json({ error: "Kotak positions could not be refreshed" });
+        return;
+      }
+      res.setHeader("Cache-Control", "private, no-store");
+      res.json((result.data as Record<string, unknown>[]).map(normalizeKotakPosition));
+    } catch {
       res.status(500).json({ error: "Failed to fetch positions" });
     }
   });
 
-  app.get("/api/orders", async (req, res) => {
+  app.get("/api/orders", async (req, res): Promise<void> => {
     try {
-      const kotakConfig = await findConnectedKotak(storage);
-      
-      if (kotakConfig) {
-        const result = await EL.getOrderBook(kotakConfig);
-        if (result.success && result.data) {
-          const normalized = (result.data as any[]).map((o: any) => ({
-            order_id: o.orderNo || o.order_id || o.nOrdNo || o.ordNo || "",
-            trading_symbol: o.tradingSymbol || o.trading_symbol || o.trdSym || o.ts || "",
-            exchange: o.exchange || o.exSeg || o.es || "",
-            transaction_type: o.transactionType || o.transaction_type || o.tt || "",
-            order_type: o.priceType || o.order_type || o.pt || o.orderType || "",
-            quantity: Number(o.quantity || o.qt || 0),
-            price: Number(o.avgPrc || o.prc || o.price || o.pr || 0),
-            status: (o.status || o.stat || o.ordSt || "").toUpperCase(),
-            timestamp: o.ordDtTm || o.ordEntTm || o.hsUpTm || o.exCfmTm || o.timestamp || o.plDate || o.time || o.ordTm || "",
-            rejection_reason: o.rejRsn || o.rejReason || o.rej_reason || o.rjBy || o.reason || "",
-            product: o.prd || o.prod || o.productType || o.product || "",
-          }));
-          return res.json(normalized);
-        }
+      const profile = await selectedDashboardProfile(req, res, storage);
+      if (profile === undefined) return;
+      if (!profile) {
+        res.json([]);
+        return;
       }
-      
-      const orders = await storage.getOrders();
-      res.json(orders);
-    } catch (error) {
+      if (!isConnectedKotakProfile(profile)) {
+        res.status(503).json({ error: "This broker profile has no connected live orders source" });
+        return;
+      }
+      const result = await EL.getOrderBook(profile);
+      if (!result.success || !Array.isArray(result.data)) {
+        res.status(502).json({ error: "Kotak orders could not be refreshed" });
+        return;
+      }
+      res.setHeader("Cache-Control", "private, no-store");
+      res.json((result.data as Record<string, unknown>[]).map(normalizeKotakOrder));
+    } catch {
       res.status(500).json({ error: "Failed to fetch orders" });
     }
   });
 
-  app.get("/api/holdings", async (req, res) => {
+  app.get("/api/holdings", async (req, res): Promise<void> => {
     try {
-      const kotakConfig = await findConnectedKotak(storage);
-      
-      if (kotakConfig) {
-        const result = await EL.getHoldings(kotakConfig);
-        
-        if (result.sessionExpired) {
-          console.log("Session expired, clearing tokens for broker:", kotakConfig.id);
-          await storage.updateBrokerConfig(kotakConfig.id, {
-            accessToken: null,
-            sessionId: null,
-            baseUrl: null,
-            isConnected: false,
-          });
-        }
-        
-        if (result.success && result.data && Array.isArray(result.data) && result.data.length > 0) {
-          const normalized = (result.data as any[]).map((h: any) => ({
-            trading_symbol: h.symbol || h.displaySymbol || h.trading_symbol || h.tradingSymbol || "",
-            quantity: Number(h.quantity || 0),
-            average_price: Number(h.averagePrice || h.average_price || 0),
-            current_price: Number(h.ltp || h.closingPrice || h.current_price || 0),
-            current_value: Number(h.marketValue || h.mktValue || h.current_value || 0),
-            invested_value: Number(h.investedValue || h.holdingCost || h.invested_value || 0),
-            pnl: Number(h.unrealisedPnl || h.pnl || 0),
-            pnl_percent: Number(h.pnlPercent || h.pnl_percent || 0),
-            today_pnl: Number(h.todayPnl || h.today_pnl || 0),
-            today_pnl_percent: Number(h.todayPnlPercent || h.today_pnl_percent || 0),
-            prev_close: Number(h.prevDayLtp || h.prev_close || 0),
-          }));
-          return res.json(normalized);
-        }
+      const profile = await selectedDashboardProfile(req, res, storage);
+      if (profile === undefined) return;
+      if (!profile) {
+        res.json([]);
+        return;
       }
-      
-      const holdings = await storage.getHoldings();
-      res.json(holdings);
-    } catch (error) {
+      if (!isConnectedKotakProfile(profile)) {
+        res.status(503).json({ error: "This broker profile has no connected live holdings source" });
+        return;
+      }
+      const result = await EL.getHoldings(profile);
+      if (result.sessionExpired) {
+        await storage.updateBrokerConfig(profile.id, {
+          accessToken: null,
+          sessionId: null,
+          baseUrl: null,
+          isConnected: false,
+        });
+      }
+      if (!result.success || !Array.isArray(result.data)) {
+        res.status(result.sessionExpired ? 401 : 502).json({
+          error: result.sessionExpired ? "Kotak session expired; reconnect this broker profile" : "Kotak holdings could not be refreshed",
+        });
+        return;
+      }
+      res.setHeader("Cache-Control", "private, no-store");
+      res.json((result.data as Record<string, unknown>[]).map(normalizeKotakHolding));
+    } catch {
       res.status(500).json({ error: "Failed to fetch holdings" });
     }
   });
 
-  app.get("/api/portfolio-summary", async (req, res) => {
+  app.get("/api/portfolio-summary", async (req, res): Promise<void> => {
     try {
-      const kotakConfig = await findConnectedKotak(storage);
-      
-      if (kotakConfig) {
-        const [limitsResult, holdingsResult, positionsResult] = await Promise.all([
-          EL.getLimits(kotakConfig),
-          EL.getHoldings(kotakConfig),
-          EL.getPositions(kotakConfig),
-        ]);
-        
-        let totalValue = 0;
-        let dayPnL = 0;
-        let totalPnL = 0;
-        let availableMargin = 0;
-        
-        if (holdingsResult.success && holdingsResult.data) {
-          (holdingsResult.data as any[]).forEach((h: any) => {
-            totalValue += Number(h.mktValue || h.marketValue || 0);
-            totalPnL += Number(h.unrealisedGainLoss || h.unrealizedPnl || 0);
-          });
-        }
-        
-        if (positionsResult.success && positionsResult.data) {
-          (positionsResult.data as any[]).forEach((p: any) => {
-            dayPnL += Number(p.mtm || p.markToMarket || 0);
-          });
-        }
-        
-        if (limitsResult.success && limitsResult.data) {
-          const limits = limitsResult.data as Record<string, unknown>;
-          availableMargin = Number(limits.marginAvailable || limits.cash || limits.Net || 0);
-          if (totalValue === 0) {
-            totalValue = availableMargin;
-          }
-        }
-        
-        return res.json({ totalValue, dayPnL, totalPnL, availableMargin });
+      const profile = await selectedDashboardProfile(req, res, storage);
+      if (profile === undefined) return;
+      if (!profile) {
+        res.json({ totalValue: null, dayPnL: null, totalPnL: null, availableMargin: null });
+        return;
       }
-      
-      const summary = await storage.getPortfolioSummary();
-      res.json(summary);
-    } catch (error) {
+      if (!isConnectedKotakProfile(profile)) {
+        res.status(503).json({ error: "This broker profile has no connected live portfolio source" });
+        return;
+      }
+      const [limitsResult, holdingsResult] = await Promise.all([
+        EL.getLimits(profile),
+        EL.getHoldings(profile),
+      ]);
+      if (!limitsResult.success || !holdingsResult.success) {
+        res.status(502).json({ error: "Kotak portfolio summary could not be refreshed" });
+        return;
+      }
+      const holdingRows = Array.isArray(holdingsResult.data) ? holdingsResult.data as Record<string, unknown>[] : [];
+      const normalizedHoldings = holdingRows.map(normalizeKotakHolding);
+      const completeSum = (values: Array<number | null>): number | null =>
+        values.length > 0 && values.every((value): value is number => value !== null)
+          ? values.reduce((sum, value) => sum + value, 0)
+          : null;
+      const totalValue = completeSum(normalizedHoldings.map((holding) => holding.current_value));
+      const totalPnL = completeSum(normalizedHoldings.map((holding) => holding.pnl));
+      const dayPnL = completeSum(normalizedHoldings.map((holding) => holding.today_pnl));
+      const limits = limitsResult.data as Record<string, unknown> | null;
+      const availableMargin = limits
+        ? firstFiniteNumber(limits.marginAvailable, limits.cash, limits.Net)
+        : undefined;
+      res.setHeader("Cache-Control", "private, no-store");
+      res.json({ totalValue, dayPnL, totalPnL, availableMargin: availableMargin ?? null });
+    } catch {
       res.status(500).json({ error: "Failed to fetch portfolio summary" });
+    }
+  });
+
+  app.get("/api/dashboard/live-trades", async (req, res): Promise<void> => {
+    try {
+      const profile = await selectedDashboardProfile(req, res, storage);
+      if (profile === undefined) return;
+      if (!profile) {
+        res.json({ plans: [], tradesByPlanId: {} });
+        return;
+      }
+      const plans = (await storage.getStrategyPlansByBrokerConfigId(profile.id))
+        .filter((plan) => plan.brokerConfigId === profile.id);
+      const tradeEntries = await Promise.all(plans.map(async (plan) => [
+        plan.id,
+        await storage.getStrategyTradesByPlan(plan.id),
+      ] as const));
+      res.setHeader("Cache-Control", "private, no-store");
+      res.json({
+        plans,
+        tradesByPlanId: Object.fromEntries(tradeEntries),
+      });
+    } catch {
+      res.status(500).json({ error: "Failed to fetch profile trades" });
     }
   });
 
@@ -1322,21 +1410,25 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
     }
   });
 
-  app.get("/api/broker-session-status", async (req, res) => {
+  app.get("/api/broker-session-status", async (req, res): Promise<void> => {
     try {
-      const configs = await storage.getBrokerConfigs();
-      const connectedBrokers = configs
-        .filter(c => c.isConnected)
-        .map(c => ({ id: c.id, broker: c.brokerName, name: c.name, environment: c.environment }));
-
-      const kotakConfig = await findConnectedKotak(storage);
+      const profile = await selectedDashboardProfile(req, res, storage);
+      if (profile === undefined) return;
+      if (!profile) {
+        res.json({ isAuthenticated: false, broker: null, connectedBrokers: [] });
+        return;
+      }
+      const connected = isConnectedKotakProfile(profile);
+      res.setHeader("Cache-Control", "private, no-store");
       res.json({
-        isAuthenticated: !!kotakConfig || connectedBrokers.length > 0,
-        broker: kotakConfig ? "kotak_neo" : (connectedBrokers.length > 0 ? connectedBrokers[0].broker : null),
-        connectedBrokers,
+        isAuthenticated: connected,
+        broker: connected ? profile.brokerName : null,
+        connectedBrokers: connected
+          ? [{ id: profile.id, broker: profile.brokerName, name: profile.name, environment: profile.environment }]
+          : [],
       });
-    } catch (error) {
-      res.json({ isAuthenticated: false, broker: null, connectedBrokers: [] });
+    } catch {
+      res.status(500).json({ error: "Failed to fetch broker session status" });
     }
   });
 
@@ -1661,13 +1753,29 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
   });
 }
 
-async function findConnectedKotak(storage: IStorage) {
-  const configs = await storage.getBrokerConfigs();
-  return configs.find(c => 
-    c.brokerName === "kotak_neo" && 
-    c.isConnected && 
-    c.accessToken && 
-    c.sessionId && 
-    c.baseUrl
-  ) || null;
+async function selectedDashboardProfile(
+  req: Parameters<typeof resolveDashboardProfile>[0],
+  res: Parameters<typeof sendDashboardAccessError>[0],
+  storage: IStorage,
+): Promise<BrokerConfig | null | undefined> {
+  const result = await resolveDashboardProfile(req, storage);
+  if (result.status === "ok") return result.profile;
+  if (result.status === "no-profile") return null;
+  sendDashboardAccessError(res, result);
+  return undefined;
+}
+
+function isConnectedKotakProfile(profile: BrokerConfig): boolean {
+  return profile.brokerName === "kotak_neo" &&
+    profile.isConnected &&
+    Boolean(profile.accessToken && profile.sessionId && profile.baseUrl);
+}
+
+function firstFiniteNumber(...values: unknown[]): number | undefined {
+  for (const value of values) {
+    if (value === null || value === undefined || value === "") continue;
+    const parsed = typeof value === "number" ? value : Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
 }

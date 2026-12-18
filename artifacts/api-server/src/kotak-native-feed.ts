@@ -577,7 +577,7 @@ function connect(state: FeedState) {
           updateLastWsTick();
         }
         for (const tick of decodeNativeBatch(frame, state.dividers, symbolIndex())) {
-          updatePrice(tick.symbol, tick.ltp);
+          updatePrice(tick.symbol, tick.ltp, state.config.id);
           processTick(tick.symbol, tick.ltp);
           state.lastTickAt = Date.now();
           state.failures = 0;

@@ -40,6 +40,15 @@ type BrokerConfigView = BrokerConfig & {
   sessionExpiresAt?: string | null;
 };
 
+interface DashboardOwnerOption {
+  id: string;
+  email: string | null;
+  firstName: string | null;
+  lastName: string | null;
+  isActive: boolean | null;
+  archivedAt: string | null;
+}
+
 const BROKER_CREDENTIAL_FIELDS = [
   "consumerKey",
   "consumerSecret",
@@ -5149,6 +5158,87 @@ function BrokerConfigCard({ config, onDeleted, legacyV2Unavailable = false }: { 
   );
 }
 
+function DashboardOwnerAssignments({ brokerConfigs }: { brokerConfigs: BrokerConfigView[] }) {
+  const { toast } = useToast();
+  const ownersQuery = useQuery<DashboardOwnerOption[]>({
+    queryKey: ["/api/dashboard/owner-options"],
+    queryFn: async () => {
+      const response = await fetch("/api/dashboard/owner-options", { credentials: "include" });
+      if (!response.ok) throw new Error("Could not load customer accounts");
+      return response.json();
+    },
+  });
+
+  const assignMutation = useMutation({
+    mutationFn: async ({ brokerConfigId, ownerUserId }: { brokerConfigId: string; ownerUserId: string | null }) => {
+      await apiRequest("PATCH", `/api/broker-configs/${brokerConfigId}/dashboard-owner`, { ownerUserId });
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/broker-configs"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/dashboard/broker-profiles"] });
+      toast({ title: "Dashboard profile assignment saved" });
+    },
+    onError: () => {
+      toast({ title: "Could not save Dashboard profile assignment", variant: "destructive" });
+    },
+  });
+
+  return (
+    <Card className="mt-6" data-testid="card-dashboard-owner-assignments">
+      <CardHeader>
+        <CardTitle className="text-lg">Subscriber Dashboard assignments</CardTitle>
+        <CardDescription>Assign each broker profile to its verified customer account. Unassigned profiles stay staff-only.</CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {ownersQuery.isError && (
+          <Alert variant="destructive">
+            <AlertDescription>Customer accounts could not be loaded.</AlertDescription>
+          </Alert>
+        )}
+        {ownersQuery.isLoading ? (
+          <p className="text-sm text-muted-foreground">Loading customer accounts…</p>
+        ) : (
+          brokerConfigs.map((config) => (
+            <div key={config.id} className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(220px,320px)] sm:items-center">
+              <div className="min-w-0">
+                <p className="font-medium truncate">{config.name || config.brokerName}</p>
+                <p className="text-xs text-muted-foreground">
+                  {config.brokerName} · {config.environment || "environment not set"}
+                </p>
+              </div>
+              <Select
+                value={config.ownerUserId || "__unassigned__"}
+                disabled={assignMutation.isPending || ownersQuery.isError}
+                onValueChange={(value) => assignMutation.mutate({
+                  brokerConfigId: config.id,
+                  ownerUserId: value === "__unassigned__" ? null : value,
+                })}
+              >
+                <SelectTrigger aria-label={`Dashboard owner for ${config.name || config.brokerName}`}>
+                  <SelectValue placeholder="Choose customer account" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="__unassigned__">Unassigned · staff only</SelectItem>
+                  {(ownersQuery.data ?? []).map((owner) => {
+                    const fullName = [owner.firstName, owner.lastName].filter(Boolean).join(" ");
+                    const label = fullName || owner.email || `Account ${owner.id.slice(0, 8)}`;
+                    const inactive = !owner.isActive || !!owner.archivedAt;
+                    return (
+                      <SelectItem key={owner.id} value={owner.id} disabled={inactive}>
+                        {label}{inactive ? " · inactive" : ""}
+                      </SelectItem>
+                    );
+                  })}
+                </SelectContent>
+              </Select>
+            </div>
+          ))
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
 export default function BrokerApi() {
   const [showSetupGuide, setShowSetupGuide] = useState(false);
   const [isPflSheetOpen, setIsPflSheetOpen] = useState(false);
@@ -5342,6 +5432,10 @@ export default function BrokerApi() {
               <BrokerConfigCard key={config.id} config={config} legacyV2Unavailable={legacyV2Unavailable} />
             ))}
           </div>
+        )}
+
+        {isSuperAdmin && activeBrokerConfigs.length > 0 && (
+          <DashboardOwnerAssignments brokerConfigs={activeBrokerConfigs} />
         )}
 
         {activeBrokerConfigs.some(c => c.brokerName === "kotak_neo") && (

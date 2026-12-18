@@ -88,6 +88,17 @@ test("Broker API keeps its scroll-container marker", async () => {
   assert.match(source, /<AuthenticatedPageShell testId="broker-api-scroll-container">/);
 });
 
+test("Dashboard shows snapshot fetch ages and SFeed tick freshness", async () => {
+  const source = await readSource("pages/dashboard.tsx");
+  assert.match(source, /data-testid="dashboard-data-freshness"/);
+  assert.match(source, /holdingsQuery\.dataUpdatedAt/);
+  assert.match(source, /positionsQuery\.dataUpdatedAt/);
+  assert.match(source, /ordersQuery\.dataUpdatedAt/);
+  assert.match(source, /liveTradesQuery\.dataUpdatedAt/);
+  assert.match(source, /data-testid="badge-live-price-age"/);
+  assert.match(source, /getFreshLivePrices\(livePriceTicks, clock\)/);
+});
+
 test("TOTP setup explains the experimental logo URL parameter", async () => {
   const ui = await readSource("pages/totp-setup.tsx");
   const authRoutes = await readFile(

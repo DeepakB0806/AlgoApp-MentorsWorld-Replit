@@ -5,41 +5,117 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Badge } from "@/components/ui/badge";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { TrendingUp, TrendingDown, RefreshCw, Home, Wifi, WifiOff, Search, BarChart3, Activity, Play, Pause, Square, Power, Rocket, Clock, ChevronDown, ChevronUp, Radio } from "lucide-react";
 import { Link } from "wouter";
 import { queryClient } from "@/lib/queryClient";
+import { useAuth } from "@/hooks/use-auth";
 
 import { PageBreadcrumbs } from "@/components/page-breadcrumbs";
-import type { Position, Order, Holding, PortfolioSummary, StrategyPlan, StrategyConfig, BrokerConfig, StrategyTrade } from "@shared/schema";
+import type { Position, Order, Holding, StrategyPlan, StrategyTrade } from "@shared/schema";
 import { Target } from "lucide-react";
 import { PageFooter } from "@/components/page-footer";
 import { AuthenticatedPageShell } from "@/components/authenticated-page-shell";
+import {
+  aggregateDashboardMetric,
+  calculatePositionMetrics,
+  getFreshLivePrices,
+  getHoldingMetrics,
+  LIVE_PRICE_FRESHNESS_MS,
+  splitPositionsBySegment,
+  type TimestampedLivePrice,
+} from "@/lib/dashboard-metrics";
 
 interface BrokerSessionStatus {
   isAuthenticated: boolean;
   broker: string | null;
 }
 
+interface DashboardBrokerProfile {
+  id: string;
+  name: string | null;
+  brokerName: string;
+  environment: string | null;
+  isConnected: boolean;
+}
+
+interface DashboardLiveTrades {
+  plans: StrategyPlan[];
+  tradesByPlanId: Record<string, StrategyTrade[]>;
+}
+
+async function fetchDashboardData<T>(path: string, brokerConfigId: string): Promise<T> {
+  const query = new URLSearchParams({ brokerConfigId });
+  const response = await fetch(`${path}?${query.toString()}`, { credentials: "include" });
+  if (!response.ok) {
+    const message = await response.text();
+    throw new Error(message || `Dashboard request failed (${response.status})`);
+  }
+  return response.json() as Promise<T>;
+}
+
 export default function Dashboard() {
   const [activeTab, setActiveTab] = useState("positions");
   const [searchPositions, setSearchPositions] = useState("");
   const [searchHoldings, setSearchHoldings] = useState("");
-
-  // ── SSE live price state ─────────────────────────────────────────────────
-  const livePricesRef = useRef<Map<string, number>>(new Map());
-  const pendingFlushRef = useRef(false);
-  const [livePrices, setLivePrices] = useState<Map<string, number>>(new Map());
-  const [sseStatus, setSseStatus] = useState<"connecting" | "connected" | "disconnected">("connecting");
+  const { user } = useAuth();
+  const [selectedBrokerConfigId, setSelectedBrokerConfigId] = useState("");
 
   useEffect(() => {
+    setSelectedBrokerConfigId("");
+  }, [user?.id]);
+
+  const profilesQuery = useQuery<DashboardBrokerProfile[]>({
+    queryKey: ["/api/dashboard/broker-profiles", user?.id ?? "anonymous"],
+    queryFn: async () => {
+      const response = await fetch("/api/dashboard/broker-profiles", { credentials: "include" });
+      if (!response.ok) throw new Error("Could not load assigned broker profiles");
+      return response.json();
+    },
+    enabled: !!user?.id,
+  });
+  const brokerProfiles = profilesQuery.data ?? [];
+  const selectedProfile = brokerProfiles.find((profile) => profile.id === selectedBrokerConfigId) ?? null;
+
+  useEffect(() => {
+    if (profilesQuery.isLoading) return;
+    if (selectedBrokerConfigId && brokerProfiles.some((profile) => profile.id === selectedBrokerConfigId)) return;
+    setSelectedBrokerConfigId(brokerProfiles.length === 1 ? brokerProfiles[0].id : "");
+  }, [brokerProfiles, profilesQuery.isLoading, selectedBrokerConfigId]);
+
+  // ── SSE live price state ─────────────────────────────────────────────────
+  const livePricesRef = useRef<Map<string, TimestampedLivePrice>>(new Map());
+  const pendingFlushRef = useRef(false);
+  const [livePriceTicks, setLivePriceTicks] = useState<Map<string, TimestampedLivePrice>>(new Map());
+  const [sseStatus, setSseStatus] = useState<"connecting" | "connected" | "disconnected">("connecting");
+  const [clock, setClock] = useState(() => Date.now());
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setClock(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  useEffect(() => {
+    if (!user?.id || !selectedBrokerConfigId) {
+      setSseStatus("disconnected");
+      livePricesRef.current.clear();
+      setLivePriceTicks(new Map());
+      return;
+    }
+    const activeUserId = user.id;
+
     let es: EventSource | null = null;
     let destroyed = false;
+    livePricesRef.current.clear();
+    setLivePriceTicks(new Map());
 
     function connect() {
       if (destroyed) return;
       setSseStatus("connecting");
-      es = new EventSource("/api/sse/feed");
+      const query = new URLSearchParams({ brokerConfigId: selectedBrokerConfigId });
+      es = new EventSource(`/api/sse/feed?${query.toString()}`);
 
       es.addEventListener("ping", () => {
         setSseStatus("connected");
@@ -47,16 +123,19 @@ export default function Dashboard() {
 
       es.addEventListener("price", (e) => {
         try {
-          const { symbol, ltp } = JSON.parse(e.data);
-          livePricesRef.current.set(symbol, ltp);
+          const { symbol, ltp } = JSON.parse(e.data) as { symbol?: unknown; ltp?: unknown };
+          const price = typeof ltp === "number" ? ltp : Number(ltp);
+          if (typeof symbol !== "string" || !symbol || !Number.isFinite(price) || price <= 0) return;
+          livePricesRef.current.set(symbol, { price, receivedAt: Date.now() });
           pendingFlushRef.current = true;
         } catch { /* ignore parse errors */ }
       });
 
       es.addEventListener("refresh", () => {
-        queryClient.invalidateQueries({ queryKey: ["/api/positions"] });
-        queryClient.invalidateQueries({ queryKey: ["/api/orders"] });
-        queryClient.invalidateQueries({ queryKey: ["/api/portfolio-summary"] });
+        queryClient.invalidateQueries({ queryKey: ["/api/positions", activeUserId, selectedBrokerConfigId], exact: true });
+        queryClient.invalidateQueries({ queryKey: ["/api/orders", activeUserId, selectedBrokerConfigId], exact: true });
+        queryClient.invalidateQueries({ queryKey: ["/api/holdings", activeUserId, selectedBrokerConfigId], exact: true });
+        queryClient.invalidateQueries({ queryKey: ["/api/dashboard/live-trades", activeUserId, selectedBrokerConfigId], exact: true });
       });
 
       es.onerror = () => {
@@ -77,54 +156,93 @@ export default function Dashboard() {
       destroyed = true;
       es?.close();
     };
-  }, []);
+  }, [user?.id, selectedBrokerConfigId]);
 
   // Flush accumulated price ticks to React state at most every 500ms
   useEffect(() => {
     const timer = setInterval(() => {
       if (pendingFlushRef.current) {
         pendingFlushRef.current = false;
-        setLivePrices(new Map(livePricesRef.current));
+        setLivePriceTicks(new Map(livePricesRef.current));
       }
     }, 500);
     return () => clearInterval(timer);
   }, []);
 
+  const livePrices = useMemo(
+    () => getFreshLivePrices(livePriceTicks, clock),
+    [clock, livePriceTicks],
+  );
+  const latestLiveTickAt = useMemo(() => {
+    let latest: number | null = null;
+    for (const tick of livePriceTicks.values()) {
+      latest = latest === null ? tick.receivedAt : Math.max(latest, tick.receivedAt);
+    }
+    return latest;
+  }, [livePriceTicks]);
+  const liveTickAgeMs = latestLiveTickAt === null ? null : Math.max(0, clock - latestLiveTickAt);
+  const liveTickStatus = liveTickAgeMs === null
+    ? "No SFeed ticks received"
+    : liveTickAgeMs <= LIVE_PRICE_FRESHNESS_MS
+      ? `Latest SFeed tick ${Math.floor(liveTickAgeMs / 1000)}s ago`
+      : `Latest SFeed tick stale · ${Math.floor(liveTickAgeMs / 1000)}s ago`;
+
   // ── Data queries ─────────────────────────────────────────────────────────
-  const { data: positions = [], isLoading: positionsLoading, refetch: refetchPositions } = useQuery<Position[]>({
-    queryKey: ["/api/positions"],
+  const positionsQuery = useQuery<Position[]>({
+    queryKey: ["/api/positions", user?.id ?? "anonymous", selectedBrokerConfigId],
+    queryFn: () => fetchDashboardData<Position[]>("/api/positions", selectedBrokerConfigId),
+    enabled: !!user?.id && !!selectedBrokerConfigId,
+    refetchInterval: sseStatus === "connected" ? false : 30000,
   });
 
-  const { data: orders = [], isLoading: ordersLoading, refetch: refetchOrders } = useQuery<Order[]>({
-    queryKey: ["/api/orders"],
+  const ordersQuery = useQuery<Order[]>({
+    queryKey: ["/api/orders", user?.id ?? "anonymous", selectedBrokerConfigId],
+    queryFn: () => fetchDashboardData<Order[]>("/api/orders", selectedBrokerConfigId),
+    enabled: !!user?.id && !!selectedBrokerConfigId,
+    refetchInterval: sseStatus === "connected" ? false : 30000,
   });
 
-  const { data: holdings = [], isLoading: holdingsLoading, refetch: refetchHoldings } = useQuery<Holding[]>({
-    queryKey: ["/api/holdings"],
+  const holdingsQuery = useQuery<Holding[]>({
+    queryKey: ["/api/holdings", user?.id ?? "anonymous", selectedBrokerConfigId],
+    queryFn: () => fetchDashboardData<Holding[]>("/api/holdings", selectedBrokerConfigId),
+    enabled: !!user?.id && !!selectedBrokerConfigId,
+    refetchInterval: sseStatus === "connected" ? false : 30000,
   });
 
-  const { data: portfolioSummary, isLoading: summaryLoading, refetch: refetchSummary } = useQuery<PortfolioSummary>({
-    queryKey: ["/api/portfolio-summary"],
-  });
-
-  const { data: sessionStatus } = useQuery<BrokerSessionStatus>({
-    queryKey: ["/api/broker-session-status"],
+  const sessionStatusQuery = useQuery<BrokerSessionStatus>({
+    queryKey: ["/api/broker-session-status", user?.id ?? "anonymous", selectedBrokerConfigId],
+    queryFn: () => fetchDashboardData<BrokerSessionStatus>("/api/broker-session-status", selectedBrokerConfigId),
+    enabled: !!user?.id && !!selectedBrokerConfigId,
     refetchInterval: 30000,
   });
 
-  const isLiveData = sessionStatus?.isAuthenticated ?? false;
+  const liveTradesQuery = useQuery<DashboardLiveTrades>({
+    queryKey: ["/api/dashboard/live-trades", user?.id ?? "anonymous", selectedBrokerConfigId],
+    queryFn: () => fetchDashboardData<DashboardLiveTrades>("/api/dashboard/live-trades", selectedBrokerConfigId),
+    enabled: !!user?.id && !!selectedBrokerConfigId,
+    refetchInterval: 30000,
+  });
+
+  const positions = positionsQuery.data ?? [];
+  const orders = ordersQuery.data ?? [];
+  const holdings = holdingsQuery.data ?? [];
+  const sessionStatus = sessionStatusQuery.data;
+  const liveTrades = liveTradesQuery.data ?? { plans: [], tradesByPlanId: {} };
+  const isLiveData = !!selectedBrokerConfigId && (sessionStatus?.isAuthenticated ?? false);
 
   const handleRefresh = () => {
-    refetchPositions();
-    refetchOrders();
-    refetchHoldings();
-    refetchSummary();
+    void positionsQuery.refetch();
+    void ordersQuery.refetch();
+    void holdingsQuery.refetch();
+    void sessionStatusQuery.refetch();
+    void liveTradesQuery.refetch();
   };
 
-  const isLoading = positionsLoading || ordersLoading || holdingsLoading || summaryLoading;
+  const isLoading = profilesQuery.isLoading || positionsQuery.isLoading || ordersQuery.isLoading ||
+    holdingsQuery.isLoading || liveTradesQuery.isLoading;
 
   // ── Live LTP helper ───────────────────────────────────────────────────────
-  const getLiveLtp = (symbol: string | undefined, fallback: number): number => {
+  const getLiveLtp = (symbol: string | undefined, fallback: number | null): number | null => {
     if (!symbol) return fallback;
     return livePrices.get(symbol) ?? fallback;
   };
@@ -134,15 +252,11 @@ export default function Dashboard() {
     return livePrices.has(symbol);
   };
 
-  // F&O detection
-  const isFnO = (exchange: string) => {
-    const ex = (exchange || "").toLowerCase();
-    return ex.includes("nse_fo") || ex.includes("bse_fo") || ex === "nfo" || ex === "bfo";
-  };
-
   // Split positions into equity and F&O
-  const equityPositions = positions.filter(p => !isFnO(p.exchange || ""));
-  const nfoPositions = positions.filter(p => isFnO(p.exchange || ""));
+  const { equityPositions, nfoPositions } = useMemo(
+    () => splitPositionsBySegment(positions),
+    [positions],
+  );
 
   // Filter by search
   const filteredPositions = equityPositions.filter(p =>
@@ -158,36 +272,55 @@ export default function Dashboard() {
   );
 
   // Calculate position summaries - use live LTP when available
-  const positionTotals = useMemo(() => ({
-    totalPnL: positions.reduce((sum, p) => sum + Number(p.pnl || 0), 0),
-    unrealisedPnL: positions.reduce((sum, p) => {
-      if (p.unrealised_pnl !== undefined) return sum + Number(p.unrealised_pnl);
-      const ltp = getLiveLtp(p.trading_symbol, Number(p.ltp || 0));
-      return sum + ((ltp - Number(p.buy_avg || 0)) * Number(p.quantity || 0));
-    }, 0),
-    realisedPnL: positions.reduce((sum, p) => sum + Number(p.realised_pnl || 0), 0),
-    netTradedValue: positions.reduce((sum, p) => {
-      const ltp = getLiveLtp(p.trading_symbol, Number(p.ltp || 0));
-      return sum + (ltp * Math.abs(Number(p.quantity || 0)));
-    }, 0),
-  }), [positions, livePrices]);
-
-  // Calculate holdings summaries - use API values when available
-  const holdingTotals = {
-    totalPnL: holdings.reduce((sum, h) => sum + Number(h.pnl || 0), 0),
-    investedValue: holdings.reduce((sum, h) => sum + Number(h.invested_value || (Number(h.average_price || 0) * Number(h.quantity || 0))), 0),
-    currentValue: holdings.reduce((sum, h) => sum + Number(h.current_value || (Number(h.current_price || 0) * Number(h.quantity || 0))), 0),
-    todayPnL: holdings.reduce((sum, h) => sum + Number(h.today_pnl || 0), 0),
-  };
-  
-  // Calculate percentages
-  const pnlPercent = holdingTotals.investedValue > 0 
-    ? ((holdingTotals.currentValue - holdingTotals.investedValue) / holdingTotals.investedValue) * 100 
-    : 0;
-  const prevDayValue = holdingTotals.currentValue - holdingTotals.todayPnL;
-  const todayPnlPercent = prevDayValue > 0 
-    ? (holdingTotals.todayPnL / prevDayValue) * 100
-    : 0;
+  const equityMetrics = useMemo(
+    () => calculatePositionMetrics(equityPositions, livePrices),
+    [equityPositions, livePrices],
+  );
+  const nfoMetrics = useMemo(
+    () => calculatePositionMetrics(nfoPositions, livePrices),
+    [nfoPositions, livePrices],
+  );
+  const holdingMetrics = useMemo(
+    () => holdings.map((holding) => getHoldingMetrics(holding, livePrices)),
+    [holdings, livePrices],
+  );
+  const holdingTotals = useMemo(() => {
+    const investedValue = aggregateDashboardMetric(holdingMetrics.map((metric) => metric.investedValue));
+    const currentValue = aggregateDashboardMetric(holdingMetrics.map((metric) => metric.currentValue));
+    const totalPnL = aggregateDashboardMetric(holdingMetrics.map((metric) => metric.totalPnl));
+    const todayPnL = aggregateDashboardMetric(holdingMetrics.map((metric) => metric.todayPnl));
+    const priorValue = holdings.reduce((sum, holding) => {
+      const prevClose = Number(holding.prev_close);
+      const quantity = Number(holding.quantity);
+      return Number.isFinite(prevClose) && prevClose > 0 && Number.isFinite(quantity)
+        ? sum + prevClose * quantity
+        : sum;
+    }, 0);
+    const allTodayValuesKnown = todayPnL.known === holdings.length && holdings.length > 0;
+    return {
+      investedValue,
+      currentValue,
+      totalPnL,
+      todayPnL,
+      pnlPercent: investedValue.value !== null && investedValue.value > 0 && totalPnL.value !== null
+        ? (totalPnL.value / investedValue.value) * 100
+        : null,
+      todayPnlPercent: allTodayValuesKnown && priorValue > 0 && todayPnL.value !== null
+        ? (todayPnL.value / priorValue) * 100
+        : null,
+    };
+  }, [holdingMetrics, holdings]);
+  const orderStatusTotals = useMemo(() => {
+    const statuses = orders.map((order) => String(order.status || "").trim().toUpperCase());
+    return {
+      total: orders.length,
+      complete: statuses.filter((status) => ["COMPLETE", "COMPLETED", "FILLED", "TRADED"].includes(status)).length,
+      rejected: statuses.filter((status) => status === "REJECTED").length,
+      pending: statuses.filter((status) =>
+        ["OPEN", "PENDING", "TRIGGER_PENDING", "PARTIALLY_FILLED", "VALIDATION PENDING"].includes(status),
+      ).length,
+    };
+  }, [orders]);
 
   const formatCurrency = (value: number) => {
     const absValue = Math.abs(value);
@@ -201,6 +334,19 @@ export default function Dashboard() {
     const formatted = formatCurrency(Math.abs(value));
     return value >= 0 ? `+${formatted}` : `-${formatted}`;
   };
+  const formatOptionalPnL = (value: number | null) => value === null ? "Unavailable" : formatPnL(value);
+  const formatOptionalCurrency = (value: number | null) => value === null ? "—" : formatCurrency(value);
+  const formatOptionalPercent = (value: number | null) =>
+    value === null ? "—" : `${value >= 0 ? "+" : ""}${value.toFixed(2)}%`;
+  const formatFetchAge = (updatedAt: number) => {
+    if (!updatedAt) return "not loaded";
+    const ageSeconds = Math.max(0, Math.floor((clock - updatedAt) / 1000));
+    if (ageSeconds < 2) return "just now";
+    if (ageSeconds < 60) return `${ageSeconds}s ago`;
+    return `${Math.floor(ageSeconds / 60)}m ago`;
+  };
+  const metricCoverage = (metric: { known: number; total: number }) =>
+    metric.total > 0 && metric.known < metric.total ? `${metric.known}/${metric.total} values available` : "";
 
   return (
     <AuthenticatedPageShell>
@@ -217,12 +363,12 @@ export default function Dashboard() {
                 {isLiveData ? (
                   <>
                     <Wifi className="w-3 h-3" />
-                    LIVE
+                    CONNECTED
                   </>
                 ) : (
                   <>
                     <WifiOff className="w-3 h-3" />
-                    DEMO
+                    {selectedBrokerConfigId ? "OFFLINE" : "SELECT PROFILE"}
                   </>
                 )}
               </Badge>
@@ -242,6 +388,20 @@ export default function Dashboard() {
               </Badge>
             </div>
             <div className="flex gap-2 flex-wrap">
+              {brokerProfiles.length > 0 && (
+                <Select value={selectedBrokerConfigId} onValueChange={setSelectedBrokerConfigId}>
+                  <SelectTrigger className="w-full sm:w-[260px]" aria-label="Dashboard broker profile" data-testid="select-dashboard-profile">
+                    <SelectValue placeholder="Select broker profile" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {brokerProfiles.map((profile) => (
+                      <SelectItem key={profile.id} value={profile.id}>
+                        {[profile.name || profile.brokerName, profile.environment].filter(Boolean).join(" · ")}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              )}
               <Button
                 onClick={handleRefresh}
                 variant="outline"
@@ -261,6 +421,60 @@ export default function Dashboard() {
       </header>
 
       <div className="container mx-auto px-4 py-4">
+        {profilesQuery.isError && (
+          <Alert variant="destructive" className="mb-4">
+            <AlertDescription>Broker profiles could not be loaded. Dashboard account data is unavailable.</AlertDescription>
+          </Alert>
+        )}
+        {!profilesQuery.isLoading && !profilesQuery.isError && brokerProfiles.length === 0 && (
+          <Alert className="mb-4" data-testid="alert-no-dashboard-profile">
+            <AlertDescription>No broker profile is assigned to this login. Ask a SuperAdmin to assign your UCC before viewing account data.</AlertDescription>
+          </Alert>
+        )}
+        {!profilesQuery.isLoading && brokerProfiles.length > 1 && !selectedBrokerConfigId && (
+          <Alert className="mb-4">
+            <AlertDescription>Select a broker profile to view its separate Dashboard.</AlertDescription>
+          </Alert>
+        )}
+        {selectedBrokerConfigId && (
+          positionsQuery.isError || ordersQuery.isError || holdingsQuery.isError || liveTradesQuery.isError
+        ) && (
+          <Alert variant="destructive" className="mb-4" data-testid="alert-dashboard-data-error">
+            <AlertDescription>
+              Some account data could not be refreshed. The latest successful snapshot remains visible with its fetch age shown above.
+            </AlertDescription>
+          </Alert>
+        )}
+        {selectedProfile && !isLiveData && (
+          <Alert className="mb-4" data-testid="alert-dashboard-profile-offline">
+            <AlertDescription>
+              {selectedProfile.name || selectedProfile.brokerName} is not connected. Live account values are not available.
+            </AlertDescription>
+          </Alert>
+        )}
+        {selectedBrokerConfigId && (
+          <div
+            className="mb-3 flex flex-wrap items-center gap-2 text-xs text-muted-foreground"
+            data-testid="dashboard-data-freshness"
+            aria-live="polite"
+          >
+            <span>Last successful fetch:</span>
+            <Badge variant="outline">Investments {formatFetchAge(holdingsQuery.dataUpdatedAt)}</Badge>
+            <Badge variant="outline">Positions {formatFetchAge(positionsQuery.dataUpdatedAt)}</Badge>
+            <Badge variant="outline">Orders {formatFetchAge(ordersQuery.dataUpdatedAt)}</Badge>
+            <Badge variant="outline">Live Trades {formatFetchAge(liveTradesQuery.dataUpdatedAt)}</Badge>
+            <Badge
+              variant="outline"
+              className={liveTickAgeMs !== null && liveTickAgeMs <= LIVE_PRICE_FRESHNESS_MS
+                ? "border-emerald-500/50 text-emerald-600"
+                : "border-amber-500/50 text-amber-600"}
+              data-testid="badge-live-price-age"
+            >
+              {liveTickStatus}
+            </Badge>
+            <span>Prices older than 10 seconds are not used as live values.</span>
+          </div>
+        )}
         <Tabs value={activeTab} onValueChange={setActiveTab} className="space-y-4">
           <div className="overflow-x-auto">
           <TabsList className="bg-card border border-border h-12 w-max min-w-full" data-testid="tabs-dashboard">
@@ -291,25 +505,33 @@ export default function Dashboard() {
                     <div>
                       <p className="text-xs text-muted-foreground mb-1">Current value</p>
                       <p className="text-lg font-semibold text-foreground" data-testid="text-current-value">
-                        {formatCurrency(holdingTotals.currentValue)}
+                        {formatOptionalCurrency(holdingTotals.currentValue.value)}
                       </p>
+                      {metricCoverage(holdingTotals.currentValue) && <p className="text-[11px] text-muted-foreground">{metricCoverage(holdingTotals.currentValue)}</p>}
                     </div>
                     <div>
                       <p className="text-xs text-muted-foreground mb-1">Total invested</p>
                       <p className="text-lg font-semibold text-foreground" data-testid="text-invested-value">
-                        {formatCurrency(holdingTotals.investedValue)}
+                        {formatOptionalCurrency(holdingTotals.investedValue.value)}
                       </p>
+                      {metricCoverage(holdingTotals.investedValue) && <p className="text-[11px] text-muted-foreground">{metricCoverage(holdingTotals.investedValue)}</p>}
                     </div>
                     <div>
                       <p className="text-xs text-muted-foreground mb-1">Profit/Loss</p>
-                      <p className={`text-lg font-semibold ${holdingTotals.totalPnL >= 0 ? "text-primary" : "text-destructive"}`} data-testid="text-holdings-pnl">
-                        {formatPnL(holdingTotals.totalPnL)} ({pnlPercent >= 0 ? "+" : ""}{pnlPercent.toFixed(2)}%)
+                      <p className={`text-lg font-semibold ${(holdingTotals.totalPnL.value ?? 0) >= 0 ? "text-primary" : "text-destructive"}`} data-testid="text-holdings-pnl">
+                        {formatOptionalPnL(holdingTotals.totalPnL.value)} ({formatOptionalPercent(holdingTotals.pnlPercent)})
                       </p>
+                      {metricCoverage(holdingTotals.totalPnL) && <p className="text-[11px] text-muted-foreground">{metricCoverage(holdingTotals.totalPnL)}</p>}
                     </div>
                     <div>
                       <p className="text-xs text-muted-foreground mb-1">Today's profit/loss</p>
-                      <p className={`text-lg font-semibold ${holdingTotals.todayPnL >= 0 ? "text-primary" : "text-destructive"}`} data-testid="text-today-pnl">
-                        {formatPnL(holdingTotals.todayPnL)} ({todayPnlPercent >= 0 ? "+" : ""}{todayPnlPercent.toFixed(2)}%)
+                      <p className={`text-lg font-semibold ${(holdingTotals.todayPnL.value ?? 0) >= 0 ? "text-primary" : "text-destructive"}`} data-testid="text-today-pnl">
+                        {formatOptionalPnL(holdingTotals.todayPnL.value)} ({formatOptionalPercent(holdingTotals.todayPnlPercent)})
+                      </p>
+                      <p className="text-[11px] text-muted-foreground">
+                        {holdingTotals.todayPnL.value === null
+                          ? "Previous-day price unavailable"
+                          : metricCoverage(holdingTotals.todayPnL) || (sseStatus === "connected" ? "Updates with live SFeed prices" : "Broker snapshot; live feed unavailable")}
                       </p>
                     </div>
                   </div>
@@ -350,31 +572,35 @@ export default function Dashboard() {
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {filteredHoldings.map((holding, index) => (
-                        <TableRow key={index} data-testid={`row-holding-${index}`}>
+                      {filteredHoldings.map((holding, index) => {
+                        const metrics = getHoldingMetrics(holding, livePrices);
+                        return (
+                        <TableRow key={`${holding.trading_symbol}-${index}`} data-testid={`row-holding-${index}`}>
                           <TableCell>
                             <div className="font-medium" data-testid={`text-holding-symbol-${index}`}>{holding.trading_symbol}</div>
                           </TableCell>
                           <TableCell className="text-right">{holding.quantity}</TableCell>
                           <TableCell className="text-right">{Number(holding.average_price || 0).toFixed(2)}</TableCell>
-                          <TableCell className="text-right">{Number(holding.current_price || 0).toFixed(2)}</TableCell>
                           <TableCell className="text-right">
-                            {(Number(holding.current_value) || Number(holding.current_price || 0) * Number(holding.quantity || 0)).toLocaleString("en-IN", { maximumFractionDigits: 0 })}
+                            {metrics.currentPrice === null ? "—" : metrics.currentPrice.toFixed(2)}
+                            {hasLivePrice(holding.trading_symbol) && <span className="ml-1 inline-block w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse align-middle" />}
                           </TableCell>
-                          <TableCell className="text-right">
-                            {(Number(holding.invested_value) || Number(holding.average_price || 0) * Number(holding.quantity || 0)).toLocaleString("en-IN", { maximumFractionDigits: 0 })}
+                          <TableCell className="text-right">{formatOptionalCurrency(metrics.currentValue)}</TableCell>
+                          <TableCell className="text-right">{formatOptionalCurrency(metrics.investedValue)}</TableCell>
+                          <TableCell className={`text-right font-medium ${(metrics.totalPnl ?? 0) >= 0 ? "text-primary" : "text-destructive"}`}>
+                            {formatOptionalPnL(metrics.totalPnl)} ({formatOptionalPercent(metrics.totalPnlPercent)})
                           </TableCell>
-                          <TableCell className={`text-right font-medium ${Number(holding.pnl || 0) >= 0 ? "text-primary" : "text-destructive"}`}>
-                            {Number(holding.pnl || 0) >= 0 ? "+" : ""}{Number(holding.pnl || 0).toFixed(0)} ({Number(holding.pnl_percent || 0) >= 0 ? "+" : ""}{Number(holding.pnl_percent || 0).toFixed(2)}%)
-                          </TableCell>
-                          <TableCell className={`text-right font-medium ${Number(holding.today_pnl || 0) >= 0 ? "text-primary" : "text-destructive"}`}>
-                            {Number(holding.today_pnl || 0) >= 0 ? "+" : ""}{Number(holding.today_pnl || 0).toFixed(0)} ({Number(holding.today_pnl_percent || 0) >= 0 ? "+" : ""}{Number(holding.today_pnl_percent || 0).toFixed(2)}%)
+                          <TableCell className={`text-right font-medium ${(metrics.todayPnl ?? 0) >= 0 ? "text-primary" : "text-destructive"}`}>
+                            {formatOptionalPnL(metrics.todayPnl)} ({formatOptionalPercent(metrics.todayPnlPercent)})
                           </TableCell>
                           <TableCell className="text-right text-xs text-muted-foreground">
-                            {Number(holding.prev_close || 0) > 0 ? Number(holding.prev_close || 0).toFixed(2) : "—"}
+                            {holding.prev_close !== null && holding.prev_close !== undefined && holding.prev_close > 0
+                              ? holding.prev_close.toFixed(2)
+                              : "—"}
                           </TableCell>
                         </TableRow>
-                      ))}
+                        );
+                      })}
                     </TableBody>
                   </Table>
                   </div>
@@ -391,27 +617,31 @@ export default function Dashboard() {
                   <div className="flex gap-8 flex-wrap">
                     <div>
                       <p className="text-xs text-muted-foreground mb-1">Profit/Loss</p>
-                      <p className={`text-lg font-semibold ${positionTotals.totalPnL >= 0 ? "text-primary" : "text-destructive"}`} data-testid="text-position-pnl">
-                        {formatPnL(positionTotals.totalPnL)}
+                      <p className={`text-lg font-semibold ${(equityMetrics.totalPnl.value ?? 0) >= 0 ? "text-primary" : "text-destructive"}`} data-testid="text-position-pnl">
+                        {formatOptionalPnL(equityMetrics.totalPnl.value)}
                       </p>
+                      {metricCoverage(equityMetrics.totalPnl) && <p className="text-[11px] text-muted-foreground">{metricCoverage(equityMetrics.totalPnl)}</p>}
                     </div>
                     <div>
                       <p className="text-xs text-muted-foreground mb-1">Unrealised P/L</p>
-                      <p className={`text-lg font-semibold ${positionTotals.unrealisedPnL >= 0 ? "text-primary" : "text-destructive"}`} data-testid="text-unrealised-pnl">
-                        {formatPnL(positionTotals.unrealisedPnL)}
+                      <p className={`text-lg font-semibold ${(equityMetrics.unrealisedPnl.value ?? 0) >= 0 ? "text-primary" : "text-destructive"}`} data-testid="text-unrealised-pnl">
+                        {formatOptionalPnL(equityMetrics.unrealisedPnl.value)}
                       </p>
+                      {metricCoverage(equityMetrics.unrealisedPnl) && <p className="text-[11px] text-muted-foreground">{metricCoverage(equityMetrics.unrealisedPnl)}</p>}
                     </div>
                     <div>
                       <p className="text-xs text-muted-foreground mb-1">Realised P/L</p>
-                      <p className={`text-lg font-semibold ${positionTotals.realisedPnL >= 0 ? "text-primary" : "text-destructive"}`} data-testid="text-realised-pnl">
-                        {formatPnL(positionTotals.realisedPnL)}
+                      <p className={`text-lg font-semibold ${(equityMetrics.realisedPnl.value ?? 0) >= 0 ? "text-primary" : "text-destructive"}`} data-testid="text-realised-pnl">
+                        {formatOptionalPnL(equityMetrics.realisedPnl.value)}
                       </p>
+                      {metricCoverage(equityMetrics.realisedPnl) && <p className="text-[11px] text-muted-foreground">{metricCoverage(equityMetrics.realisedPnl)}</p>}
                     </div>
                     <div>
-                      <p className="text-xs text-muted-foreground mb-1">Net traded value</p>
+                      <p className="text-xs text-muted-foreground mb-1">Market exposure</p>
                       <p className="text-lg font-semibold text-primary" data-testid="text-net-traded-value">
-                        +{formatCurrency(positionTotals.netTradedValue)}
+                        {formatOptionalCurrency(equityMetrics.marketExposure.value)}
                       </p>
+                      {metricCoverage(equityMetrics.marketExposure) && <p className="text-[11px] text-muted-foreground">{metricCoverage(equityMetrics.marketExposure)}</p>}
                     </div>
                   </div>
                   <div className="flex items-center gap-2 flex-wrap">
@@ -453,9 +683,9 @@ export default function Dashboard() {
                       </TableHeader>
                       <TableBody>
                         {filteredPositions.map((position, index) => {
-                          const livePrice = getLiveLtp(position.trading_symbol, Number(position.ltp || 0));
+                          const livePrice = getLiveLtp(position.trading_symbol, position.ltp);
                           const isLive = hasLivePrice(position.trading_symbol);
-                          const unrealisedPnl = Number(position.unrealised_pnl ?? ((livePrice - Number(position.buy_avg || 0)) * Number(position.quantity || 0)));
+                          const unrealisedPnl = calculatePositionMetrics([position], livePrices).unrealisedPnl.value;
                           return (
                             <TableRow key={index} data-testid={`row-position-${index}`}>
                               <TableCell>
@@ -467,23 +697,23 @@ export default function Dashboard() {
                               <TableCell>
                                 <span className="text-sm">{position.product_type || "NRML"}</span>
                               </TableCell>
-                              <TableCell className="text-right">{Math.abs(Number(position.quantity || 0))}</TableCell>
+                              <TableCell className="text-right">{Number(position.quantity || 0)}</TableCell>
                               <TableCell className="text-right">{Number(position.buy_avg || 0).toFixed(2)}</TableCell>
                               <TableCell className="text-right">{Number(position.sell_avg || 0).toFixed(2)}</TableCell>
                               <TableCell className="text-right" data-testid={`text-ltp-position-${index}`}>
                                 <span className={isLive ? "text-emerald-400 font-medium" : ""}>
-                                  {livePrice.toFixed(2)}
+                                  {livePrice === null ? "—" : livePrice.toFixed(2)}
                                 </span>
                                 {isLive && <span className="ml-1 inline-block w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse align-middle" />}
                               </TableCell>
-                              <TableCell className={`text-right font-medium ${Number(position.pnl || 0) >= 0 ? "text-primary" : "text-destructive"}`}>
-                                {Number(position.pnl || 0) >= 0 ? "+" : ""}{Number(position.pnl || 0).toFixed(2)}
+                              <TableCell className={`text-right font-medium ${(position.pnl ?? 0) >= 0 ? "text-primary" : "text-destructive"}`}>
+                                {formatOptionalPnL(position.pnl)}
                               </TableCell>
-                              <TableCell className={`text-right text-xs ${Number(position.realised_pnl || 0) >= 0 ? "text-primary" : "text-destructive"}`}>
-                                {Number(position.realised_pnl || 0) >= 0 ? "+" : ""}{Number(position.realised_pnl || 0).toFixed(2)}
+                              <TableCell className={`text-right text-xs ${(position.realised_pnl ?? 0) >= 0 ? "text-primary" : "text-destructive"}`}>
+                                {formatOptionalPnL(position.realised_pnl ?? null)}
                               </TableCell>
-                              <TableCell className={`text-right text-xs ${unrealisedPnl >= 0 ? "text-primary" : "text-destructive"}`}>
-                                {unrealisedPnl >= 0 ? "+" : ""}{unrealisedPnl.toFixed(2)}
+                              <TableCell className={`text-right text-xs ${(unrealisedPnl ?? 0) >= 0 ? "text-primary" : "text-destructive"}`}>
+                                {formatOptionalPnL(unrealisedPnl)}
                               </TableCell>
                             </TableRow>
                           );
@@ -504,21 +734,31 @@ export default function Dashboard() {
                   <div className="flex gap-8 flex-wrap">
                     <div>
                       <p className="text-xs text-muted-foreground mb-1">F&O P&L</p>
-                      <p className={`text-lg font-semibold ${nfoPositions.reduce((s, p) => s + Number(p.pnl || 0), 0) >= 0 ? "text-primary" : "text-destructive"}`} data-testid="text-nfo-pnl">
-                        {formatPnL(nfoPositions.reduce((s, p) => s + Number(p.pnl || 0), 0))}
+                      <p className={`text-lg font-semibold ${(nfoMetrics.totalPnl.value ?? 0) >= 0 ? "text-primary" : "text-destructive"}`} data-testid="text-nfo-pnl">
+                        {formatOptionalPnL(nfoMetrics.totalPnl.value)}
                       </p>
+                      {metricCoverage(nfoMetrics.totalPnl) && <p className="text-[11px] text-muted-foreground">{metricCoverage(nfoMetrics.totalPnl)}</p>}
                     </div>
                     <div>
                       <p className="text-xs text-muted-foreground mb-1">Realised</p>
-                      <p className={`text-lg font-semibold ${nfoPositions.reduce((s, p) => s + Number(p.realised_pnl || 0), 0) >= 0 ? "text-primary" : "text-destructive"}`} data-testid="text-nfo-realised">
-                        {formatPnL(nfoPositions.reduce((s, p) => s + Number(p.realised_pnl || 0), 0))}
+                      <p className={`text-lg font-semibold ${(nfoMetrics.realisedPnl.value ?? 0) >= 0 ? "text-primary" : "text-destructive"}`} data-testid="text-nfo-realised">
+                        {formatOptionalPnL(nfoMetrics.realisedPnl.value)}
                       </p>
+                      {metricCoverage(nfoMetrics.realisedPnl) && <p className="text-[11px] text-muted-foreground">{metricCoverage(nfoMetrics.realisedPnl)}</p>}
                     </div>
                     <div>
                       <p className="text-xs text-muted-foreground mb-1">Unrealised</p>
-                      <p className={`text-lg font-semibold ${nfoPositions.reduce((s, p) => s + (p.unrealised_pnl !== undefined ? Number(p.unrealised_pnl) : (Number(p.ltp || 0) - Number(p.buy_avg || 0)) * Number(p.quantity || 0)), 0) >= 0 ? "text-primary" : "text-destructive"}`} data-testid="text-nfo-unrealised">
-                        {formatPnL(nfoPositions.reduce((s, p) => s + (p.unrealised_pnl !== undefined ? Number(p.unrealised_pnl) : (Number(p.ltp || 0) - Number(p.buy_avg || 0)) * Number(p.quantity || 0)), 0))}
+                      <p className={`text-lg font-semibold ${(nfoMetrics.unrealisedPnl.value ?? 0) >= 0 ? "text-primary" : "text-destructive"}`} data-testid="text-nfo-unrealised">
+                        {formatOptionalPnL(nfoMetrics.unrealisedPnl.value)}
                       </p>
+                      {metricCoverage(nfoMetrics.unrealisedPnl) && <p className="text-[11px] text-muted-foreground">{metricCoverage(nfoMetrics.unrealisedPnl)}</p>}
+                    </div>
+                    <div>
+                      <p className="text-xs text-muted-foreground mb-1">Market exposure</p>
+                      <p className="text-lg font-semibold text-primary" data-testid="text-nfo-exposure">
+                        {formatOptionalCurrency(nfoMetrics.marketExposure.value)}
+                      </p>
+                      {metricCoverage(nfoMetrics.marketExposure) && <p className="text-[11px] text-muted-foreground">{metricCoverage(nfoMetrics.marketExposure)}</p>}
                     </div>
                   </div>
                   <div className="relative">
@@ -561,9 +801,9 @@ export default function Dashboard() {
                       </TableHeader>
                       <TableBody>
                         {filteredNfoPositions.map((position, index) => {
-                          const livePrice = getLiveLtp(position.trading_symbol, Number(position.ltp || 0));
+                          const livePrice = getLiveLtp(position.trading_symbol, position.ltp);
                           const isLive = hasLivePrice(position.trading_symbol);
-                          const unrealisedPnl = Number(position.unrealised_pnl ?? ((livePrice - Number(position.buy_avg || 0)) * Number(position.quantity || 0)));
+                          const unrealisedPnl = calculatePositionMetrics([position], livePrices).unrealisedPnl.value;
                           const instType = (position as any).instrument_type || "";
                           const token = (position as any).token || "";
                           return (
@@ -598,23 +838,23 @@ export default function Dashboard() {
                               <TableCell>
                                 <span className="text-xs">{position.expiry || "—"}</span>
                               </TableCell>
-                              <TableCell className="text-right">{Math.abs(Number(position.quantity || 0))}</TableCell>
+                              <TableCell className="text-right">{Number(position.quantity || 0)}</TableCell>
                               <TableCell className="text-right">{Number(position.buy_avg || 0).toFixed(2)}</TableCell>
                               <TableCell className="text-right">{Number(position.sell_avg || 0).toFixed(2)}</TableCell>
                               <TableCell className="text-right" data-testid={`text-ltp-nfo-${index}`}>
                                 <span className={isLive ? "text-emerald-400 font-medium" : ""}>
-                                  {livePrice.toFixed(2)}
+                                  {livePrice === null ? "—" : livePrice.toFixed(2)}
                                 </span>
                                 {isLive && <span className="ml-1 inline-block w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse align-middle" />}
                               </TableCell>
-                              <TableCell className={`text-right font-medium ${Number(position.pnl || 0) >= 0 ? "text-primary" : "text-destructive"}`}>
-                                {Number(position.pnl || 0) >= 0 ? "+" : ""}{Number(position.pnl || 0).toFixed(2)}
+                              <TableCell className={`text-right font-medium ${(position.pnl ?? 0) >= 0 ? "text-primary" : "text-destructive"}`}>
+                                {formatOptionalPnL(position.pnl)}
                               </TableCell>
-                              <TableCell className={`text-right text-xs ${Number(position.realised_pnl || 0) >= 0 ? "text-primary" : "text-destructive"}`}>
-                                {Number(position.realised_pnl || 0) >= 0 ? "+" : ""}{Number(position.realised_pnl || 0).toFixed(2)}
+                              <TableCell className={`text-right text-xs ${(position.realised_pnl ?? 0) >= 0 ? "text-primary" : "text-destructive"}`}>
+                                {formatOptionalPnL(position.realised_pnl ?? null)}
                               </TableCell>
-                              <TableCell className={`text-right text-xs ${unrealisedPnl >= 0 ? "text-primary" : "text-destructive"}`}>
-                                {unrealisedPnl >= 0 ? "+" : ""}{unrealisedPnl.toFixed(2)}
+                              <TableCell className={`text-right text-xs ${(unrealisedPnl ?? 0) >= 0 ? "text-primary" : "text-destructive"}`}>
+                                {formatOptionalPnL(unrealisedPnl)}
                               </TableCell>
                               <TableCell className="text-xs text-muted-foreground">{position.timestamp || "—"}</TableCell>
                             </TableRow>
@@ -632,7 +872,15 @@ export default function Dashboard() {
           <TabsContent value="orders">
             <Card>
               <CardHeader className="pb-4">
-                <CardTitle className="text-lg">Order Book</CardTitle>
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <CardTitle className="text-lg">Order Book</CardTitle>
+                  <div className="flex flex-wrap gap-5 text-sm">
+                    <div><span className="text-muted-foreground">Orders </span><strong>{orderStatusTotals.total}</strong></div>
+                    <div><span className="text-muted-foreground">Completed </span><strong>{orderStatusTotals.complete}</strong></div>
+                    <div><span className="text-muted-foreground">Rejected </span><strong className={orderStatusTotals.rejected > 0 ? "text-destructive" : ""}>{orderStatusTotals.rejected}</strong></div>
+                    <div><span className="text-muted-foreground">Open / pending </span><strong>{orderStatusTotals.pending}</strong></div>
+                  </div>
+                </div>
               </CardHeader>
               <CardContent>
                 {orders.length === 0 ? (
@@ -701,7 +949,15 @@ export default function Dashboard() {
           </TabsContent>
 
           <TabsContent value="live-trades">
-            <LiveTradesPanel nfoPositions={nfoPositions} livePrices={livePrices} />
+            <LiveTradesPanel
+              data={liveTrades}
+              nfoPositions={nfoPositions}
+              livePrices={livePrices}
+              brokerProfileName={selectedProfile?.name || selectedProfile?.brokerName || "Selected profile"}
+              isLoading={liveTradesQuery.isLoading}
+              isRefreshing={liveTradesQuery.isFetching}
+              onRefresh={() => void liveTradesQuery.refetch()}
+            />
           </TabsContent>
         </Tabs>
       </div>
@@ -719,35 +975,36 @@ const DEPLOY_STATUS_MAP: Record<string, { label: string; color: string; icon: ty
   closed: { label: "Closed", color: "text-muted-foreground", icon: Power },
 };
 
-function DashboardTradeCard({ plan, configs, brokerConfigs, nfoPositions, livePrices }: { plan: StrategyPlan; configs: StrategyConfig[]; brokerConfigs: BrokerConfig[]; nfoPositions: Position[]; livePrices: Map<string, number> }) {
+function DashboardTradeCard({
+  plan,
+  trades,
+  nfoPositions,
+  livePrices,
+  brokerProfileName,
+  isLoading,
+  isRefreshing,
+  onRefresh,
+}: {
+  plan: StrategyPlan;
+  trades: StrategyTrade[];
+  nfoPositions: Position[];
+  livePrices: Map<string, number>;
+  brokerProfileName: string;
+  isLoading: boolean;
+  isRefreshing: boolean;
+  onRefresh: () => void;
+}) {
   const depStatus = plan.deploymentStatus || "draft";
   const depConfig = DEPLOY_STATUS_MAP[depStatus] || DEPLOY_STATUS_MAP.draft;
   const DepIcon = depConfig.icon;
   const [tableCollapsed, setTableCollapsed] = useState(false);
 
-  const { data: trades = [], isLoading: tradesLoading, refetch } = useQuery<StrategyTrade[]>({
-    queryKey: ["/api/strategy-trades", plan.id],
-    queryFn: async () => {
-      const resp = await fetch(`/api/strategy-trades/${plan.id}`);
-      if (!resp.ok) throw new Error("Failed to fetch");
-      return resp.json();
-    },
-    refetchInterval: depStatus === "active" ? 30000 : false,
-  });
-
   const strategySymbols = new Set(trades.map((t) => t.tradingSymbol).filter(Boolean));
   const strategyPositions = nfoPositions.filter((p) => strategySymbols.has(p.trading_symbol || ""));
 
-  const totalPnl = strategyPositions.reduce((s, p) => s + Number(p.pnl || 0), 0);
+  const totalPnl = calculatePositionMetrics(strategyPositions, livePrices).totalPnl;
   const openCount = strategyPositions.filter((p) => Number(p.quantity || 0) !== 0).length;
   const closedCount = strategyPositions.filter((p) => Number(p.quantity || 0) === 0).length;
-
-  const getConfigName = (configId: string) => configs.find((c) => c.id === configId)?.name || "Unknown";
-  const getBrokerName = (bId: string | null) => {
-    if (!bId) return "None";
-    const bc = brokerConfigs.find((b) => b.id === bId);
-    return bc?.name || bc?.brokerName || "Unknown";
-  };
 
   return (
     <Card data-testid={`card-live-trade-${plan.id}`}>
@@ -761,27 +1018,26 @@ function DashboardTradeCard({ plan, configs, brokerConfigs, nfoPositions, livePr
             </Badge>
             {plan.exchange && <Badge variant="secondary" className="text-xs font-mono">{plan.exchange}</Badge>}
             {plan.ticker && <Badge variant="secondary" className="text-xs font-mono">{plan.ticker}</Badge>}
-            <span className="text-xs text-muted-foreground">Config: {getConfigName(plan.configId)}</span>
-            <span className="text-xs text-muted-foreground">Broker: {getBrokerName(plan.brokerConfigId)}</span>
+            <span className="text-xs text-muted-foreground">Broker profile: {brokerProfileName}</span>
           </div>
           <div className="flex items-center gap-3">
-            <span className={`text-sm font-bold font-mono ${totalPnl >= 0 ? "text-emerald-400" : "text-red-400"}`}>
-              P&L: {totalPnl >= 0 ? "+" : ""}{totalPnl.toFixed(2)}
+            <span className={`text-sm font-bold font-mono ${(totalPnl.value ?? 0) >= 0 ? "text-emerald-400" : "text-red-400"}`}>
+              P&L: {totalPnl.value === null ? "Unavailable" : `${totalPnl.value >= 0 ? "+" : ""}${totalPnl.value.toFixed(2)}`}
             </span>
             <Badge variant="secondary" className="text-xs">Open: {openCount}</Badge>
             <Badge variant="secondary" className="text-xs">Closed: {closedCount}</Badge>
             <Button variant="ghost" size="sm" onClick={() => setTableCollapsed(!tableCollapsed)} data-testid={`button-toggle-table-${plan.id}`}>
               {tableCollapsed ? <ChevronDown className="w-3 h-3" /> : <ChevronUp className="w-3 h-3" />}
             </Button>
-            <Button variant="outline" size="sm" onClick={() => refetch()} disabled={tradesLoading} data-testid={`button-refresh-trade-${plan.id}`}>
-              <RefreshCw className={`w-3 h-3 ${tradesLoading ? "animate-spin" : ""}`} />
+            <Button variant="outline" size="sm" onClick={onRefresh} disabled={isRefreshing} data-testid={`button-refresh-trade-${plan.id}`}>
+              <RefreshCw className={`w-3 h-3 ${isRefreshing ? "animate-spin" : ""}`} />
             </Button>
           </div>
         </div>
       </CardHeader>
       {!tableCollapsed && (
       <CardContent className="pt-0">
-        {tradesLoading ? (
+        {isLoading ? (
           <p className="text-xs text-muted-foreground py-4 text-center">Loading…</p>
         ) : strategyPositions.length === 0 ? (
           <p className="text-xs text-muted-foreground py-4 text-center">No positions for this strategy</p>
@@ -790,7 +1046,7 @@ function DashboardTradeCard({ plan, configs, brokerConfigs, nfoPositions, livePr
             <Table>
               <TableHeader>
                 <TableRow className="hover:bg-transparent">
-                  <TableHead>Order ID</TableHead>
+                  <TableHead>Instrument token</TableHead>
                   <TableHead>Symbol</TableHead>
                   <TableHead>Exchange</TableHead>
                   <TableHead>Type</TableHead>
@@ -809,11 +1065,11 @@ function DashboardTradeCard({ plan, configs, brokerConfigs, nfoPositions, livePr
               </TableHeader>
               <TableBody>
                 {strategyPositions.map((position, index) => {
-                  const livePrice = livePrices.get(position.trading_symbol || "") ?? Number(position.ltp || 0);
+                  const livePrice = livePrices.get(position.trading_symbol || "") ?? position.ltp;
                   const isLive = livePrices.has(position.trading_symbol || "");
-                  const unrealisedPnl = Number(position.unrealised_pnl ?? ((livePrice - Number(position.buy_avg || 0)) * Number(position.quantity || 0)));
-                  const instType = (position as any).instrument_type || "";
-                  const token = (position as any).token || "";
+                  const unrealisedPnl = calculatePositionMetrics([position], livePrices).unrealisedPnl.value;
+                  const instType = position.instrument_type || "";
+                  const token = position.token || "";
                   return (
                     <TableRow key={index} data-testid={`row-live-trade-${plan.id}-${index}`}>
                       <TableCell>
@@ -846,23 +1102,23 @@ function DashboardTradeCard({ plan, configs, brokerConfigs, nfoPositions, livePr
                       <TableCell>
                         <span className="text-xs">{position.expiry || "—"}</span>
                       </TableCell>
-                      <TableCell className="text-right">{Math.abs(Number(position.quantity || 0))}</TableCell>
+                      <TableCell className="text-right">{Number(position.quantity || 0)}</TableCell>
                       <TableCell className="text-right">{Number(position.buy_avg || 0).toFixed(2)}</TableCell>
                       <TableCell className="text-right">{Number(position.sell_avg || 0).toFixed(2)}</TableCell>
                       <TableCell className="text-right" data-testid={`text-ltp-live-trade-${plan.id}-${index}`}>
                         <span className={isLive ? "text-emerald-400 font-medium" : ""}>
-                          {livePrice.toFixed(2)}
+                          {livePrice === null ? "—" : livePrice.toFixed(2)}
                         </span>
                         {isLive && <span className="ml-1 inline-block w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse align-middle" />}
                       </TableCell>
-                      <TableCell className={`text-right font-medium ${Number(position.pnl || 0) >= 0 ? "text-primary" : "text-destructive"}`}>
-                        {Number(position.pnl || 0) >= 0 ? "+" : ""}{Number(position.pnl || 0).toFixed(2)}
+                      <TableCell className={`text-right font-medium ${(position.pnl ?? 0) >= 0 ? "text-primary" : "text-destructive"}`}>
+                        {position.pnl === null ? "Unavailable" : `${position.pnl >= 0 ? "+" : ""}${position.pnl.toFixed(2)}`}
                       </TableCell>
-                      <TableCell className={`text-right text-xs ${Number(position.realised_pnl || 0) >= 0 ? "text-primary" : "text-destructive"}`}>
-                        {Number(position.realised_pnl || 0) >= 0 ? "+" : ""}{Number(position.realised_pnl || 0).toFixed(2)}
+                      <TableCell className={`text-right text-xs ${(position.realised_pnl ?? 0) >= 0 ? "text-primary" : "text-destructive"}`}>
+                        {position.realised_pnl == null ? "Unavailable" : `${position.realised_pnl >= 0 ? "+" : ""}${position.realised_pnl.toFixed(2)}`}
                       </TableCell>
-                      <TableCell className={`text-right text-xs ${unrealisedPnl >= 0 ? "text-primary" : "text-destructive"}`}>
-                        {unrealisedPnl >= 0 ? "+" : ""}{unrealisedPnl.toFixed(2)}
+                      <TableCell className={`text-right text-xs ${(unrealisedPnl ?? 0) >= 0 ? "text-primary" : "text-destructive"}`}>
+                        {unrealisedPnl === null ? "Unavailable" : `${unrealisedPnl >= 0 ? "+" : ""}${unrealisedPnl.toFixed(2)}`}
                       </TableCell>
                     </TableRow>
                   );
@@ -877,19 +1133,24 @@ function DashboardTradeCard({ plan, configs, brokerConfigs, nfoPositions, livePr
   );
 }
 
-function LiveTradesPanel({ nfoPositions, livePrices }: { nfoPositions: Position[]; livePrices: Map<string, number> }) {
-  const { data: plans = [] } = useQuery<StrategyPlan[]>({
-    queryKey: ["/api/strategy-plans"],
-  });
-
-  const { data: configs = [] } = useQuery<StrategyConfig[]>({
-    queryKey: ["/api/strategy-configs"],
-  });
-
-  const { data: brokerConfigs = [] } = useQuery<BrokerConfig[]>({
-    queryKey: ["/api/broker-configs"],
-  });
-
+function LiveTradesPanel({
+  data,
+  nfoPositions,
+  livePrices,
+  brokerProfileName,
+  isLoading,
+  isRefreshing,
+  onRefresh,
+}: {
+  data: DashboardLiveTrades;
+  nfoPositions: Position[];
+  livePrices: Map<string, number>;
+  brokerProfileName: string;
+  isLoading: boolean;
+  isRefreshing: boolean;
+  onRefresh: () => void;
+}) {
+  const plans = data.plans ?? [];
   const deployedPlans = plans.filter((p) => p.deploymentStatus && p.deploymentStatus !== "draft" && p.brokerConfigId);
 
   return (
@@ -900,18 +1161,32 @@ function LiveTradesPanel({ nfoPositions, livePrices }: { nfoPositions: Position[
         <Badge variant="secondary">{deployedPlans.length} strategies</Badge>
       </div>
 
-      {deployedPlans.length === 0 ? (
+      {isLoading && deployedPlans.length === 0 ? (
+        <Card className="text-center py-8">
+          <CardContent><p className="text-muted-foreground">Loading profile trades…</p></CardContent>
+        </Card>
+      ) : deployedPlans.length === 0 ? (
         <Card className="text-center py-12">
           <CardContent>
             <Activity className="w-12 h-12 text-muted-foreground mx-auto mb-4" />
             <h3 className="text-lg font-semibold mb-2">No Live Trades</h3>
-            <p className="text-muted-foreground">Deploy strategies from the Strategy page to see live trades here</p>
+            <p className="text-muted-foreground">No deployed strategies are linked to this broker profile.</p>
           </CardContent>
         </Card>
       ) : (
         <div className="space-y-4">
           {deployedPlans.map((plan) => (
-            <DashboardTradeCard key={plan.id} plan={plan} configs={configs} brokerConfigs={brokerConfigs} nfoPositions={nfoPositions} livePrices={livePrices} />
+            <DashboardTradeCard
+              key={plan.id}
+              plan={plan}
+              trades={data.tradesByPlanId?.[plan.id] ?? []}
+              nfoPositions={nfoPositions}
+              livePrices={livePrices}
+              brokerProfileName={brokerProfileName}
+              isLoading={isLoading}
+              isRefreshing={isRefreshing}
+              onRefresh={onRefresh}
+            />
           ))}
         </div>
       )}

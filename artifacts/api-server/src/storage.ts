@@ -154,6 +154,7 @@ export interface IStorage {
   // Strategy Plans (Trade Planning) - persisted in database
   getStrategyPlans(): Promise<StrategyPlan[]>;
   getStrategyPlansByConfig(configId: string): Promise<StrategyPlan[]>;
+  getStrategyPlansByBrokerConfigId(brokerConfigId: string): Promise<StrategyPlan[]>;
   getStrategyPlan(id: string): Promise<StrategyPlan | undefined>;
   createStrategyPlan(plan: InsertStrategyPlan): Promise<StrategyPlan>;
   updateStrategyPlan(id: string, plan: Partial<InsertStrategyPlan>): Promise<StrategyPlan | undefined>;
@@ -272,6 +273,7 @@ export interface IStorage {
   // Primary broker config (#184)
   getPrimaryBrokerConfig(): Promise<BrokerConfig | undefined>;
   setPrimaryBrokerConfig(id: string): Promise<void>;
+  getBrokerConfigsByOwnerUserId(ownerUserId: string): Promise<BrokerConfig[]>;
 
   // Daily Strategy Fit audit rows (#247)
   upsertDailyStrategyFit(row: InsertDailyStrategyFit & { id: string }): Promise<DailyStrategyFit>;
@@ -764,6 +766,14 @@ export class DatabaseStorage implements IStorage {
     return includeArchived ? rows : rows.filter((config) => !config.isArchived);
   }
 
+  async getBrokerConfigsByOwnerUserId(ownerUserId: string): Promise<BrokerConfig[]> {
+    return await db.select().from(brokerConfigs)
+      .where(and(
+        eq(brokerConfigs.ownerUserId, ownerUserId),
+        eq(brokerConfigs.isArchived, false),
+      ));
+  }
+
   async archiveBrokerConfig(id: string): Promise<BrokerConfig | undefined> {
     const [config] = await db.update(brokerConfigs)
       .set({ isArchived: true })
@@ -995,6 +1005,12 @@ export class DatabaseStorage implements IStorage {
   async getStrategyPlansByConfig(configId: string): Promise<StrategyPlan[]> {
     return await db.select().from(strategyPlans)
       .where(eq(strategyPlans.configId, configId))
+      .orderBy(desc(strategyPlans.createdAt));
+  }
+
+  async getStrategyPlansByBrokerConfigId(brokerConfigId: string): Promise<StrategyPlan[]> {
+    return await db.select().from(strategyPlans)
+      .where(eq(strategyPlans.brokerConfigId, brokerConfigId))
       .orderBy(desc(strategyPlans.createdAt));
   }
 

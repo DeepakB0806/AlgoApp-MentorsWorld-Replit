@@ -1201,3 +1201,33 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 2. API workflow rebuilt and started successfully. Full API TypeScript checking still reports 104 existing diagnostics across unrelated code and legacy handler return paths; it reported no new errors in the audit helper, storage, or route changes.
 3. The Development schema was applied with targeted additive DDL after Drizzle push requested truncating 20 existing error-routing rows to add an unrelated unique constraint. The added columns, foreign keys, indexes, and preserved row count were verified; no Production schema/data changes were made.
 4. Authenticated browser verification was unavailable without a disposable SuperAdmin session. The public landing page loaded; the signed-in Broker API audit view was not visually verified. No orders were placed and no Production publish occurred.
+
+### [MILESTONE] Isolate subscriber Dashboards and correct visible metrics — verified 2026-12-18
+
+**Task:** #399 — Correct Per-UCC Dashboard Metrics
+
+**What changed:** Added explicit nullable broker-profile ownership and SuperAdmin assignment controls; Dashboard REST data, strategy cards, caches, and SFeed price/refresh events now use the selected authorized profile. Investments derives daily P&L from Kotak's documented `closingPrice`/live price and `prevDayLtp`; Positions uses the documented net `qty` plus carry-forward quantities/amounts for cost basis, and excludes quotes older than 10 seconds. Each segment shows last successful fetch age, while stale or missing prices remain snapshot-based or unavailable.
+
+**Key files:**
+- `lib/db/src/schema/schema.ts` — added nullable `broker_configs.owner_user_id` foreign key and index.
+- `artifacts/api-server/src/routes/dashboard-access.ts` and `artifacts/api-server/src/routes/broker-routes.ts` — enforce owner scoping and SuperAdmin assignment; normalize account snapshots and return profile-scoped Dashboard data.
+- `artifacts/api-server/src/sse-hub.ts`, `artifacts/api-server/src/routes/sse-routes.ts`, `artifacts/api-server/src/md-kotak-neo-v3.ts`, and `artifacts/api-server/src/kotak-native-feed.ts` — scope account refreshes and native SFeed price updates to the authorized broker profile.
+- `artifacts/mentors-world/src/pages/dashboard.tsx` and `artifacts/mentors-world/src/lib/dashboard-metrics.ts` — add profile selection, accurate/partial metrics, order-state counts, and profile-scoped Live Trades.
+- `artifacts/mentors-world/src/pages/broker-api.tsx` — add SuperAdmin-only customer ownership assignment.
+- `artifacts/api-server/tests/dashboard-access.test.ts`, `dashboard-sse-scope.test.ts`, `kotak-dashboard-normalization.test.ts`, and `artifacts/mentors-world/tests/dashboard-metrics.test.ts` — cover account isolation, event scoping, missing/negative P&L, and segment aggregation.
+
+**Audit matrix:**
+- **Investments:** Official holding `unrealisedGainLoss` for snapshot P&L; documented `closingPrice`/fresh SFeed mark and `prevDayLtp` for today's P&L; missing prior close stays unavailable.
+- **Positions:** Equity-only summary; official `qty` and `cf*`/current-day buy-sell quantities and amounts for cost basis; SFeed mark for unrealized P&L; unsupported total/realized P&L fields stay unavailable.
+- **NFO POS:** Same metrics computed separately from F&O rows, including signed short quantities and market exposure; SFeed prices older than 10 seconds are excluded.
+- **Orders:** Selected-profile order book, completion/rejection/open counts, and visible broker rejection reasons.
+- **Live Trades:** Plans and related trades restricted to the selected profile; positions remain linked by the plan's traded symbols.
+
+**How it works:** Customer access resolves `owner_user_id` from the authenticated identity; unassigned profiles remain staff-only and staff with multiple profiles must select one. Fresh SFeed ticks are timestamped on receipt and used for at most 10 seconds, matching the existing feed-health stale threshold; the UI shows the last successful REST fetch age and latest tick age. The schema change was applied and verified in Development using targeted additive DDL after the general Drizzle push prompted for an unrelated destructive constraint operation. Existing profiles remain unassigned. The Dashboard refreshes via scoped SSE and polls REST every 30 seconds while SSE is disconnected.
+
+**Diagnostic — if this breaks, check:**
+1. Confirm a customer sees only the profile explicitly assigned to their user ID; check assignments in Broker API → Subscriber Dashboard assignments.
+2. Confirm profile A receives only profile A's refresh and SFeed price events; run `pnpm --filter @workspace/api-server run test:dashboard`.
+3. Confirm live prices expire after 10 seconds and the freshness strip labels last successful REST fetch age. For Investments, daily P&L requires both `prevDayLtp` and a current/snapshot price; Positions realized/total P&L remains unavailable unless a documented source is added.
+4. Frontend typecheck, frontend build, Dashboard metrics tests, and configured regression gates passed. API build and focused Dashboard tests passed; API-wide typecheck still reports existing unrelated legacy diagnostics. Authenticated browser checks were skipped because no test session state was available, so the signed-in UI was not visually verified.
+5. No Production migration, Production database query/write, broker order, or publish was performed. Restarting the Development API reconnected its preconfigured Kotak Production broker profile and ran existing Scrip Master sync, read-only capital refresh, and startup margin calculation; margin/capital estimates may have been refreshed in Development.

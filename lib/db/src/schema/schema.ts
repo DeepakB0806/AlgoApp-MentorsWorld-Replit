@@ -2,6 +2,7 @@ import { pgTable, text, varchar, integer, bigint, real, boolean, timestamp, json
 import { sql } from "drizzle-orm";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod/v4";
+import { users } from "./models/auth";
 
 // ====== PREDEFINED INDICATORS ======
 export const PREDEFINED_INDICATORS = [
@@ -510,6 +511,8 @@ export const brokerConfigs = pgTable("broker_configs", {
   isPrimary: boolean("is_primary").notNull().default(false),
   // Archived broker profiles remain linked to historical plans/trades but are excluded from active operations.
   isArchived: boolean("is_archived").notNull().default(false),
+  // Dashboard ownership is explicit; null keeps legacy profiles staff-only until assigned.
+  ownerUserId: varchar("owner_user_id").references(() => users.id, { onDelete: "set null" }),
 
   // Session data
   isConnected: boolean("is_connected").notNull().default(false),
@@ -542,7 +545,9 @@ export const brokerConfigs = pgTable("broker_configs", {
   // Timestamps
   createdAt: text("created_at"),
   updatedAt: text("updated_at"),
-});
+}, (table) => [
+  index("idx_broker_configs_owner_user_id").on(table.ownerUserId),
+]);
 
 export const insertBrokerConfigSchema = createInsertSchema(brokerConfigs).omit({ id: true });
 export type InsertBrokerConfig = z.infer<typeof insertBrokerConfigSchema>;
@@ -621,14 +626,16 @@ export interface Position {
   quantity: number;
   buy_avg: number;
   sell_avg: number;
-  pnl: number;
-  ltp: number;
+  pnl: number | null;
+  ltp: number | null;
   product_type?: string; // NRML, MIS, CNC, PAY LATER
   option_type?: string; // CALL, PUT
   strike_price?: number;
   expiry?: string;
-  realised_pnl?: number;
-  unrealised_pnl?: number;
+  realised_pnl?: number | null;
+  unrealised_pnl?: number | null;
+  instrument_type?: string;
+  token?: string;
   timestamp?: string;
 }
 
@@ -652,22 +659,22 @@ export interface Holding {
   trading_symbol: string;
   quantity: number;
   average_price: number;   // Avg cost
-  current_price: number;   // LTP (Last Traded Price)
-  invested_value: number;  // quantity * average_price
-  current_value: number;   // quantity * current_price (market value)
-  pnl: number;             // Profit/Loss amount
-  pnl_percent: number;     // Profit/Loss percentage
-  today_pnl: number;       // Today's P/L amount
-  today_pnl_percent: number; // Today's P/L percentage
-  prev_close?: number;     // Previous day closing price
+  current_price: number | null;   // LTP (Last Traded Price)
+  invested_value: number | null;  // quantity * average_price
+  current_value: number | null;   // quantity * current_price (market value)
+  pnl: number | null;             // Profit/Loss amount
+  pnl_percent: number | null;     // Profit/Loss percentage
+  today_pnl: number | null;       // Derived from current price and documented previous-day LTP
+  today_pnl_percent: number | null; // Derived from documented previous-day LTP
+  prev_close?: number | null;     // Previous day closing price
 }
 
 // Portfolio Summary
 export interface PortfolioSummary {
-  totalValue: number;
-  dayPnL: number;
-  totalPnL: number;
-  availableMargin: number;
+  totalValue: number | null;
+  dayPnL: number | null;
+  totalPnL: number | null;
+  availableMargin: number | null;
 }
 
 // Login Credentials for Kotak Neo
