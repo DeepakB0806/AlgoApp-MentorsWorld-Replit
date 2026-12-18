@@ -11,3 +11,4 @@
 - [Drizzle push safety](drizzle-push-safety.md) — do not let an unrelated schema prompt truncate populated tables or approve broad data-loss changes.
 - [Per-subscriber UCC dashboards](per-subscriber-ucc-dashboards.md) — each subscriber must see only their own separately scoped UCC dashboard and strategy risk data.
 - [Kotak static IP validity](kotak-static-ip-validity.md) — when production order auth fails, verify whitelist status/validity and create the session from the same registered egress IP.
+- [Kotak Consumer ID metadata](kotak-consumer-id.md) — keep separately supplied Consumer IDs as optional broker-profile metadata; do not send them to Current v3 API calls without official documentation.

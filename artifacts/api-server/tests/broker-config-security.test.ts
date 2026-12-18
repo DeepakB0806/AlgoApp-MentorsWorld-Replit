@@ -37,6 +37,7 @@ test("public broker config redacts credentials while exposing safe configured fl
     consumerSecret: "consumer-secret",
     mobileNumber: "+910000000000",
     ucc: "AB123",
+    consumerId: "consumer-id",
     mpin: "123456",
     clientId: "client-id",
     accessToken: token,
@@ -53,6 +54,7 @@ test("public broker config redacts credentials while exposing safe configured fl
     "consumerSecret",
     "mobileNumber",
     "ucc",
+    "consumerId",
     "mpin",
     "clientId",
     "accessToken",
@@ -68,6 +70,7 @@ test("public broker config redacts credentials while exposing safe configured fl
   assert.equal(result.hasConsumerSecret, true);
   assert.equal(result.hasMobileNumber, true);
   assert.equal(result.hasUcc, true);
+  assert.equal(result.hasConsumerId, true);
   assert.equal(result.hasMpin, true);
   assert.equal(result.sessionExpiresAt, new Date(2_000_000_000 * 1000).toISOString());
 });
@@ -79,6 +82,7 @@ test("empty secret fields are omitted so profile edits preserve stored credentia
     consumerSecret: "  ",
     mobileNumber: "",
     ucc: "",
+    consumerId: "  ",
     mpin: "",
     environment: "prod",
   } satisfies Partial<InsertBrokerConfig>);

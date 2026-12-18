@@ -487,6 +487,7 @@ export const brokerConfigs = pgTable("broker_configs", {
   consumerSecret: text("consumer_secret"),
   mobileNumber: text("mobile_number"),
   ucc: text("ucc"), // Unique Client Code for Kotak Neo
+  consumerId: text("consumer_id"), // Optional Kotak-provided identifier associated with this UCC
   mpin: text("mpin"), // 6-digit MPIN for Kotak Neo
   environment: text("environment").default("prod"), // "uat" or "prod"
   

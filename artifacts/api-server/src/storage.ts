@@ -811,6 +811,7 @@ export class DatabaseStorage implements IStorage {
       consumerSecret: insertConfig.consumerSecret ?? null,
       mobileNumber: insertConfig.mobileNumber ?? null,
       ucc: insertConfig.ucc ?? null,
+      consumerId: insertConfig.consumerId ?? null,
       mpin: insertConfig.mpin ?? null,
       isConnected: false,
       accessToken: null,

@@ -7,6 +7,7 @@ const SECRET_FIELDS = [
   "consumerSecret",
   "mobileNumber",
   "ucc",
+  "consumerId",
   "mpin",
   "clientId",
   "accessToken",
@@ -36,6 +37,7 @@ export type PublicBrokerConfig = Omit<BrokerConfig, (typeof SECRET_FIELDS)[numbe
     hasConsumerSecret: boolean;
     hasMobileNumber: boolean;
     hasUcc: boolean;
+    hasConsumerId: boolean;
     hasMpin: boolean;
     sessionExpiresAt: string | null;
   };
@@ -63,12 +65,14 @@ export function toPublicBrokerConfig(config: BrokerConfig | null | undefined): P
     hasConsumerSecret: Boolean(config.consumerSecret),
     hasMobileNumber: Boolean(config.mobileNumber),
     hasUcc: Boolean(config.ucc),
+    hasConsumerId: Boolean(config.consumerId),
     hasMpin: Boolean(config.mpin),
     sessionExpiresAt: readSessionExpiry(config.accessToken),
     consumerKey: null,
     consumerSecret: null,
     mobileNumber: null,
     ucc: null,
+    consumerId: null,
     mpin: null,
     clientId: null,
     accessToken: null,

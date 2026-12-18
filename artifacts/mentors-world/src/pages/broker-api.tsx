@@ -35,6 +35,7 @@ type BrokerConfigView = BrokerConfig & {
   hasConsumerSecret?: boolean;
   hasMobileNumber?: boolean;
   hasUcc?: boolean;
+  hasConsumerId?: boolean;
   hasMpin?: boolean;
   sessionExpiresAt?: string | null;
 };
@@ -44,6 +45,7 @@ const BROKER_CREDENTIAL_FIELDS = [
   "consumerSecret",
   "mobileNumber",
   "ucc",
+  "consumerId",
   "mpin",
 ] as const;
 
@@ -3529,6 +3531,7 @@ function BrokerConfigCard({ config, onDeleted, legacyV2Unavailable = false }: { 
     consumerSecret: "",
     mobileNumber: "",
     ucc: "",
+    consumerId: "",
     mpin: "",
     environment: config?.environment || (isBinance ? "uat" : "prod"),
   });
@@ -3594,6 +3597,7 @@ function BrokerConfigCard({ config, onDeleted, legacyV2Unavailable = false }: { 
         consumerSecret: "",
         mobileNumber: "",
         ucc: "",
+        consumerId: "",
         mpin: "",
         environment: config.environment || (isBinance ? "uat" : "prod"),
       });
@@ -4421,6 +4425,27 @@ function BrokerConfigCard({ config, onDeleted, legacyV2Unavailable = false }: { 
                             data-testid={`input-mpin-${config?.id || "new"}`}
                           />
                         </div>
+                      </div>
+                      <div className="max-w-md">
+                        <div className="flex items-center gap-1 mb-1">
+                          <Label className="mb-0">Consumer ID</Label>
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <Info className="w-3.5 h-3.5 text-muted-foreground cursor-help" />
+                            </TooltipTrigger>
+                            <TooltipContent side="top" className="max-w-xs text-xs">
+                              Optional identifier associated with this UCC. Stored with the broker profile for reference; Kotak’s Current v3 login and order API do not document it as an input.
+                            </TooltipContent>
+                          </Tooltip>
+                        </div>
+                        <Input
+                          type="password"
+                          autoComplete="off"
+                          value={formData.consumerId || ""}
+                          onChange={(e) => setFormData({ ...formData, consumerId: e.target.value })}
+                          placeholder={config?.hasConsumerId ? "Saved — leave blank to keep" : "Optional"}
+                          data-testid={`input-consumer-id-${config?.id || "new"}`}
+                        />
                       </div>
                     </>
                   )}
