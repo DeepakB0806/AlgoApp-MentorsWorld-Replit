@@ -1381,3 +1381,30 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 **Evidence:** `docs/audits/kotak-v3-trade-pipeline-audit-2026-12-21.md`, accepted plan `.local/tasks/audit-december-21-trade-flow.md`, current `replit.md`, Drizzle schema, relevant webhook/execution/relay/HSI/SFeed/reconciliation/monitor/retention source, official Kotak documentation, and read-only Production query results.
 **Deviations:** None. The accepted plan allows the actual cutover date and unavailable historical evidence to be reported as limitations.
 **Unresolved blockers:** None for delivering the audit. The actual Kotak fill/position and historical HSI confirmation source were not established.
+
+### [MILESTONE] Reconcile verified Kotak fills before Current v3 exits — verified 2026-12-21
+
+**Task:** #427 — Reconcile Kotak Fills Before Exits
+
+**What changed:** Current v3 now checks exact-order Trade Book evidence when order history returns an unrecognized lifecycle status. It confirms a full fill only when the verified requested quantity, consistent exact-order fill quantity, and positive average price agree. A partial fill retains its verified quantity and price but remains unresolved. Before an EXIT that would otherwise be held with no open trades, the server refreshes state and performs one bounded read-only recheck for one unresolved basket; it routes only the current EXIT through the existing close path after the basket resolves. Ambiguous outcomes remain held with order IDs and sanitized status in Process Flow.
+
+**Key files:**
+- `artifacts/api-server/src/kotak-order-reconciliation.ts` — strict exact-ID Trade Book proof for unknown lifecycle states, sanitized status details, and fail-closed pre-EXIT basket preparation.
+- `artifacts/api-server/src/te-kotak-neo-v3.ts` — Current v3-only integration at the existing awaiting-clean-entry EXIT gate.
+- `artifacts/api-server/tests/kotak-order-reconciliation.test.ts` — full/partial/invalid evidence, basket resolution/holds, multiple-basket fail-closed behavior, and EXIT-gate wiring checks.
+- `replit.md` — this implementation milestone and post-implementation architecture audit.
+
+**How it works:** Existing recognized lifecycle behavior remains unchanged. Unknown states resolve only from consistent exact-order Trade Book rows and a verified full requested quantity. Read-only rechecks do not place, modify, cancel, or reverse orders. The existing execution path receives only refreshed, confirmed exposure from the current EXIT signal; an earlier held signal is never replayed. Multiple unresolved baskets remain held for manual resolution.
+
+**Diagnostic — if this breaks, check:**
+1. Run `pnpm --filter @workspace/api-server run test:kotak`; all 73 tests passed.
+2. The API-server bundle rebuilt and started on port 8080 after restart. `git diff --check` passed. API-server typecheck still reports existing diagnostics outside the changed files, including return-path errors in `src/routes/webhook-routes.ts`; none reference the changed files.
+3. `pnpm --filter @workspace/scripts run kotak-sdk:sync` confirmed the private reference is current at official commit `44c7ac982adf7cbf6f05cbe207326735581207b5`.
+4. The read-only Production incident query required an authenticated user and could not run. The retained Task #424 report and local audit records do not contain the raw historical `ordSt`; no Production result is claimed. No Production database write or order request was made. The API workflow restart performed its normal Scrip Master read against the saved Kotak Production profile, authenticated SFeed, and attempted HSI authentication; HSI disconnected and no order was placed.
+
+**Architecture Audit:** PASS
+**Plan conformance:** MATCH
+**Architecture conformance:** MATCH
+**Evidence:** The four files above, full diff review, 73 passing Kotak tests, changed-file typecheck scan, successful API bundle/workflow restart, SDK sync, and `git diff --check`.
+**Deviations:** None. Available authorized historical evidence was checked; the Production query was unavailable because the session required authentication, and the raw incident status remains unrecovered.
+**Unresolved blockers:** None for the implemented safety behavior. The historical Production lifecycle value remains unavailable.

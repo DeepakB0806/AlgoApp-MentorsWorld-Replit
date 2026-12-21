@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   isKotakAuthFailure,
   parseKotakOrderHistoryResponse,
   persistUnknownKotakBasket,
+  prepareKotakExitFromUnresolvedBasket,
   recheckKotakBasketWithReports,
   reconcileKotakOrderHistory,
   shouldBlockKotakEntry,
@@ -109,6 +111,103 @@ test("partial fills use matching Trade Book records and remain unresolved while 
   );
   assert.equal(live.status, "OPEN_PARTIAL");
   assert.equal(live.filledQuantity, 15);
+});
+
+test("an unrecognized lifecycle status resolves only from exact, consistent full Trade Book evidence", () => {
+  const unknown = historyEvent({ ordSt: "broker-new-state", avgPrc: "0.00" });
+  const fullFill = reconcileKotakOrderHistory(
+    [unknown],
+    orderId,
+    25,
+    [{ nOrdNo: orderId, fldQty: 25, avgPrc: "102.50" }],
+  );
+  assert.deepEqual(fullFill, {
+    status: "COMPLETED",
+    filledQuantity: 25,
+    averagePrice: 102.5,
+    reason: "",
+  });
+
+  const missingRequest = reconcileKotakOrderHistory(
+    [unknown],
+    orderId,
+    null,
+    [{ nOrdNo: orderId, fldQty: 25, avgPrc: "102.50" }],
+  );
+  assert.equal(missingRequest.status, "UNKNOWN");
+  assert.match(missingRequest.reason, /broker-new-state/);
+  assert.match(missingRequest.reason, /requested quantity could not be verified/);
+
+  const conflictingHistoryQuantity = reconcileKotakOrderHistory(
+    [historyEvent({ ordSt: "broker-new-state", qty: 50 })],
+    orderId,
+    25,
+    [{ nOrdNo: orderId, fldQty: 25, avgPrc: "102.50" }],
+  );
+  assert.equal(conflictingHistoryQuantity.status, "UNKNOWN");
+
+  const sanitizedStatus = reconcileKotakOrderHistory(
+    [historyEvent({ ordSt: `unknown\u0000${"x".repeat(100)}` })],
+    orderId,
+    25,
+  );
+  assert.equal(sanitizedStatus.status, "UNKNOWN");
+  assert.doesNotMatch(sanitizedStatus.reason, /[\u0000-\u001f\u007f]/);
+  assert.doesNotMatch(sanitizedStatus.reason, /x{74}/);
+});
+
+test("partial or inconsistent Trade Book evidence stays unresolved with its verified quantity", () => {
+  const partial = reconcileKotakOrderHistory(
+    [historyEvent({ ordSt: "broker-new-state", avgPrc: "0.00" })],
+    orderId,
+    25,
+    [{ nOrdNo: orderId, fldQty: 15, avgPrc: "101.00" }],
+  );
+  assert.equal(partial.status, "OPEN_PARTIAL");
+  assert.equal(partial.filledQuantity, 15);
+  assert.equal(partial.averagePrice, 101);
+  assert.match(partial.reason, /broker-new-state/);
+  assert.match(partial.reason, /remainder unresolved/);
+
+  assert.equal(
+    reconcileKotakOrderHistory(
+      [historyEvent({ ordSt: "broker-new-state" })],
+      orderId,
+      25,
+      [{ nOrdNo: "OTHER", fldQty: 25, avgPrc: "101.00" }],
+    ).status,
+    "UNKNOWN",
+  );
+  assert.equal(
+    reconcileKotakOrderHistory(
+      [historyEvent({ ordSt: "broker-new-state" })],
+      orderId,
+      25,
+      [
+        { nOrdNo: orderId, fldQty: 25, avgPrc: "101.00" },
+        { nOrdNo: orderId, fldQty: "invalid", avgPrc: "101.00" },
+      ],
+    ).status,
+    "UNKNOWN",
+  );
+  assert.equal(
+    reconcileKotakOrderHistory(
+      [historyEvent({ ordSt: "broker-new-state" })],
+      orderId,
+      25,
+      [{ nOrdNo: orderId, fldQty: 30, avgPrc: "101.00" }],
+    ).status,
+    "UNKNOWN",
+  );
+  assert.equal(
+    reconcileKotakOrderHistory(
+      [historyEvent({ ordSt: "broker-new-state" })],
+      orderId,
+      25,
+      [{ nOrdNo: orderId, fldQty: 25, avgPrc: "0.00" }],
+    ).status,
+    "UNKNOWN",
+  );
 });
 
 test("a Trade Book miss alone does not establish zero fill", () => {
@@ -246,6 +345,7 @@ function makeRecheckStorage(initialRows: StrategyTrade[]) {
   const storage = {
     getStrategyTrade: async (id: string) => rows.get(id),
     getStrategyTradesByPlan: async (planId: string) => [...rows.values()].filter((row) => row.planId === planId),
+    getOpenTradesByPlan: async (planId: string) => [...rows.values()].filter((row) => row.planId === planId && row.status === "open"),
     updateUnresolvedStrategyTrade: async (id: string, patch: Partial<StrategyTrade>) => {
       const row = rows.get(id);
       if (!row || !["unresolved", "pending_basket"].includes(row.status)) return undefined;
@@ -276,6 +376,90 @@ function makeRecheckStorage(initialRows: StrategyTrade[]) {
     get eventUpdateCalls() { return eventUpdateCalls; },
   };
 }
+
+test("pre-EXIT recheck refreshes open exposure only after the whole basket resolves", async () => {
+  const state = makeRecheckStorage([makeUnresolvedTrade("leg-1", "ORDER-1")]);
+  const calls: string[] = [];
+  const reports = {
+    getOrderHistory: async (id: string) => {
+      calls.push(`history:${id}`);
+      return { success: true, data: [historyEvent({ nOrdNo: id, ordSt: "broker-new-state", qty: 10, avgPrc: "0.00" })] };
+    },
+    getTradeBook: async () => {
+      calls.push("trade-book");
+      return { success: true, data: [{ nOrdNo: "ORDER-1", fldQty: 10, avgPrc: "101.25" }] };
+    },
+  };
+  const result = await prepareKotakExitFromUnresolvedBasket(
+    state.storage,
+    "plan-357",
+    (tradeId) => recheckKotakBasketWithReports(state.storage, "plan-357", tradeId, reports),
+  );
+  assert.equal(result.status, "resolved");
+  if (result.status === "resolved") {
+    assert.equal(result.openTrades.length, 1);
+    assert.equal(result.openTrades[0]?.status, "open");
+    assert.equal(result.openTrades[0]?.quantity, 10);
+    assert.equal(result.openTrades[0]?.price, 101.25);
+  }
+  assert.deepEqual(calls, ["history:ORDER-1", "trade-book"]);
+  assert.deepEqual(Object.keys(reports).sort(), ["getOrderHistory", "getTradeBook"]);
+});
+
+test("pre-EXIT recheck holds partial unknown fills and reports the order and sanitized status", async () => {
+  const state = makeRecheckStorage([makeUnresolvedTrade("leg-1", "ORDER-1")]);
+  const reports = {
+    getOrderHistory: async (id: string) => ({
+      success: true,
+      data: [historyEvent({ nOrdNo: id, ordSt: "broker-new-state", qty: 10, avgPrc: "0.00" })],
+    }),
+    getTradeBook: async () => ({
+      success: true,
+      data: [{ nOrdNo: "ORDER-1", fldQty: 4, avgPrc: "100.00" }],
+    }),
+  };
+  const result = await prepareKotakExitFromUnresolvedBasket(
+    state.storage,
+    "plan-357",
+    (tradeId) => recheckKotakBasketWithReports(state.storage, "plan-357", tradeId, reports),
+  );
+  assert.equal(result.status, "held");
+  assert.match(result.message, /ORDER-1/);
+  assert.match(result.message, /broker-new-state/);
+  assert.match(result.message, /No EXIT order was sent/);
+  assert.equal(state.rows.get("leg-1")?.status, "unresolved");
+  assert.equal(state.rows.get("leg-1")?.quantity, 4);
+  assert.equal(state.rows.get("leg-1")?.price, 100);
+});
+
+test("pre-EXIT automation stops without report calls when multiple unresolved baskets exist", async () => {
+  const first = makeUnresolvedTrade("leg-1", "ORDER-1");
+  const second = { ...makeUnresolvedTrade("leg-2", "ORDER-2"), webhookDataId: "another-signal" };
+  const state = makeRecheckStorage([first, second]);
+  let calls = 0;
+  const result = await prepareKotakExitFromUnresolvedBasket(state.storage, "plan-357", async () => {
+    calls++;
+    throw new Error("must not recheck multiple baskets");
+  });
+  assert.equal(result.status, "held");
+  assert.match(result.message, /Multiple unresolved Kotak baskets/);
+  assert.equal(calls, 0);
+});
+
+test("Current v3 awaiting-clean-entry EXIT gate rechecks before normal sell execution", () => {
+  const source = readFileSync(new URL("../src/te-kotak-neo-v3.ts", import.meta.url), "utf8");
+  const gateStart = source.indexOf(
+    'if (plan.awaitingCleanEntry && resolvedAction2 === "EXIT" && openTrades.length === 0) {',
+  );
+  const sellPath = source.indexOf("return executeSellSignal(storage, plan, brokerConfig, ctx);", gateStart);
+  assert.ok(gateStart >= 0);
+  assert.ok(sellPath > gateStart);
+  const gate = source.slice(gateStart, sellPath);
+  assert.match(gate, /normalizeKotakApiVersion\(brokerConfig\.apiVersion\)/);
+  assert.match(gate, /prepareKotakExitFromUnresolvedBasket/);
+  assert.match(gate, /ctx\.openTrades = openTrades/);
+  assert.match(gate, /prepared\.status === "held"/);
+});
 
 test("later unknown basket leg preserves earlier fill, converts pending leg, and coalesces repeated checks", async () => {
   const state = makeRecheckStorage([

@@ -13,7 +13,7 @@ import type {
   IndexMarginSetting,
 } from "@workspace/db";
 import { tradingCache } from "./cache";
-import EL from "./kotak-api-adapter";
+import EL, { normalizeKotakApiVersion } from "./kotak-api-adapter";
 import { addProcessFlowLog } from "./process-flow-log";
 import TL from "./tl-kotak-neo-v3";
 import {
@@ -40,6 +40,7 @@ import { safeErrorMessage, type KotakFailure } from "./kotak-error-policy";
 import {
   isKotakAuthFailure,
   persistUnknownKotakBasket,
+  prepareKotakExitFromUnresolvedBasket,
   recheckKotakBasketWithReports,
   reconcileKotakOrderHistory,
   shouldBlockKotakEntry,
@@ -779,7 +780,65 @@ async function executeTradeForPlan(
   if (signalType === "sell") {
     const resolvedAction2 = signalContext?.resolvedAction || "EXIT";
     if (plan.awaitingCleanEntry && resolvedAction2 === "EXIT" && openTrades.length === 0) {
-      return { success: true, action: "hold", broker, planId: plan.id, message: "Awaiting clean entry", executionTimeMs: Date.now() - startTime };
+      if (broker === "kotak_neo" && normalizeKotakApiVersion(brokerConfig.apiVersion) === "v3_current") {
+        try {
+          openTrades = await storage.getOpenTradesByPlan(plan.id);
+          tradingCache.setOpenTradesByPlanId(plan.id, openTrades);
+          ctx.openTrades = openTrades;
+        } catch {
+          return {
+            success: true,
+            action: "hold",
+            broker,
+            planId: plan.id,
+            message: "Kotak EXIT held before sending an order because open-position state could not be refreshed.",
+            executionTimeMs: Date.now() - startTime,
+          };
+        }
+
+        if (openTrades.length === 0) {
+          const prepared = await prepareKotakExitFromUnresolvedBasket(
+            storage,
+            plan.id,
+            async (triggerTradeId) => {
+              if (!brokerConfig.isConnected || !brokerConfig.accessToken || !brokerConfig.sessionId || !brokerConfig.baseUrl) {
+                throw new Error("Kotak Current v3 session is not authenticated");
+              }
+              return recheckKotakUnresolvedBasket(storage, plan.id, triggerTradeId, brokerConfig);
+            },
+          ).catch(() => ({
+            status: "held" as const,
+            message: "Kotak EXIT held because the unresolved entry basket could not be safely rechecked. No EXIT order was sent.",
+            orderId: undefined,
+          }));
+
+          if (prepared.status === "held") {
+            return {
+              success: true,
+              action: "hold",
+              broker,
+              planId: plan.id,
+              orderId: prepared.orderId,
+              message: prepared.message,
+              executionTimeMs: Date.now() - startTime,
+            };
+          }
+          openTrades = prepared.openTrades;
+          tradingCache.setOpenTradesByPlanId(plan.id, openTrades);
+          ctx.openTrades = openTrades;
+        }
+      }
+
+      if (openTrades.length === 0) {
+        return {
+          success: true,
+          action: "hold",
+          broker,
+          planId: plan.id,
+          message: "Awaiting clean entry",
+          executionTimeMs: Date.now() - startTime,
+        };
+      }
     }
     return executeSellSignal(storage, plan, brokerConfig, ctx);
   }

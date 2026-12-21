@@ -127,6 +127,105 @@ export async function recheckKotakBasketWithReports(
   }
 }
 
+type KotakExitRecheckStorage = Pick<IStorage, "getStrategyTradesByPlan" | "getOpenTradesByPlan">;
+
+export type KotakExitPreparation =
+  | { status: "resolved"; openTrades: StrategyTrade[] }
+  | { status: "held"; message: string; orderId?: string };
+
+function safeKotakExitDetail(value: unknown, maxLength = 180): string {
+  return safeErrorMessage(value)
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxLength);
+}
+
+function describeUnresolvedKotakTrades(
+  trades: StrategyTrade[],
+  fallback: string,
+): Extract<KotakExitPreparation, { status: "held" }> {
+  const details = trades.slice(0, 4).map((trade) => {
+    const orderId = safeKotakExitDetail(trade.orderId || "order ID unavailable", 100);
+    const reason = safeKotakExitDetail(trade.rejectedReason || fallback);
+    return `order ${orderId}: ${reason || fallback}`;
+  });
+  const omitted = trades.length > details.length ? `; and ${trades.length - details.length} more unresolved order(s)` : "";
+  const summary = safeKotakExitDetail(fallback);
+  return {
+    status: "held",
+    message: `Kotak EXIT held before sending an order. ${summary ? `${summary}. ` : ""}${details.join("; ") || "No unresolved order details are available"}${omitted}. No EXIT order was sent.`,
+    orderId: safeKotakExitDetail(trades.find((trade) => trade.orderId)?.orderId || "", 100) || undefined,
+  };
+}
+
+/**
+ * Recheck one unresolved Current v3 entry basket before an EXIT that otherwise
+ * sees no open trades. Multiple baskets or any inconclusive remainder fail closed.
+ */
+export async function prepareKotakExitFromUnresolvedBasket(
+  storage: KotakExitRecheckStorage,
+  planId: string,
+  recheckBasket: (triggerTradeId: string) => Promise<KotakBasketRecheckResult>,
+): Promise<KotakExitPreparation> {
+  const freshOpenTrades = await storage.getOpenTradesByPlan(planId);
+  const planTrades = await storage.getStrategyTradesByPlan(planId);
+  const unresolved = planTrades.filter((trade) => ["unresolved", "pending_basket"].includes(trade.status));
+  if (unresolved.length === 0) {
+    if (freshOpenTrades.length > 0) return { status: "resolved", openTrades: freshOpenTrades };
+    return {
+      status: "held",
+      message: "Kotak EXIT held before sending an order. No open position or unresolved entry basket was found.",
+    };
+  }
+
+  const basketKeys = new Set(unresolved.map((trade) =>
+    trade.webhookDataId ? `signal:${trade.webhookDataId}` : `trade:${trade.id}`,
+  ));
+  if (basketKeys.size !== 1) {
+    return describeUnresolvedKotakTrades(
+      unresolved,
+      "Multiple unresolved Kotak baskets exist; automatic EXIT recheck stopped without requesting reports",
+    );
+  }
+
+  const trigger = unresolved[0];
+  if (!trigger) {
+    return {
+      status: "held",
+      message: "Kotak EXIT held before sending an order. No unresolved basket could be selected.",
+    };
+  }
+
+  let result: KotakBasketRecheckResult;
+  try {
+    result = await recheckBasket(trigger.id);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : "Kotak recheck failed";
+    return describeUnresolvedKotakTrades(unresolved, `Kotak recheck failed: ${safeKotakExitDetail(reason)}`);
+  }
+
+  const refreshedTrades = await storage.getStrategyTradesByPlan(planId);
+  const remainingUnresolved = refreshedTrades.filter((trade) =>
+    ["unresolved", "pending_basket"].includes(trade.status),
+  );
+  if (result.status !== "resolved" || remainingUnresolved.length > 0) {
+    return describeUnresolvedKotakTrades(
+      remainingUnresolved.length > 0 ? remainingUnresolved : result.trades,
+      result.message || "Kotak has not confirmed every order outcome",
+    );
+  }
+
+  const openTrades = await storage.getOpenTradesByPlan(planId);
+  if (openTrades.length === 0) {
+    return {
+      status: "held",
+      message: "Kotak recheck resolved the entry basket, but no open exposure remains; the current EXIT was not sent.",
+    };
+  }
+  return { status: "resolved", openTrades };
+}
+
 async function performKotakBasketRecheck(
   storage: KotakBasketStorage,
   planId: string,
@@ -388,20 +487,49 @@ function readFill(event: JsonObject): { quantity: number | null; price: number |
 function tradeBookFill(
   rows: unknown[] | undefined,
   expectedOrderId: string,
+  requireConsistentRows = false,
 ): { quantity: number; averagePrice: number } | null {
   if (!rows) return null;
   let totalQuantity = 0;
   let totalValue = 0;
+  let matchingRows = 0;
   for (const value of rows) {
     const row = asObject(value);
     if (!row || textValue(row.nOrdNo) !== expectedOrderId) continue;
+    matchingRows++;
     const quantity = numberValue(row.fldQty ?? row.filledQty);
     const price = numberValue(row.avgPrc ?? row.avgPrice);
-    if (quantity == null || price == null || quantity <= 0 || price <= 0) continue;
+    if (
+      quantity == null
+      || (requireConsistentRows && !Number.isInteger(quantity))
+      || quantity <= 0
+      || price == null
+      || price <= 0
+    ) {
+      if (requireConsistentRows) return null;
+      continue;
+    }
     totalQuantity += quantity;
     totalValue += quantity * price;
   }
-  return totalQuantity > 0 ? { quantity: totalQuantity, averagePrice: totalValue / totalQuantity } : null;
+  if (!requireConsistentRows) {
+    return totalQuantity > 0 ? { quantity: totalQuantity, averagePrice: totalValue / totalQuantity } : null;
+  }
+  const averagePrice = totalValue / totalQuantity;
+  return matchingRows > 0 && totalQuantity > 0 && Number.isFinite(averagePrice) && averagePrice > 0
+    ? { quantity: totalQuantity, averagePrice }
+    : null;
+}
+
+function safeLifecycleStatus(event: JsonObject): string | null {
+  const value = event.ordSt ?? event.ordSts ?? event.status ?? event.stText;
+  if (typeof value !== "string" && typeof value !== "number") return null;
+  const cleaned = safeErrorMessage(String(value))
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 80);
+  return cleaned || null;
 }
 
 export function reconcileKotakOrderHistory(
@@ -426,8 +554,49 @@ export function reconcileKotakOrderHistory(
     status: normalizeStatus(event.ordSt ?? event.ordSts ?? event.status ?? event.stText),
     time: eventTime(event),
   }));
-  if (normalized.some((entry) => entry.status === "unknown")) {
-    return safeUnknown("Order history contained an unrecognized lifecycle status");
+  const unknownStatuses = normalized.filter((entry) => entry.status === "unknown");
+  if (unknownStatuses.length > 0) {
+    const unknownValues = [...new Set(unknownStatuses
+      .map(({ event }) => safeLifecycleStatus(event))
+      .filter((value): value is string => value !== null))];
+    const statusDetail = unknownValues.length > 0
+      ? `Order history contained an unrecognized lifecycle status (${unknownValues.slice(0, 3).map((value) => JSON.stringify(value)).join(", ")})`
+      : "Order history contained an unrecognized lifecycle status";
+    const verifiedRequestedQuantity = Number.isInteger(requestedQuantity) && (requestedQuantity as number) > 0
+      ? requestedQuantity as number
+      : null;
+    if (verifiedRequestedQuantity == null) {
+      return safeUnknown(`${statusDetail}; requested quantity could not be verified`);
+    }
+
+    const historyQuantities = normalized
+      .map(({ event }) => numberValue(event.qty))
+      .filter((quantity): quantity is number => quantity !== null);
+    if (historyQuantities.some((quantity) => quantity !== verifiedRequestedQuantity)) {
+      return safeUnknown(`${statusDetail}; order-history quantity conflicted with the verified requested quantity`);
+    }
+    if (normalized.some((entry) => entry.status === "rejected" || entry.status === "cancelled")) {
+      return safeUnknown(`${statusDetail}; conflicting terminal status prevents fill confirmation`);
+    }
+
+    const bookFill = tradeBookFill(tradeBookRows, expectedOrderId, true);
+    if (!bookFill || bookFill.quantity > verifiedRequestedQuantity) {
+      return safeUnknown(`${statusDetail}; exact-order Trade Book fill evidence was missing or inconsistent`);
+    }
+    if (bookFill.quantity === verifiedRequestedQuantity) {
+      return {
+        status: "COMPLETED",
+        filledQuantity: bookFill.quantity,
+        averagePrice: bookFill.averagePrice,
+        reason: "",
+      };
+    }
+    return {
+      status: "OPEN_PARTIAL",
+      filledQuantity: bookFill.quantity,
+      averagePrice: bookFill.averagePrice,
+      reason: `${statusDetail}; partial fill confirmed (${bookFill.quantity}/${verifiedRequestedQuantity}), remainder unresolved`,
+    };
   }
 
   let latest = normalized[normalized.length - 1];
