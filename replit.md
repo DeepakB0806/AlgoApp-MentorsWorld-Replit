@@ -42,6 +42,8 @@ An automated algorithmic trading platform integrating with Kotak Neo broker API.
 ## Before creating project tasks
 
 - Before creating or proposing any project task, read and apply `.agents/skills/database-first-task-planning/SKILL.md`.
+- Before formally proposing each Agent Task, reread the current `replit.md` and apply `.agents/skills/agent-architecture-audit/SKILL.md`; include an `## Architecture Audit` section with the skill path, relevant decisions, evidence, and a `READY` or `BLOCKED` result.
+- Before completing an assigned Agent Task, the same executor must use `.agents/skills/agent-architecture-audit/SKILL.md` to compare the actual changes with the accepted plan and current architecture, then report the result, conformance, evidence, deviations, and blockers before marking the task complete.
 - Before proposing any task or follow-up, inspect the existing feature path and relevant schema; confirm whether the capability already exists and propose only a specific, evidenced gap. For broker-dependent work, inspect the applicable broker flow and complete the required broker-reference preflight before defining scope.
 - Each task proposal must identify existing database fields/tables, state any new schema work explicitly, and include migration plus verification scope when persistence changes. If no schema change is needed, say why.
 - Every user-requested task and proposed follow-up must be framed as an Agent Task intended for task-agent execution. Its description must explicitly say `Agent Task created: YES` (or `NO` with a reason), identify whether it came from a user request or follow-up, and state that it is proposed—not assigned—until the user accepts and chooses the executor. Do not claim an Agent Task is assigned before that happens.
@@ -1335,3 +1337,22 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 2. Run `pnpm --filter @workspace/api-server exec tsx --test tests/key-settings.test.ts tests/kotak-ip-history.test.ts`; all 16 tests passed.
 3. Run `pnpm --filter @workspace/mentors-world run test:ui-layout` and `pnpm run test:regression-gates`; both completed successfully. The frontend typecheck, API and frontend production builds, and focused UI tests passed.
 4. API-wide typecheck still reports existing errors in unrelated legacy handlers. The signed-in page was not visually verified because no disposable SuperAdmin browser session was available; interactive browser checks were skipped. No live Kotak IP check, order, or Production setting change was performed.
+
+### [MILESTONE] Add architecture audits to Agent Tasks — verified 2026-12-21
+
+**Task:** #418 — Add Agent Architecture Audit
+
+**What changed:** Added a project-local Agent Architecture Audit skill with a pre-proposal gate and a post-implementation plan-conformance audit. Updated task-planning guidance so each new Agent Task rereads the current architecture instructions, references the skill, and reports evidence and deviations before completion.
+
+**Key files:**
+- `.agents/skills/agent-architecture-audit/SKILL.md` — defines proposal and completion audit steps, blocker handling, and report formats.
+- `.agents/skills/database-first-task-planning/SKILL.md` — requires the audit skill alongside the existing persistence audit.
+- `replit.md` — makes the audit skill and both gates part of the project Agent Task process.
+
+**How it works:** The task proposer must reread the current `replit.md` and include an `Architecture Audit` section with a READY or BLOCKED result. After implementation, the same task executor compares the complete diff and verification evidence against the accepted plan and current architecture, then reports PASS or BLOCKED with conformance, evidence, deviations, and unresolved blockers. The task platform has no separate skill-attachment field, so project instructions and each task description explicitly reference the skill.
+
+**Diagnostic — if this breaks, check:**
+1. A new task proposal includes the skill path, relevant architecture decisions, evidence, and a READY or BLOCKED result before it is formally proposed.
+2. A completion report includes plan conformance, architecture conformance, evidence, deviations, and unresolved blockers; a material conflict remains blocked.
+3. The database-first persistence audit and the mandatory pre-build checklist remain in place; this workflow changes no application code or database schema.
+4. The skill frontmatter and both audit templates passed the documentation checks, and `git diff --check` passed.

@@ -9,6 +9,12 @@ Use this skill before creating or proposing any project task in this project. It
 
 The MentorsWorld app is database-driven. Do not assume a field is new, persisted, or present in a particular environment without checking.
 
+## Architecture audit gate
+
+Before formally proposing any Agent Task, reread the current `replit.md` and apply `.agents/skills/agent-architecture-audit/SKILL.md`. Include an `## Architecture Audit` section in the task description with the skill path, relevant architecture decisions, evidence, and a `READY` or `BLOCKED` result. If the plan materially conflicts with the architecture or remains unclear, revise it within the user's scope or ask the user before proposing.
+
+After implementation, the same task executor must use the skill's post-implementation gate to compare the diff and verification evidence with the accepted plan and current architecture. Report the audit result, plan and architecture conformance, evidence, deviations, and blockers before marking the task complete. This does not replace the persistence audit below or the pre-build checklist.
+
 ## Before proposing a task
 
 1. **Locate the feature path.** Find the existing UI, API/backend, storage layer, settings, scheduled jobs, and tests relevant to the requested behavior.
