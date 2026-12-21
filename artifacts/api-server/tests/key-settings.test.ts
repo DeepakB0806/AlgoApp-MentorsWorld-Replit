@@ -9,6 +9,7 @@ import {
   encryptAppManagedKey,
   getAppManagedKeyStatuses,
   loadAppManagedKeysIntoEnvironment,
+  readAppManagedKey,
   type AppManagedKeyName,
 } from "../src/key-settings";
 
@@ -108,8 +109,8 @@ test("Key Settings encrypt and decrypt values without embedding plaintext", () =
 });
 
 test("saved Key Settings load into server environment only after decrypting", async () => {
-  const name: AppManagedKeyName = "RELAY_PUBLIC_IP";
-  const encrypted = encryptAppManagedKey(name, "143.110.241.187");
+  const name: AppManagedKeyName = "RELAY_SECRET_KEY";
+  const encrypted = encryptAppManagedKey(name, "relay-secret-value");
   process.env.RELAY_PUBLIC_IP = "must-not-be-used-from-project-secrets";
   const { storage } = makeStorage({ [name]: encrypted });
 
@@ -118,9 +119,28 @@ test("saved Key Settings load into server environment only after decrypting", as
   assert.deepEqual(result, {
     loadedKeys: [name],
     invalidKeys: [],
-    missingKeys: APP_MANAGED_KEY_NAMES.filter((keyName) => keyName !== name),
+    missingKeys: APP_MANAGED_KEY_NAMES.filter(
+      (keyName) => keyName !== name && keyName !== "RELAY_PUBLIC_IP",
+    ),
   });
-  assert.equal(process.env.RELAY_PUBLIC_IP, "143.110.241.187");
+  assert.equal(process.env.RELAY_SECRET_KEY, "relay-secret-value");
+  assert.equal(process.env.RELAY_PUBLIC_IP, undefined);
+});
+
+test("runtime Key Settings reads see the latest Relay Public IP without restarting", async () => {
+  const name: AppManagedKeyName = "RELAY_PUBLIC_IP";
+  const { storage, values, calls } = makeStorage({
+    [name]: encryptAppManagedKey(name, "143.110.241.187"),
+  });
+
+  const first = await readAppManagedKey(storage as any, name);
+  values.set(name, encryptAppManagedKey(name, "168.144.0.191"));
+  const second = await readAppManagedKey(storage as any, name);
+
+  assert.deepEqual(first, { source: "key_settings", value: "143.110.241.187" });
+  assert.deepEqual(second, { source: "key_settings", value: "168.144.0.191" });
+  assert.equal(calls.reads, 2);
+  assert.equal(process.env.RELAY_PUBLIC_IP, undefined);
 });
 
 test("same-named project environment values are ignored when database rows are missing", async () => {
@@ -136,7 +156,11 @@ test("same-named project environment values are ignored when database rows are m
     assert.deepEqual(statuses[keyName], { configured: false, source: "missing" });
     assert.equal(process.env[keyName], undefined);
   }
-  assert.deepEqual(result, { loadedKeys: [], invalidKeys: [], missingKeys: [...APP_MANAGED_KEY_NAMES] });
+  assert.deepEqual(result, {
+    loadedKeys: [],
+    invalidKeys: [],
+    missingKeys: APP_MANAGED_KEY_NAMES.filter((keyName) => keyName !== "RELAY_PUBLIC_IP"),
+  });
 });
 
 test("database read failures still clear all same-named project environment values", async () => {
@@ -250,6 +274,18 @@ test("Key Settings endpoints require Super Admin and save ciphertext only", asyn
   assert.equal(stored!.includes(submittedSecret), false);
   assert.equal(JSON.stringify(saveResponse.body).includes(submittedSecret), false);
   assert.equal(calls.writes.length, 1);
+  assert.equal((saveResponse.body as any).restartRequired, true);
+
+  const ipSaveResponse = makeResponse();
+  await save!(
+    {
+      teamUser: { id: "admin-1", role: "super_admin" },
+      body: { RELAY_PUBLIC_IP: "143.110.241.187" },
+    },
+    ipSaveResponse,
+  );
+  assert.equal(ipSaveResponse.statusCode, 200);
+  assert.equal((ipSaveResponse.body as any).restartRequired, false);
 });
 
 test("generic settings endpoint cannot read managed Key Settings ciphertext", async () => {

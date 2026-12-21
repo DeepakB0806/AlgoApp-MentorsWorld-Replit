@@ -133,7 +133,7 @@ export function registerAdminRoutes(app: Express, storage: IStorage) {
       await saveAppManagedKeys(storage, updates);
       res.json({
         settings: await getAppManagedKeyStatuses(storage),
-        restartRequired: true,
+        restartRequired: changedKeys.some((keyName) => keyName !== "RELAY_PUBLIC_IP"),
       });
     } catch {
       res.status(500).json({ error: "Failed to save Key Settings" });

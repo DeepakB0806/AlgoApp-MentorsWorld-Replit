@@ -47,6 +47,7 @@ import {
   decodeKotakIpHistoryLog,
   encodeKotakIpHistoryMetadata,
 } from "../kotak-ip-history";
+import { readAppManagedKey } from "../key-settings";
 import {
   getDashboardProfiles,
   resolveDashboardProfile,
@@ -155,11 +156,15 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
     const startedAt = Date.now();
     const result = await EL.getKotakObservedIp(config);
     const responseTime = Math.max(0, Date.now() - startedAt);
+    const relayPublicIp = await readAppManagedKey(storage, "RELAY_PUBLIC_IP");
     const comparisonStatus = compareKotakObservedIp(
       result.success ? result.data?.ip : null,
-      process.env.RELAY_PUBLIC_IP,
+      relayPublicIp.source === "key_settings" ? relayPublicIp.value : undefined,
       result.success,
     );
+    const resolvedComparisonStatus = result.success && relayPublicIp.source === "invalid"
+      ? "invalid_configuration"
+      : comparisonStatus;
     const safeError = result.success
       ? null
       : safeErrorMessage(result.error || "Kotak IP check failed.", [
@@ -177,7 +182,7 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
           kotakTime: result.success ? result.data?.kotakTime ?? null : null,
           httpStatus: result.data?.httpStatus ?? null,
           kotakCode: result.data?.kotakCode ?? null,
-          comparisonStatus,
+          comparisonStatus: resolvedComparisonStatus,
         }),
         errorMessage: safeError,
         responseTime,
@@ -199,7 +204,7 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
       kotakTime: result.data?.kotakTime ?? null,
       httpStatus: result.data?.httpStatus ?? null,
       kotakCode: result.data?.kotakCode ?? null,
-      comparisonStatus,
+      comparisonStatus: resolvedComparisonStatus,
       error: result.success ? undefined : safeError || "Kotak IP check failed.",
     });
   });

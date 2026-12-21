@@ -158,7 +158,8 @@ function KeySettings() {
 
     setIsSaving(true);
     try {
-      await apiRequest("POST", "/api/settings/key-settings", updates);
+      const response = await apiRequest("POST", "/api/settings/key-settings", updates);
+      const result = await response.json();
       setVisibleInputValues({});
       try {
         form.reset(await fetchSavedKeySettingValues());
@@ -169,7 +170,9 @@ function KeySettings() {
       await queryClient.invalidateQueries({ queryKey: ["/api/settings/key-settings"] });
       toast({
         title: "Key Settings saved",
-        description: "Saved values are shown masked. Restart the API Server to activate these changes.",
+        description: result?.restartRequired
+          ? "Saved values are shown masked. Relay and Mailjet settings require an API Server restart; Relay Public IP applies to the next check."
+          : "Saved values are shown masked. Relay Public IP applies to the next check without restarting the API Server.",
       });
     } catch (error: any) {
       toast({
@@ -416,8 +419,10 @@ function KeySettings() {
                 importValues={importKeySettings}
               />
               <div className="rounded-md border border-border/50 bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
-                Saved settings take effect after the API Server restarts. These values are read only from the
-                project's Key Settings database table; same-named Replit Secrets are ignored.
+                Relay Public IP is read from the database for each Kotak IP check, so it applies immediately.
+                Relay URL/key and Mailjet settings are loaded when the API starts, so changes to those values
+                still require an API Server restart. All values are read only from the project's Key Settings
+                database table; same-named Replit Secrets are ignored.
                 Development and Production use separate databases. Use the encrypted transfer panel to move saved
                 values without retyping them.
                 Keep the existing SESSION_SECRET in Replit Secrets; it encrypts these saved values. Loading this

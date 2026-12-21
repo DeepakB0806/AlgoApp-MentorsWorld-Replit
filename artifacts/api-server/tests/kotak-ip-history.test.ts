@@ -10,6 +10,7 @@ import {
   decodeKotakIpHistoryLog,
   encodeKotakIpHistoryMetadata,
 } from "../src/kotak-ip-history";
+import { encryptAppManagedKey } from "../src/key-settings";
 import { registerBrokerRoutes } from "../src/routes/broker-routes";
 
 const now = "2026-12-18T13:00:00.000Z";
@@ -142,8 +143,13 @@ test("Kotak observed IP comparison distinguishes matches, mismatches, and config
 test("manual IP checks persist only safe results and return a visible save failure", async () => {
   const { app, handlers } = createRouteApp();
   const stored: any[] = [];
+  const originalSessionSecret = process.env.SESSION_SECRET;
   const originalRelayPublicIp = process.env.RELAY_PUBLIC_IP;
-  process.env.RELAY_PUBLIC_IP = "143.110.241.187";
+  process.env.SESSION_SECRET = "test-session-secret-for-kotak-ip-history";
+  process.env.RELAY_PUBLIC_IP = "stale-process-environment-value";
+  const keySettings = new Map<string, string>([
+    ["RELAY_PUBLIC_IP", encryptAppManagedKey("RELAY_PUBLIC_IP", "143.110.241.187")],
+  ]);
   let nextResult: any = {
     success: true,
     data: { ip: "143.110.241.187", kotakTime: "2026-12-18 18:30:00.000", httpStatus: 200, kotakCode: "1000" },
@@ -151,6 +157,10 @@ test("manual IP checks persist only safe results and return a visible save failu
   let failStorage = false;
   const storage = {
     getBrokerConfigs: async () => [config],
+    async getKeySetting(keyName: string) {
+      const encryptedValue = keySettings.get(keyName);
+      return encryptedValue === undefined ? undefined : { keyName, encryptedValue };
+    },
     async createBrokerTestLog(log: unknown) {
       if (failStorage) throw new Error("database unavailable");
       stored.push(log);
@@ -181,9 +191,23 @@ test("manual IP checks persist only safe results and return a visible save failu
     assert.equal(decodeKotakIpHistoryLog(stored[0])?.ip, "143.110.241.187");
     assert.equal(decodeKotakIpHistoryLog(stored[0])?.comparisonStatus, "matched");
 
+    keySettings.set("RELAY_PUBLIC_IP", encryptAppManagedKey("RELAY_PUBLIC_IP", "168.144.0.191"));
     nextResult = {
       success: true,
       data: { ip: "168.144.0.191", kotakTime: "2026-12-18 18:30:01.000", httpStatus: 200, kotakCode: "1000" },
+    };
+    const updatedSettingResponse = createResponse();
+    await handler!({
+      teamUser: { id: "admin-1", role: "super_admin" },
+      body: { brokerConfigId: config.id },
+    }, updatedSettingResponse);
+    assert.equal(updatedSettingResponse.body.comparisonStatus, "matched");
+    assert.equal(decodeKotakIpHistoryLog(stored[1])?.comparisonStatus, "matched");
+
+    keySettings.set("RELAY_PUBLIC_IP", encryptAppManagedKey("RELAY_PUBLIC_IP", "143.110.241.187"));
+    nextResult = {
+      success: true,
+      data: { ip: "168.144.0.191", kotakTime: "2026-12-18 18:30:02.000", httpStatus: 200, kotakCode: "1000" },
     };
     const mismatchResponse = createResponse();
     await handler!({
@@ -191,8 +215,8 @@ test("manual IP checks persist only safe results and return a visible save failu
       body: { brokerConfigId: config.id },
     }, mismatchResponse);
     assert.equal(mismatchResponse.body.comparisonStatus, "mismatch");
-    assert.equal(decodeKotakIpHistoryLog(stored[1])?.comparisonStatus, "mismatch");
-    assert.doesNotMatch(stored[1].message, /143\.110\.241\.187/);
+    assert.equal(decodeKotakIpHistoryLog(stored[2])?.comparisonStatus, "mismatch");
+    assert.doesNotMatch(stored[2].message, /143\.110\.241\.187/);
 
     nextResult = {
       success: false,
@@ -207,15 +231,27 @@ test("manual IP checks persist only safe results and return a visible save failu
 
     assert.equal(failureResponse.body.historySaved, true);
     assert.equal(failureResponse.body.comparisonStatus, "check_failed");
-    assert.equal(stored[2].status, "failed");
-    assert.doesNotMatch(stored[2].errorMessage, /consumer-secret|session-token-secret|sid-secret/);
-    assert.equal(decodeKotakIpHistoryLog(stored[2])?.status, "failed");
-    assert.equal(decodeKotakIpHistoryLog(stored[2])?.comparisonStatus, "check_failed");
+    assert.equal(stored[3].status, "failed");
+    assert.doesNotMatch(stored[3].errorMessage, /consumer-secret|session-token-secret|sid-secret/);
+    assert.equal(decodeKotakIpHistoryLog(stored[3])?.status, "failed");
+    assert.equal(decodeKotakIpHistoryLog(stored[3])?.comparisonStatus, "check_failed");
 
-    delete process.env.RELAY_PUBLIC_IP;
+    keySettings.set("RELAY_PUBLIC_IP", "invalid-encrypted-value");
     nextResult = {
       success: true,
-      data: { ip: "143.110.241.187", kotakTime: "2026-12-18 18:30:02.000", httpStatus: 200, kotakCode: "1000" },
+      data: { ip: "143.110.241.187", kotakTime: "2026-12-18 18:30:03.000", httpStatus: 200, kotakCode: "1000" },
+    };
+    const invalidConfigurationResponse = createResponse();
+    await handler!({
+      teamUser: { id: "admin-1", role: "super_admin" },
+      body: { brokerConfigId: config.id },
+    }, invalidConfigurationResponse);
+    assert.equal(invalidConfigurationResponse.body.comparisonStatus, "invalid_configuration");
+
+    keySettings.delete("RELAY_PUBLIC_IP");
+    nextResult = {
+      success: true,
+      data: { ip: "143.110.241.187", kotakTime: "2026-12-18 18:30:04.000", httpStatus: 200, kotakCode: "1000" },
     };
     const unconfiguredResponse = createResponse();
     await handler!({
@@ -223,6 +259,7 @@ test("manual IP checks persist only safe results and return a visible save failu
       body: { brokerConfigId: config.id },
     }, unconfiguredResponse);
     assert.equal(unconfiguredResponse.body.comparisonStatus, "not_configured");
+    assert.equal(decodeKotakIpHistoryLog(stored[5])?.comparisonStatus, "not_configured");
 
     nextResult = {
       success: false,
@@ -241,6 +278,8 @@ test("manual IP checks persist only safe results and return a visible save failu
   } finally {
     if (originalRelayPublicIp === undefined) delete process.env.RELAY_PUBLIC_IP;
     else process.env.RELAY_PUBLIC_IP = originalRelayPublicIp;
+    if (originalSessionSecret === undefined) delete process.env.SESSION_SECRET;
+    else process.env.SESSION_SECRET = originalSessionSecret;
     (EL as any).getKotakObservedIp = originalGetKotakObservedIp;
   }
 });

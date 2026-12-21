@@ -14,7 +14,7 @@ export const APP_KEY_SETTINGS = [
   {
     name: "RELAY_PUBLIC_IP",
     label: "Relay Public IP",
-    description: "IPv4 address Kotak should see as the relay's outbound egress IP, not its reserved ingress IP.",
+    description: "IPv4 address Kotak should see as the relay's outbound egress IP. Read from Key Settings for each IP check.",
     type: "password",
   },
   {
