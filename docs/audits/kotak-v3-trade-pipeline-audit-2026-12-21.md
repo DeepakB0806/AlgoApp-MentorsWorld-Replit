@@ -2,7 +2,7 @@
 
 **Production data snapshot:** 2026-12-21 15:36:52 Asia/Kolkata
 **Source review completed:** 2026-12-21 15:42:23 Asia/Kolkata
-**Scope:** Kotak Current v3 Production, from persisted webhook records through order confirmation and exit handling  
+**Scope:** Kotak Current v3 Production, from persisted webhook records through order confirmation and exit handling
 **Result:** The December 21 sequence is traceable from retained records. The historical Current v3 cutover and independently broker-confirmed closure totals cannot be established from the available schema and retained data.
 
 ## Executive summary
@@ -190,9 +190,9 @@ Consequences:
 
 **Read-only verification:** Production queries confirmed the listed profile, plan, webhook, trade, Process Flow, broker-error, endpoint-format, and retention aggregates. Source inspection confirmed the control-flow findings and the SFeed/HSI separation. No application test suite was run because no application code changed; no build, deployment, schema push, data write, or broker request was made.
 
-**Architecture Audit: PASS**  
-**Plan conformance:** MATCH  
-**Architecture conformance:** MATCH  
-**Evidence:** This report; accepted plan `.local/tasks/audit-december-21-trade-flow.md`; current `replit.md`; source-of-truth Drizzle schema; relevant webhook, execution, relay, HSI, SFeed, reconciliation, Process Flow, monitor, and retention code; read-only Production query results.  
-**Deviations:** None. The exact cutover and full historical attribution remain unavailable and are explicitly reported as limitations allowed by the accepted plan.  
+**Architecture Audit: PASS**
+**Plan conformance:** MATCH
+**Architecture conformance:** MATCH
+**Evidence:** This report; accepted plan `.local/tasks/audit-december-21-trade-flow.md`; current `replit.md`; source-of-truth Drizzle schema; relevant webhook, execution, relay, HSI, SFeed, reconciliation, Process Flow, monitor, and retention code; read-only Production query results.
+**Deviations:** None. The exact cutover and full historical attribution remain unavailable and are explicitly reported as limitations allowed by the accepted plan.
 **Unresolved blockers:** None for delivering the read-only audit. The actual Kotak fill/position for the unresolved order remains unknown and was not checked because live broker access was out of scope.
