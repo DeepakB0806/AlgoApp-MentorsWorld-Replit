@@ -11,7 +11,7 @@ The MentorsWorld app is database-driven. Do not assume a field is new, persisted
 
 ## Architecture audit gate
 
-Before formally proposing any Agent Task, reread the current `replit.md` and apply `.agents/skills/agent-architecture-audit/SKILL.md`. Include an `## Architecture Audit` section in the task description with the skill path, relevant architecture decisions, evidence, and a `READY` or `BLOCKED` result. If the plan materially conflicts with the architecture or remains unclear, revise it within the user's scope or ask the user before proposing.
+Before formally proposing any Agent Task, reread the current `replit.md` and apply `.agents/skills/agent-architecture-audit/SKILL.md`. Include an `## Architecture Audit` section in the task description with the skill path, relevant architecture decisions, evidence, and a `READY` or `BLOCKED` result. Check that every required field is present and consistent before proposing; missing fields mean the proposal is incomplete, while field presence alone does not establish architecture fit. If the plan materially conflicts with the architecture or remains unclear, revise it within the user's scope or ask the user before proposing.
 
 After implementation, the same task executor must use the skill's post-implementation gate to compare the diff and verification evidence with the accepted plan and current architecture. Report the audit result, plan and architecture conformance, evidence, deviations, and blockers before marking the task complete. This does not replace the persistence audit below or the pre-build checklist.
 

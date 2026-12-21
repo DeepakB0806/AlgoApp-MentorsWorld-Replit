@@ -44,6 +44,7 @@ Immediately before `mark_task_complete`. After follow-up tasks are proposed, bef
 - **Always include Task number** — links the milestone back to the task that produced it.
 - **Key files must be real paths** — no invented filenames. Only files that were actually changed.
 - **Diagnostic section is required** — future agents and the user use this to triage incidents without re-reading code.
+- **Architecture audit for Agent Tasks** — include the audit result, plan conformance, architecture conformance, evidence, deviations, and unresolved blockers in the milestone. A `BLOCKED` result or a materially inconsistent report means the task is not ready for completion. The milestone preserves the report; it does not replace checking the diff and verification evidence.
 - **Do not duplicate** — if the milestone already exists in `replit.md` (same task number), skip.
 - **Place in `## Milestones` section** — append after the last existing milestone block. If the section doesn't exist, create it at the bottom of `replit.md`.
 - **Date format**: `YYYY-MM-DD` (today's date at time of completion).

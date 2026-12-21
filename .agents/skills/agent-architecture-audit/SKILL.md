@@ -16,6 +16,8 @@ Use this skill with the same Agent Task executor at two gates: before a task is 
 5. If a material conflict or missing architectural decision remains, do not formally propose the task as written. Revise it within the user's scope or ask the user to decide. Do not invent an architecture rule to force a pass.
 6. Include the skill path in the Agent Task description and add a concise `Architecture Audit` section that records the relevant decisions and whether the proposal is ready or blocked.
 
+Before marking a proposal `READY`, check that the section includes every field in the proposal report below and that the result agrees with the evidence and unresolved questions. `READY` requires `replit.md reread: YES`, `Plan fit: MATCH`, and no unresolved material question. Missing fields mean the proposal is incomplete. A structurally complete report is not proof that the architecture judgment is correct; verify its claims against the project instructions and code.
+
 The project task system has no separate skill-attachment field. Make the requirement explicit in `replit.md`, the project task-planning guidance, and each task description; do not claim the platform attached the skill automatically.
 
 ## Before completing an assigned Agent Task
@@ -26,6 +28,16 @@ The project task system has no separate skill-attachment field. Make the require
 4. Check for unplanned files, behavior, dependencies, API changes, data writes, production changes, and modifications to protected areas. If a material deviation cannot be corrected within the accepted scope, stop and request user direction or a revised task.
 5. Correct in-scope findings before reporting completion. Do not conceal a deviation or claim an independent review by another agent.
 6. Report the audit result before task completion using the format below. Do not mark a materially blocked task complete.
+
+Before reporting `PASS`, check that the report is complete and internally consistent:
+
+- `Plan conformance` must be `MATCH`, or `PARTIAL` only when the user approved the deviation and the task record reflects that approval.
+- `Architecture conformance` must be `MATCH`.
+- `Unresolved blockers` must be `none`.
+- Any deviation must be absent or explicitly approved and reflected in the task record.
+- Evidence must identify the changed files and the actual checks run; verify those claims against the diff and test/build output.
+
+If any condition fails or remains unclear, report `BLOCKED`. A completeness check only checks the report's structure; it does not prove the report's claims.
 
 ## Audit report
 
