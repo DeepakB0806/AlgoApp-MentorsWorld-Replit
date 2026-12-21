@@ -13,3 +13,4 @@
 - [Kotak static IP validity](kotak-static-ip-validity.md) — when production order auth fails, verify whitelist status/validity and create the session from the same registered egress IP.
 - [Kotak Consumer ID metadata](kotak-consumer-id.md) — keep separately supplied Consumer IDs as optional broker-profile metadata; do not send them to Current v3 API calls without official documentation.
 - [Kotak order-ID semantics](kotak-order-id-semantics.md) — a returned ID confirms placement; unresolved orders need lifecycle reconciliation before exit decisions.
+- [Trade execution reliability goal](trade-execution-reliability-goal.md) — reduce avoidable entry/exit failures without weakening valid safety controls or guessing unresolved broker outcomes.
