@@ -1356,3 +1356,28 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 2. A completion report includes plan conformance, architecture conformance, evidence, deviations, and unresolved blockers; a material conflict remains blocked.
 3. The database-first persistence audit and the mandatory pre-build checklist remain in place; this workflow changes no application code or database schema.
 4. The skill frontmatter and both audit templates passed the documentation checks, and `git diff --check` passed.
+
+### [MILESTONE] Audited the Kotak v3 Production trade pipeline — verified 2026-12-21
+
+**Task:** #424 — Audit Kotak V3 Trade Pipeline
+
+**What changed:** Completed a sanitized, read-only audit from persisted webhook records through order confirmation and exit handling. The report identifies the exact cutover as unknown, the unresolved December 21 order as unverified, a disconnected-exit path that can mark a trade locally closed without broker confirmation, and a Current v3 HSI fill-confirmation path that does not match the documented order-event fields. No application code, schema, Production data, session, plan, order, or broker setting changed.
+
+**Key files:**
+- `docs/audits/kotak-v3-trade-pipeline-audit-2026-12-21.md` — Production evidence, December 21 trace, source findings, limitations, and architecture audit.
+- `replit.md` — this milestone for future audit work.
+
+**How it works:** The report separates webhook receipt, order-ID acceptance, confirmed fill, and confirmed exit. It uses only read-only Production queries and source/document review; it does not treat locally closed rows or webhook success counts as proof of Kotak fills or closures. Follow-ups were proposed for disconnected-exit safety (#425) and Kotak API-version history (#426).
+
+**Diagnostic — if this breaks, check:**
+1. A Kotak order ID proves the order was accepted, not that it filled; verify lifecycle and fill quantity in the broker's order/trade records before calling the position flat.
+2. A local `closed` status can be insufficient evidence when the broker session was unavailable; review the disconnected-session finding in the report.
+3. The exact Production v2-to-v3 cutover and historical HSI confirmation source remain unknown; do not infer either from the current profile value.
+4. No application tests were needed for this report-only task. The report's Production database checks were read-only; no live broker request was made.
+
+**Architecture Audit:** PASS
+**Plan conformance:** MATCH
+**Architecture conformance:** MATCH
+**Evidence:** `docs/audits/kotak-v3-trade-pipeline-audit-2026-12-21.md`, accepted plan `.local/tasks/audit-december-21-trade-flow.md`, current `replit.md`, Drizzle schema, relevant webhook/execution/relay/HSI/SFeed/reconciliation/monitor/retention source, official Kotak documentation, and read-only Production query results.
+**Deviations:** None. The accepted plan allows the actual cutover date and unavailable historical evidence to be reported as limitations.
+**Unresolved blockers:** None for delivering the audit. The actual Kotak fill/position and historical HSI confirmation source were not established.

@@ -1,7 +1,7 @@
 # Kotak Neo Current v3 Production Trade Pipeline Audit
 
-**Production data snapshot:** 2026-12-21 15:36:52 Asia/Kolkata  
-**Source review completed:** 2026-12-21 15:42:23 Asia/Kolkata  
+**Production data snapshot:** 2026-12-21 15:36:52 Asia/Kolkata
+**Source review completed:** 2026-12-21 15:42:23 Asia/Kolkata
 **Scope:** Kotak Current v3 Production, from persisted webhook records through order confirmation and exit handling  
 **Result:** The December 21 sequence is traceable from retained records. The historical Current v3 cutover and independently broker-confirmed closure totals cannot be established from the available schema and retained data.
 
