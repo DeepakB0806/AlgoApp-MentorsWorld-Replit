@@ -14,3 +14,4 @@
 - [Kotak Consumer ID metadata](kotak-consumer-id.md) — keep separately supplied Consumer IDs as optional broker-profile metadata; do not send them to Current v3 API calls without official documentation.
 - [Kotak order-ID semantics](kotak-order-id-semantics.md) — a returned ID confirms placement; unresolved orders need lifecycle reconciliation before exit decisions.
 - [Trade execution reliability goal](trade-execution-reliability-goal.md) — reduce avoidable entry/exit failures without weakening valid safety controls or guessing unresolved broker outcomes.
+- [Market-price fallback policy](market-price-fallback-policy.md) — SFeed is primary; use Scrip Master as the next quote fallback, and do not hold solely because SFeed is down.
