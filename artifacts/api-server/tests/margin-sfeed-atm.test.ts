@@ -7,6 +7,7 @@ import type { IStorage } from "../src/storage";
 import {
   calculatePlanMargins,
   cmBuildTokenAndPriceMap,
+  cmGetExactScripMasterOptionPrice,
   runDailyFitCheck,
 } from "../src/cm-kotak-neo-v3";
 import {
@@ -204,6 +205,63 @@ test("Scrip Master ticker matching distinguishes NIFTY from NIFTYNXT50", () => {
   assert.equal(map.tokenMap.has("71000_CE"), false);
   assert.equal(map.tokenMap.get("26000_CE"), "1001");
   assert.equal(map.parityAtmStrike, 26000);
+});
+
+test("Scrip Master reference price requires an exact current option symbol, token, exchange, and expiry", () => {
+  const header = buildCsvHeader().split(",");
+  header[2] = "pExchSeg";
+  const row = buildCsvRow({
+    token: "59698",
+    ticker: "NIFTY",
+    tradingSymbol: "NIFTY29DEC22750PE",
+    optType: "PE",
+    expiryDate: "2026-12-29",
+    strike: 22750,
+    basePrice: 3.8,
+  }).split(",");
+  row[2] = "nse_fo";
+  const csv = [header.join(","), row.join(",")].join("\n");
+
+  const exact = cmGetExactScripMasterOptionPrice(
+    "NIFTY29DEC22750PE",
+    "59698",
+    "NFO",
+    { csvText: csv, todayIST: "2026-12-23" },
+  );
+  assert.equal(exact?.referencePrice, 3.8);
+  assert.equal(exact?.ticker, "NIFTY");
+  assert.equal(exact?.expiryDate, "2026-12-29");
+  assert.equal(exact?.strike, 22750);
+  assert.equal(exact?.optionType, "PE");
+  assert.equal(
+    cmGetExactScripMasterOptionPrice("NIFTY29DEC22750PE", null, "NFO", {
+      csvText: csv,
+      todayIST: "2026-12-23",
+    })?.token,
+    "59698",
+  );
+
+  assert.equal(
+    cmGetExactScripMasterOptionPrice("NIFTY29DEC22750PE", "wrong-token", "NFO", {
+      csvText: csv,
+      todayIST: "2026-12-23",
+    }),
+    null,
+  );
+  assert.equal(
+    cmGetExactScripMasterOptionPrice("NIFTY29DEC22750PE", "59698", "BFO", {
+      csvText: csv,
+      todayIST: "2026-12-23",
+    }),
+    null,
+  );
+  assert.equal(
+    cmGetExactScripMasterOptionPrice("NIFTY29DEC22750PE", "59698", "NFO", {
+      csvText: csv,
+      todayIST: "2026-12-30",
+    }),
+    null,
+  );
 });
 
 test("fresh SFeed index spot drives ATM for all 6 configured indices while Scrip Master resolves contracts", async () => {

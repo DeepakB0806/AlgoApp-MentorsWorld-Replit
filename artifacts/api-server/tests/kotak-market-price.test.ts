@@ -4,6 +4,8 @@ import { readFileSync } from "node:fs";
 import { ExecutionLayer } from "../src/el-kotak-neo-v3";
 import {
   chooseKotakEntryStrikeInput,
+  getBufferedLimitPrice,
+  resolveKotakLmtPriceSource,
   validateMarketQuoteRetrySetting,
   validateScripMasterFallbackRetrySetting,
   retryScripMasterFallbackLookup,
@@ -42,6 +44,76 @@ test("entry strike input falls back to Scrip Master parity and fails closed with
   });
   assert.equal(chooseKotakEntryStrikeInput(null, null), null);
   assert.equal(chooseKotakEntryStrikeInput(Number.NaN, -1), null);
+});
+
+test("shared LMT buffer applies BUY/SELL direction and rounds to Kotak tick size", () => {
+  assert.equal(getBufferedLimitPrice(5.13, "BUY", 0.1), "5.25");
+  assert.equal(getBufferedLimitPrice(5.13, "SELL", 0.1), "5.05");
+  assert.equal(getBufferedLimitPrice(5.13, "SELL", 100), "0.05");
+  assert.equal(getBufferedLimitPrice(0, "BUY", 2), "0");
+});
+
+test("LMT source selection prefers an exact SFeed quote and skips later sources", async () => {
+  const calls: string[] = [];
+  const result = await resolveKotakLmtPriceSource([
+    { source: "SFeed option tick", lookup: async () => { calls.push("sfeed"); return { price: 125.4 }; } },
+    { source: "Scrip Master reference", lookup: async () => { calls.push("scrip"); return { price: 100 }; } },
+    { source: "REST market quote", lookup: async () => { calls.push("rest"); return { price: 110 }; } },
+  ]);
+
+  assert.deepEqual(result, {
+    success: true,
+    source: "SFeed option tick",
+    basePrice: 125.4,
+    details: [],
+  });
+  assert.deepEqual(calls, ["sfeed"]);
+});
+
+test("LMT source selection falls from unusable SFeed to exact Scrip Master reference before REST", async () => {
+  const calls: string[] = [];
+  const result = await resolveKotakLmtPriceSource([
+    { source: "SFeed option tick", lookup: async () => { calls.push("sfeed"); return { price: 0, error: "SFeed tick stale" }; } },
+    { source: "Scrip Master reference", lookup: async () => { calls.push("scrip"); return { price: 3.8, details: ["exact contract matched"] }; } },
+    { source: "REST market quote", lookup: async () => { calls.push("rest"); return { price: 4.1 }; } },
+  ]);
+
+  assert.deepEqual(result, {
+    success: true,
+    source: "Scrip Master reference",
+    basePrice: 3.8,
+    details: ["SFeed tick stale", "exact contract matched"],
+  });
+  assert.deepEqual(calls, ["sfeed", "scrip"]);
+});
+
+test("LMT source selection uses REST after missing Scrip Master data and fails with all sources", async () => {
+  const calls: string[] = [];
+  const restResult = await resolveKotakLmtPriceSource([
+    { source: "SFeed option tick", lookup: async () => { calls.push("sfeed"); return { error: "SFeed absent" }; } },
+    { source: "Scrip Master reference", lookup: async () => { calls.push("scrip"); return { error: "Scrip Master missing" }; } },
+    { source: "REST market quote", lookup: async () => { calls.push("rest"); return { price: 5.25, retryCount: 3, retryDelayMs: 1_000 }; } },
+  ]);
+  assert.equal(restResult.success, true);
+  if (restResult.success) {
+    assert.equal(restResult.source, "REST market quote");
+    assert.equal(restResult.basePrice, 5.25);
+    assert.deepEqual(restResult.details, ["SFeed absent", "Scrip Master missing"]);
+    assert.equal(restResult.retryCount, 3);
+  }
+  assert.deepEqual(calls, ["sfeed", "scrip", "rest"]);
+
+  const failed = await resolveKotakLmtPriceSource([
+    { source: "SFeed option tick", lookup: async () => ({ price: Number.NaN, error: "SFeed invalid" }) },
+    { source: "Scrip Master reference", lookup: async () => ({ price: -1, error: "Scrip Master invalid" }) },
+    { source: "REST market quote", lookup: async () => ({ error: "REST unavailable", retryCount: 2, retryDelayMs: 250 }) },
+  ]);
+  assert.deepEqual(failed, {
+    success: false,
+    details: ["SFeed invalid", "Scrip Master invalid", "REST unavailable"],
+    retryCount: 2,
+    retryDelayMs: 250,
+  });
 });
 
 test("market quote retry settings validate bounded integer values", () => {

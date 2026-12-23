@@ -353,6 +353,102 @@ export interface CsvTokenAndPriceMap {
   priceMap: Map<number, { CE?: number; PE?: number }>;
 }
 
+export type ExactScripMasterOptionPrice = {
+  ticker: string;
+  expiryDate: string;
+  strike: number;
+  optionType: "CE" | "PE";
+  tradingSymbol: string;
+  token: string;
+  referencePrice: number;
+};
+
+export function cmGetExactScripMasterOptionPrice(
+  tradingSymbol: string,
+  token: string | null,
+  exchange: string,
+  options: { csvText?: string; todayIST?: string } = {},
+): ExactScripMasterOptionPrice | null {
+  const normalizedSymbol = tradingSymbol.trim().toUpperCase();
+  const normalizedToken = token?.trim() || null;
+  if (!normalizedSymbol) return null;
+
+  const todayIST = options.todayIST
+    ?? new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  let rawCsv = options.csvText;
+  if (rawCsv === undefined) {
+    const normalizedExchange = exchange.toUpperCase();
+    const segment = normalizedExchange === "BFO" || normalizedExchange === "BSE_FO" ? "bfo" : "nfo";
+    const csvFilename = `scrip_master_${segment}_${todayIST}.csv`;
+    const csvFilePath = path.resolve(process.cwd(), csvFilename);
+    if (!fs.existsSync(csvFilePath)) return null;
+    rawCsv = fs.readFileSync(csvFilePath, "utf-8");
+  }
+
+  const lines = rawCsv.split(/\r?\n/).filter((line) => line.trim());
+  if (lines.length < 2) return null;
+  const headers = lines[0].split(",").map((header) => header.trim().replace(/;$/, "").toLowerCase());
+  const indexOf = (name: string) => headers.indexOf(name.toLowerCase());
+  const indexes = {
+    token: indexOf("pSymbol"),
+    exchange: indexOf("pExchSeg"),
+    ticker: indexOf("pSymbolName"),
+    tradingSymbol: indexOf("pTrdSymbol"),
+    optionType: indexOf("pOptionType"),
+    expiry: indexOf("lExpiryDate"),
+    strike: indexOf("dStrikePrice"),
+    basePrice: indexOf("pScripBasePrice"),
+  };
+  if (Object.values(indexes).some((index) => index < 0)) return null;
+
+  const normalizedExchange = exchange.trim().toUpperCase();
+  const expectedExchange = ["BFO", "BSE_FO", "BSEFO"].includes(normalizedExchange)
+    ? "bse_fo"
+    : ["NFO", "NSE_FO", "NSEFO"].includes(normalizedExchange)
+      ? "nse_fo"
+      : EL.mapExchange(exchange).toLowerCase();
+  const matches: ExactScripMasterOptionPrice[] = [];
+  for (const line of lines.slice(1)) {
+    const columns = line.split(",");
+    const value = (index: number) => columns[index]?.trim().replace(/^"|"$/g, "") ?? "";
+    if (
+      (normalizedToken && value(indexes.token) !== normalizedToken)
+      || value(indexes.tradingSymbol).toUpperCase() !== normalizedSymbol
+      || value(indexes.exchange).toLowerCase() !== expectedExchange
+    ) continue;
+
+    const rawOptionType = value(indexes.optionType).toUpperCase();
+    if (rawOptionType !== "CE" && rawOptionType !== "PE") continue;
+    const expiryDate = cmParseExpiryEpoch(value(indexes.expiry));
+    if (!expiryDate || expiryDate < todayIST) continue;
+    const strike = Math.round(Number(value(indexes.strike)) / 100);
+    const rawBasePrice = Number(value(indexes.basePrice));
+    // Preserve the scaling already used by the Scrip Master parser. This remains
+    // a reference price, not a live quote or a fill.
+    const referencePrice = rawBasePrice / 100;
+    const ticker = value(indexes.ticker).toUpperCase();
+    if (
+      !ticker
+      || !Number.isFinite(strike)
+      || strike <= 0
+      || !Number.isFinite(referencePrice)
+      || referencePrice <= 0
+    ) continue;
+
+    matches.push({
+      ticker,
+      expiryDate,
+      strike,
+      optionType: rawOptionType,
+      tradingSymbol: value(indexes.tradingSymbol),
+      token: value(indexes.token),
+      referencePrice,
+    });
+  }
+
+  return matches.length === 1 ? matches[0] : null;
+}
+
 // Single CSV pass (cols 1,5,6,7,18,21,58) → tokenMap + symbolMap + priceMap + parity ATM fallback.
 export function cmBuildTokenAndPriceMap(
   ticker: string,

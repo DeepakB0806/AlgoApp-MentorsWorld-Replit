@@ -28,6 +28,16 @@ export type SFeedIndexSpot = SFeedIndexTick & {
   ageMs: number;
 };
 
+export type SFeedSymbolQuote = {
+  symbol: string;
+  exchange: string;
+  token: string;
+  ltp: number;
+  brokerConfigId: string;
+  receivedAt: number;
+  ageMs: number;
+};
+
 export const SUPPORTED_KOTAK_INDICES: Record<string, KotakIndexFeedSpec> = {
   NIFTY: {
     ticker: "NIFTY",
@@ -121,8 +131,11 @@ type CachedIndexSpot = SFeedIndexTick & {
   receivedAt: number;
 };
 
+type CachedSymbolQuote = Omit<SFeedSymbolQuote, "ageMs">;
+
 const states = new Map<string, FeedState>();
 const indexSpotCache = new Map<string, CachedIndexSpot>();
+const symbolQuoteCache = new Map<string, CachedSymbolQuote>();
 const exchangeNames = ["none", "nse_cm", "nse_fo", "cde_fo", "nse_com", "bse_cm", "bse_fo", "bse_cd", "bse_co", "mcx_fo", "ncd_co"];
 const SFEED_PING_INTERVAL_MS = 20_000;
 const SFEED_PONG_TIMEOUT_MS = 10_000;
@@ -290,6 +303,73 @@ function recordSFeedIndexTick(brokerConfigId: string, tick: SFeedIndexTick, now 
     brokerConfigId,
     receivedAt: now,
   });
+}
+
+function sfeedSymbolQuoteKey(brokerConfigId: string, exchange: string, token: string): string {
+  return `${brokerConfigId}:${exchange.trim().toLowerCase()}|${token.trim()}`;
+}
+
+function recordSFeedSymbolTick(
+  brokerConfigId: string,
+  tick: { symbol: string; exchange: string; token: string; ltp: number },
+  now = Date.now(),
+) {
+  if (!brokerConfigId || !tick.symbol || !tick.token || !Number.isFinite(tick.ltp) || tick.ltp <= 0) return;
+  symbolQuoteCache.set(sfeedSymbolQuoteKey(brokerConfigId, tick.exchange, tick.token), {
+    symbol: tick.symbol,
+    exchange: tick.exchange,
+    token: tick.token,
+    ltp: tick.ltp,
+    brokerConfigId,
+    receivedAt: now,
+  });
+}
+
+export function setSFeedSymbolQuoteForTesting(
+  symbol: string,
+  ltp: number,
+  options: { brokerConfigId: string; exchange?: string; token: string; receivedAt?: number },
+) {
+  recordSFeedSymbolTick(
+    options.brokerConfigId,
+    {
+      symbol,
+      exchange: options.exchange ?? "nse_fo",
+      token: options.token,
+      ltp,
+    },
+    options.receivedAt ?? Date.now(),
+  );
+}
+
+export function clearSFeedSymbolQuotes(brokerConfigId?: string) {
+  if (!brokerConfigId) {
+    symbolQuoteCache.clear();
+    return;
+  }
+  for (const key of symbolQuoteCache.keys()) {
+    if (key.startsWith(`${brokerConfigId}:`)) symbolQuoteCache.delete(key);
+  }
+}
+
+export function getSFeedSymbolQuoteDiagnostics(
+  symbol: string,
+  exchange: string,
+  token: string,
+  options: { brokerConfigId: string; maxAgeMs?: number; now?: number },
+): { quote: SFeedSymbolQuote | null; status: "fresh" | "stale" | "absent"; ageMs: number | null } {
+  const cached = symbolQuoteCache.get(sfeedSymbolQuoteKey(options.brokerConfigId, exchange, token));
+  if (!cached || cached.symbol.trim().toUpperCase() !== symbol.trim().toUpperCase()) {
+    return { quote: null, status: "absent", ageMs: null };
+  }
+  const now = options.now ?? Date.now();
+  const ageMs = Math.max(0, now - cached.receivedAt);
+  const quote = { ...cached, ageMs };
+  return {
+    quote,
+    status: ageMs <= (options.maxAgeMs ?? 3_000) ? "fresh" : "stale",
+    ageMs,
+  };
 }
 
 export function setSFeedIndexSpotForTesting(
@@ -673,6 +753,7 @@ async function connect(state: FeedState) {
           updateLastWsTick();
         }
         for (const tick of decodeNativeBatch(frame, state.dividers, symbolIndex())) {
+          recordSFeedSymbolTick(state.config.id, tick);
           updatePrice(tick.symbol, tick.ltp, state.config.id);
           processTick(tick.symbol, tick.ltp);
           state.lastTickAt = Date.now();
@@ -871,6 +952,7 @@ export function configureNativeFeed(config: BrokerConfig, storage: IStorage, ini
 export function stopNativeFeed(brokerConfigId: string) {
   const state = states.get(brokerConfigId);
   clearSFeedIndexSpots(brokerConfigId);
+  clearSFeedSymbolQuotes(brokerConfigId);
   if (!state) return;
   state.config = { ...state.config, isConnected: false };
   if (state.retryTimer) clearTimeout(state.retryTimer);

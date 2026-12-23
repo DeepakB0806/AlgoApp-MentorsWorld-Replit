@@ -3,6 +3,60 @@ export type KotakEntryStrikeInput = {
   source: "SFeed index spot" | "Scrip Master parity ATM";
 };
 
+export type KotakLmtPriceSource = "SFeed option tick" | "Scrip Master reference" | "REST market quote";
+
+export type KotakLmtPriceCandidate = {
+  price?: number;
+  details?: string[];
+  error?: string;
+  retryCount?: number;
+  retryDelayMs?: number;
+};
+
+export function getBufferedLimitPrice(currentPrice: number, action: string, bufferPoints: number): string {
+  if (!currentPrice || currentPrice <= 0) return "0";
+  const rawPrice = action.toUpperCase() === "BUY"
+    ? currentPrice + bufferPoints
+    : Math.max(0.05, currentPrice - bufferPoints);
+  const roundedPrice = Math.round(rawPrice * 20) / 20;
+  return roundedPrice.toFixed(2);
+}
+
+export async function resolveKotakLmtPriceSource(
+  lookups: Array<{ source: KotakLmtPriceSource; lookup: () => Promise<KotakLmtPriceCandidate> }>,
+): Promise<
+  | { success: true; source: KotakLmtPriceSource; basePrice: number; details: string[]; retryCount?: number; retryDelayMs?: number }
+  | { success: false; details: string[]; retryCount?: number; retryDelayMs?: number }
+> {
+  const failures: string[] = [];
+  for (const { source, lookup } of lookups) {
+    let candidate: KotakLmtPriceCandidate;
+    try {
+      candidate = await lookup();
+    } catch (error) {
+      failures.push(`${source} lookup failed: ${error instanceof Error ? error.message : "unknown error"}`);
+      continue;
+    }
+
+    if (Number.isFinite(candidate.price) && (candidate.price ?? 0) > 0) {
+      return {
+        success: true,
+        source,
+        basePrice: candidate.price!,
+        details: [...failures, ...(candidate.details ?? [])],
+        ...(candidate.retryCount === undefined ? {} : { retryCount: candidate.retryCount }),
+        ...(candidate.retryDelayMs === undefined ? {} : { retryDelayMs: candidate.retryDelayMs }),
+      };
+    }
+
+    failures.push(candidate.error || `${source} returned no valid positive price.`);
+    if (candidate.retryCount !== undefined) {
+      return { success: false, details: failures, retryCount: candidate.retryCount, retryDelayMs: candidate.retryDelayMs };
+    }
+  }
+  return { success: false, details: failures };
+}
+
 export function chooseKotakEntryStrikeInput(
   freshSFeedIndexValue: number | null,
   scripMasterParityAtmStrike: number | null,

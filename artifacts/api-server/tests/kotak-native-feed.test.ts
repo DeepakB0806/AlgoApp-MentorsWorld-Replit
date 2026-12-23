@@ -16,9 +16,12 @@ import {
   getNativeFeedStatus,
   getSFeedHeartbeatStatus,
   getSFeedIndexSpotDiagnostics,
+  getSFeedSymbolQuoteDiagnostics,
   requestNativeFeedReconnect,
   resolveConfiguredIndexTicker,
   resolveKotakIndexFeedSpec,
+  clearSFeedSymbolQuotes,
+  setSFeedSymbolQuoteForTesting,
   setSFeedIndexSpotForTesting,
 } from "../src/kotak-native-feed";
 
@@ -121,6 +124,47 @@ test("SFeed heartbeat recovery returns to healthy after a fresh pong", () => {
   const now = 100_000;
   assert.equal(getSFeedHeartbeatStatus(true, true, now - 46_000, now), "stale");
   assert.equal(getSFeedHeartbeatStatus(true, true, now, now), "healthy");
+});
+
+test("SFeed exact option quote cache is profile-scoped and enforces freshness", () => {
+  clearSFeedSymbolQuotes();
+  setSFeedSymbolQuoteForTesting("NIFTY27JAN22750PE", 3.8, {
+    brokerConfigId: "bc-production",
+    exchange: "nse_fo",
+    token: "59698",
+    receivedAt: 10_000,
+  });
+
+  const fresh = getSFeedSymbolQuoteDiagnostics("NIFTY27JAN22750PE", "nse_fo", "59698", {
+    brokerConfigId: "bc-production",
+    maxAgeMs: 3_000,
+    now: 12_000,
+  });
+  assert.equal(fresh.status, "fresh");
+  assert.equal(fresh.quote?.ltp, 3.8);
+  assert.equal(fresh.ageMs, 2_000);
+
+  const stale = getSFeedSymbolQuoteDiagnostics("NIFTY27JAN22750PE", "nse_fo", "59698", {
+    brokerConfigId: "bc-production",
+    maxAgeMs: 3_000,
+    now: 14_000,
+  });
+  assert.equal(stale.status, "stale");
+
+  const otherProfile = getSFeedSymbolQuoteDiagnostics("NIFTY27JAN22750PE", "nse_fo", "59698", {
+    brokerConfigId: "bc-sandbox",
+    maxAgeMs: 3_000,
+    now: 12_000,
+  });
+  assert.equal(otherProfile.status, "absent");
+
+  const otherContract = getSFeedSymbolQuoteDiagnostics("NIFTY27JAN22750CE", "nse_fo", "59698", {
+    brokerConfigId: "bc-production",
+    maxAgeMs: 3_000,
+    now: 12_000,
+  });
+  assert.equal(otherContract.status, "absent");
+  clearSFeedSymbolQuotes("bc-production");
 });
 
 test("SFeed status exposes HSI-parity connection details without leaking credentials", () => {
