@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { ExecutionLayer } from "../src/el-kotak-neo-v3";
 import {
   chooseKotakEntryStrikeInput,
@@ -112,6 +113,18 @@ test("Scrip Master fallback reports exhaustion and the last local lookup error",
   assert.equal(result.attempts, 2);
   assert.equal(result.lastError, "temporary Scrip Master read failure");
   assert.equal(calls, 2);
+});
+
+test("Current v3 preflight uses exact Scrip Master contracts and logs fallback outcomes", () => {
+  const source = readFileSync(new URL("../src/te-kotak-neo-v3.ts", import.meta.url), "utf8");
+  assert.match(source, /storage\.getSetting\("scrip_master_fallback_retry_count"\)/);
+  assert.match(source, /getNearestScripMasterExpiry\(ticker, targetExpiryDate\)/);
+  assert.match(source, /cmBuildTokenAndPriceMap\(\s*ticker,\s*exchange,\s*expiry/);
+  assert.match(source, /const cacheKey = `\$\{ctx\.ticker\}_\$\{expiryDateStr\}_\$\{targetStrike\}_\$\{leg\.type\}`/);
+  assert.match(source, /Scrip Master fallback resolved ATM .*?after \$\{scripMasterAttempts\} attempt\(s\).*?exact option LMT price still requires a REST quote/);
+  assert.match(source, /Entry held: SFeed index spot is .*?Scrip Master parity fallback failed after \$\{scripMasterAttempts\} attempt\(s\)/);
+  assert.match(source, /storage\.getSetting\("market_quote_rest_retry_count"\)/);
+  assert.match(source, /EL\.getQuote\(brokerConfig, exchange, token, \{ retryCount, retryDelayMs \}\)/);
 });
 
 test("REST quote retries use the configured market-quote attempt count without live broker access", async () => {

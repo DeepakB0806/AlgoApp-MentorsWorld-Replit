@@ -70,6 +70,15 @@ test("SFeed socket always dials the relay and never falls back to the account fe
   assert.doesNotMatch(source, /new WebSocket\(\s*feedUrl/);
 });
 
+test("SFeed reconnects through the relay, re-authenticates, and restores subscriptions", () => {
+  const source = readFileSync(new URL("../src/kotak-native-feed.ts", import.meta.url), "utf8");
+  assert.match(source, /new WebSocket\(relayConnection\.url/);
+  assert.match(source, /ws\.send\(JSON\.stringify\(buildNativeFeedAuthFrame\(ucc, sessionId\)\)\)/);
+  assert.match(source, /for \(const sub of state\.subscriptions\.values\(\)\)\s*\{\s*sendNativeSubscription\(state, sub\.exchange, sub\.token\)/);
+  assert.match(source, /for \(const idx of state\.indexSubscriptions\.values\(\)\)\s*\{\s*sendNativeIndexSubscription\(state, idx\.exchange, idx\.indexName\)/);
+  assert.match(source, /state\.retryTimer = setTimeout\(\(\) => \{\s*state\.retryTimer = undefined;\s*void connect\(state\)/);
+});
+
 test("SFeed socket errors log the already-sanitized failure reason", () => {
   const source = readFileSync(new URL("../src/kotak-native-feed.ts", import.meta.url), "utf8");
   assert.match(source, /state\.lastError = sanitizeFeedError\(error\.message, state\.config, \[relayTargetUrl, relaySecret\]\)/);

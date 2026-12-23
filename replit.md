@@ -1408,3 +1408,35 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 **Evidence:** The four files above, full diff review, 73 passing Kotak tests, changed-file typecheck scan, successful API bundle/workflow restart, SDK sync, and `git diff --check`.
 **Deviations:** None. Available authorized historical evidence was checked; the Production query was unavailable because the session required authentication, and the raw incident status remains unrecovered.
 **Unresolved blockers:** None for the implemented safety behavior. The historical Production lifecycle value remains unavailable.
+
+### [MILESTONE] Add configurable Scrip Master fallback retries — verified 2026-12-23
+
+**Task:** #430 — Kotak SFeed Relay and Fallbacks
+
+**What changed:** Added separate Trade Execution controls for local Scrip Master fallback attempts and delay, using existing `app_settings` key/value rows. The default is 3 attempts with a 50 ms delay; the first lookup is immediate, and delay applies only between failed lookups. This is separate from REST market-quote retries and HSI/order-history fill retries.
+
+**Key files:**
+- `artifacts/api-server/src/kotak-market-price.ts` — bounded validation and retry helper for local Scrip Master fallback lookups.
+- `artifacts/api-server/src/routes/admin-routes.ts` — validates the two new settings.
+- `artifacts/api-server/src/index.ts` — seeds defaults only when rows are absent.
+- `artifacts/api-server/src/te-kotak-neo-v3.ts` — applies the live settings when SFeed index spot is stale or absent and records attempts in Process Flow.
+- `artifacts/mentors-world/src/pages/settings.tsx` — shows separate Scrip Master attempt and delay controls in Trade Execution.
+- `artifacts/api-server/tests/kotak-market-price.test.ts` and `artifacts/api-server/tests/kotak-native-feed.test.ts` — cover bounds, retry behavior, fallback logging, relay-only reconnection, re-authentication, and resubscription.
+- `artifacts/mentors-world/tests/layout-regressions.test.mjs` — checks the new setting controls and source separation.
+
+**How it works:** SFeed remains the first source for a fresh index spot. If it is stale or absent, the app immediately checks the local Scrip Master cache for the target expiry and parity ATM strike, then retries that local lookup using the saved attempt/delay values. `pScripBasePrice` is only a strike-resolution input; the exact option's LMT price still requires a valid REST quote. HSI and order history remain responsible for order/fill confirmation. No new columns or migration were needed. The Development `app_settings` rows were verified as `3` and `50`; the saved values are read during each signal, without restarting the API.
+
+**Diagnostic — if this breaks, check:**
+1. Confirm the two `app_settings` rows exist and the saved values are within 1–5 attempts and 0–30000 ms.
+2. On SFeed fallback, Process Flow should show SFeed freshness, Scrip Master attempts/delay, resolved parity strike or the precise failure, and that the LMT quote still comes from REST.
+3. Run `pnpm --filter @workspace/api-server run test:kotak` and `pnpm run test:regression-gates`; 90 Kotak tests and all configured regression checks passed. The Development API bundle rebuilt and started on port 8080; SFeed authenticated and subscribed through the relay.
+4. Frontend typecheck and production build passed. API-wide typecheck still reports existing unrelated diagnostics; none referenced the changed API files. The signed-in Settings page was not visually verified because the browser showed Sign In and no disposable SuperAdmin browser state was available.
+5. No Production rows, relay settings, or orders were changed. The Production setting rows will be seeded when the updated app is published.
+6. No actual Legacy v2 execution implementation is present in the repository; `.migration-backup/server/te-kotak-neo-v3.ts` is an archived Current v3 path. Do not infer Legacy v2 pricing behavior from that backup.
+
+**Architecture Audit:** PASS
+**Plan conformance:** PARTIAL — the user explicitly added Scrip Master retry controls to the accepted Task #430 scope; this approved extension is recorded in the task completion drift reason.
+**Architecture conformance:** MATCH
+**Evidence:** Current Task #430 plan and source audit; `replit.md`; implementation files and regression tests above; Development `app_settings` query; successful API restart with relay authentication/subscription; frontend typecheck/build; 90 Kotak tests; regression gates; `git diff --check`.
+**Deviations:** User-approved addition of two Scrip Master retry settings in existing `app_settings`; no schema migration or Production write. No other deviations.
+**Unresolved blockers:** None for the implemented Development behavior. Production values await the user's publish; authenticated visual review remains unavailable without a disposable session state.
