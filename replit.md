@@ -1466,3 +1466,32 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 **Evidence:** The accepted Task #432 plan, current `replit.md`, the UI and layout-test diff, 31 layout regression tests plus the connected key-settings/dashboard tests, frontend typecheck, successful production build, and the sign-in-only preview result.
 **Deviations:** None.
 **Unresolved blockers:** None for the requested presentation change. The protected card was not visually inspected in an authenticated browser because no disposable session state was available.
+
+### [MILESTONE] Apply exact-source LMT pricing across Kotak order paths — verified 2026-12-23
+
+**Task:** #435 — Apply LMT Buffer Across Price Sources; protected entry and basket rollback were implemented under the user's explicit authorization for #438.
+
+**What changed:** Current v3 now resolves option LMT bases in priority order from a fresh profile-scoped exact SFeed tick, an exact Scrip Master contract reference, then a REST quote using the exact mapped token. Entry, basket rollback, normal close, and persistent rollback pass the selected base through the shared buffer once; PFL records source, base, buffer, final limit, and fallback details. Missing prices, invalid limits, missing tokens, or unavailable sessions do not submit an LMT order or falsely mark an exit closed.
+
+**Key files:**
+- `artifacts/api-server/src/kotak-native-feed.ts` — caches exact option ticks by broker profile, exchange, and token with freshness diagnostics.
+- `artifacts/api-server/src/cm-kotak-neo-v3.ts` — matches exact Scrip Master contract fields and returns `pScripBasePrice` only as a labelled reference.
+- `artifacts/api-server/src/kotak-market-price.ts` — contains the ordered source resolver and the shared BUY/SELL buffer calculation.
+- `artifacts/api-server/src/te-kotak-neo-v3.ts` — routes all four LMT paths through the resolver while preserving the plan order type and basket retry/state sequence.
+- `artifacts/api-server/tests/kotak-market-price.test.ts`, `artifacts/api-server/tests/kotak-native-feed.test.ts`, and `artifacts/api-server/tests/margin-sfeed-atm.test.ts` — cover waterfall, exact mapping, profile/freshness isolation, buffer rounding, path wiring, and fallback failure.
+
+**How it works:** Only an exact option-contract quote is accepted from SFeed. If none is fresh, the resolver checks the current Scrip Master row for matching symbol, token, exchange, expiry, strike, and option side; its base price is a reference, not a live quote or fill. REST is the final quote fallback. MKT orders bypass the LMT buffer. HSI and order history remain responsible for execution confirmation.
+
+**Diagnostic — if this breaks, check:**
+1. Run `pnpm --filter @workspace/api-server run test:kotak`; all 97 focused tests passed.
+2. Run `pnpm --filter @workspace/api-server run build` and `pnpm run test:regression-gates`; both passed. API typecheck still reports diagnostics in untouched files and none in the changed API files.
+3. In Process Flow, verify the selected source, exact option symbol/token, base, buffer, final limit, and any failed-source details; no zero or invented LMT should be sent.
+4. When every source fails, entries remain unplaced and exits/rollbacks remain in failure states. Confirm the Kotak lifecycle separately; a price source is not fill evidence.
+5. No Production writes, broker orders, API restart, or publish occurred.
+
+**Architecture Audit:** PASS
+**Plan conformance:** MATCH
+**Architecture conformance:** MATCH
+**Evidence:** Task #435 and the user-authorized #438 scope, current `replit.md`, Current v3 source diff, 97 Kotak tests, API bundle build, regression gates, and `git diff --check`.
+**Deviations:** None. No schema fields, migrations, public API changes, or Production operations were introduced.
+**Unresolved blockers:** None for the implementation. API-wide TypeScript diagnostics remain in untouched files; the repository's `replit.md` allows these legacy errors within task scope.

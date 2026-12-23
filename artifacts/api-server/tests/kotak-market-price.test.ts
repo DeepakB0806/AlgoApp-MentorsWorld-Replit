@@ -116,6 +116,32 @@ test("LMT source selection uses REST after missing Scrip Master data and fails w
   });
 });
 
+test("protected entry and basket rollback use the shared exact-price resolver before buffered LMT placement", () => {
+  const teSource = readFileSync(new URL("../src/te-kotak-neo-v3.ts", import.meta.url), "utf8");
+  const protectedStart = teSource.indexOf("// 🔒 LOCKED BLOCK START — Invariant [5]:");
+  const protectedEnd = teSource.indexOf("// 🔒 LOCKED BLOCK END", protectedStart);
+  assert.ok(protectedStart >= 0 && protectedEnd > protectedStart, "Invariant [5] block should be present");
+  const protectedBlock = teSource.slice(protectedStart, protectedEnd);
+
+  const entryStart = protectedBlock.indexOf("let basePriceForLimit");
+  const entryEnd = protectedBlock.indexOf("const orderResult = await EL.placeOrder", entryStart);
+  const entryPricing = protectedBlock.slice(entryStart, entryEnd);
+  assert.match(entryPricing, /if \(isOptionExchange\(ctx\.exchange\) && resolved\.priceMode === "LMT"\)/);
+  assert.match(entryPricing, /getKotakLmtPriceBase\(storage, brokerConfig, ctx\.exchange, resolved\.tradingSymbol\)/);
+  assert.match(entryPricing, /getBufferedLimitPrice\(basePriceForLimit, leg\.action, bufferPoints\)/);
+  assert.match(entryPricing, /No valid exact-contract LMT price for/);
+  assert.match(protectedBlock.slice(entryEnd), /priceType: mapPriceType\(resolved\.priceMode\)/);
+
+  const rollbackStart = protectedBlock.indexOf("let rbBasePriceForLimit");
+  const rollbackEnd = protectedBlock.indexOf("const rbResult = await EL.placeOrder", rollbackStart);
+  const rollbackPricing = protectedBlock.slice(rollbackStart, rollbackEnd);
+  assert.match(rollbackPricing, /if \(isOptionExchange\(ctx\.exchange\) && rbPriceMode === "LMT"\)/);
+  assert.match(rollbackPricing, /getKotakLmtPriceBase\(storage, brokerConfig, ctx\.exchange, landed\.tradingSymbol\)/);
+  assert.match(rollbackPricing, /getBufferedLimitPrice\(rbBasePriceForLimit, reverseAction, rbBufferPoints\)/);
+  assert.match(rollbackPricing, /no rollback order was sent/);
+  assert.match(protectedBlock.slice(rollbackEnd), /priceType: mapPriceType\(rbPriceMode\)/);
+});
+
 test("market quote retry settings validate bounded integer values", () => {
   assert.deepEqual(validateMarketQuoteRetrySetting("market_quote_rest_retry_count", "3"), {
     kind: "valid",
