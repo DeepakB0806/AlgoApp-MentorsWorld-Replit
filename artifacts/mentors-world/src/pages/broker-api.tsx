@@ -3478,7 +3478,7 @@ function SFeedHealthCard() {
             </div>
             <div className="min-w-0">
               <CardTitle className="flex items-center gap-2 text-base">
-                Kotak Neo SFeed Connection Health
+                SFeed Connection Health
               </CardTitle>
               <CardDescription className="text-xs">
                 Native market-data WebSocket · heartbeat confirms transport only, not live market ticks
@@ -3503,7 +3503,7 @@ function SFeedHealthCard() {
                     data-testid={`text-sfeed-${feed.brokerConfigId}-summary`}
                   >
                     {index > 0 && <span className="text-muted-foreground"> · </span>}
-                    {feed.brokerProfileName || "Unnamed Kotak profile"} {connectionLabel(feed)}
+                    {connectionLabel(feed)}
                   </span>
                 ))}
               </span>

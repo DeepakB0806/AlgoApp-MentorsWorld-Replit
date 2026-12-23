@@ -356,14 +356,19 @@ test("WebSocket Test Harness uses SFeed status and keeps HSM credentials out of 
   assert.doesNotMatch(adminRoutes, /\/api\/admin\/broker-credentials\/active/);
 });
 
-test("SFeed headings and compact summaries identify saved profiles rather than API versions", async () => {
+test("SFeed card uses a generic title and keeps saved profile names in expanded details", async () => {
   const source = await readSource("pages/broker-api.tsx");
   const start = source.indexOf("function SFeedHealthCard()");
   const end = source.indexOf("\nfunction ", start + 1);
   assert.notEqual(start, -1);
   assert.notEqual(end, -1);
   const card = source.slice(start, end);
-  assert.equal((card.match(/\{feed\.brokerProfileName \|\| "Unnamed Kotak profile"\}/g) ?? []).length, 2);
+  const header = card.slice(0, card.indexOf("{expanded && <CardContent"));
+  assert.match(header, /SFeed Connection Health/);
+  assert.doesNotMatch(header, /Kotak Neo SFeed Connection Health|feed\.brokerProfileName/);
+  assert.equal((card.match(/\{feed\.brokerProfileName \|\| "Unnamed Kotak profile"\}/g) ?? []).length, 1);
+  assert.match(card, /data-testid=\{`text-sfeed-\$\{feed\.brokerConfigId\}-summary`\}[\s\S]*?\{connectionLabel\(feed\)\}/);
+  assert.match(card, /<p className="font-semibold text-sm break-words \[overflow-wrap:anywhere\]">\{feed\.brokerProfileName \|\| "Unnamed Kotak profile"\}<\/p>/);
   assert.doesNotMatch(card, /versionLabel|feed\.apiVersion/);
   assert.match(card, /key=\{feed\.brokerConfigId\}/);
   assert.match(card, /feeds\.length === 0/);
@@ -391,6 +396,7 @@ test("HSI and SFeed collapsed health headers share a compact responsive layout",
   assert.match(sfeedHeader, /feeds\.map\(\(feed, index\)/);
   assert.match(sfeedHeader, /connectionLabel\(feed\)/);
   assert.match(sfeedHeader, /data-testid=\{`text-sfeed-\$\{feed\.brokerConfigId\}-summary`\}/);
+  assert.doesNotMatch(sfeedHeader, /feed\.brokerProfileName/);
   assert.match(sfeedHeader, /aria-label=\{summary\}/);
   assert.doesNotMatch(sfeedHeader, /<Badge[^>]+data-testid="badge-sfeed-summary"/);
 });
