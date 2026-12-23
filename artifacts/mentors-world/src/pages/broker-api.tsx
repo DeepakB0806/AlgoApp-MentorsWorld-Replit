@@ -469,7 +469,7 @@ function KotakTestHarnessCard({ brokerConfigs }: { brokerConfigs: BrokerConfigVi
                       className="break-all text-[11px] text-muted-foreground"
                       data-testid={`text-sfeed-server-${feed.brokerConfigId}`}
                     >
-                      <span className="font-medium">SFeed server:</span>{" "}
+                      <span className="font-medium">SFeed server address:</span>{" "}
                       {feed.feedServer ?? (feed.endpointConfigured ? "Unavailable" : "Not configured")}
                     </div>
                     <div

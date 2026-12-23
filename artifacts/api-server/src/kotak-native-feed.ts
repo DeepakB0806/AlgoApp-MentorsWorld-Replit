@@ -942,7 +942,13 @@ function getNativeFeedServer(feedUrl?: string | null): string | null {
   try {
     const endpoint = new URL(feedUrl);
     if (endpoint.protocol !== "ws:" && endpoint.protocol !== "wss:") return null;
-    return endpoint.host || null;
+    if (!endpoint.host) return null;
+
+    // Show the public endpoint used for SFeed diagnostics, but never expose
+    // account-specific URL paths, embedded credentials, or query parameters.
+    // Kotak's standard /realtime path is safe and useful to identify.
+    const safePath = endpoint.pathname.toLowerCase() === "/realtime" ? "/realtime" : "";
+    return `${endpoint.protocol}//${endpoint.host}${safePath}`;
   } catch {
     return null;
   }

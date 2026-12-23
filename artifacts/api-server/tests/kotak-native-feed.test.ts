@@ -123,7 +123,7 @@ test("SFeed status exposes HSI-parity connection details without leaking credent
   assert.equal(feed.lastDisconnectedAt, null);
   assert.equal(feed.reconnectDelayMs, 0);
   assert.equal(feed.endpointConfigured, true);
-  assert.equal(feed.feedServer, "feed.example.test:9443");
+  assert.equal(feed.feedServer, "wss://feed.example.test:9443");
   assert.deepEqual(feed.connectionHistory, []);
   assert.equal(feed.heartbeatStatus, "disconnected");
   assert.equal(feed.lastTickAt, null);
@@ -141,6 +141,18 @@ test("SFeed status exposes HSI-parity connection details without leaking credent
   ]) {
     assert.equal(serialized.includes(secret), false);
   }
+});
+
+test("SFeed status shows the public realtime endpoint without URL credentials or query values", () => {
+  const config = {
+    id: "broker-config-realtime-test",
+    brokerName: "kotak_neo",
+    isConnected: false,
+    feedUrl: "wss://user:password@feed.kotaksecurities.com:9443/realtime?sid=private-session",
+  };
+  const feed = getNativeFeedStatus([config as any]).feeds[0];
+
+  assert.equal(feed.feedServer, "wss://feed.kotaksecurities.com:9443/realtime");
 });
 
 test("SFeed distinguishes saved profile names even when API versions match", () => {
