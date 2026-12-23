@@ -1440,3 +1440,29 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 **Evidence:** Current Task #430 plan and source audit; `replit.md`; implementation files and regression tests above; Development `app_settings` query; successful API restart with relay authentication/subscription; frontend typecheck/build; 90 Kotak tests; regression gates; `git diff --check`.
 **Deviations:** User-approved addition of two Scrip Master retry settings in existing `app_settings`; no schema migration or Production write. No other deviations.
 **Unresolved blockers:** None for the implemented Development behavior. Production values await the user's publish; authenticated visual review remains unavailable without a disposable session state.
+
+### [MILESTONE] Simplify SFeed health card labels — verified 2026-12-23
+
+**Task:** #432 — Simplify SFeed Health Card Labels
+
+**What changed:** Renamed the SFeed card to “SFeed Connection Health” and removed saved broker profile names from the collapsed status summary. Expanded per-profile diagnostics still show each saved profile name; the API response, saved names, SFeed state calculations, and HSI card remain unchanged.
+
+**Key files:**
+- `artifacts/mentors-world/src/pages/broker-api.tsx` — changed only the SFeed card title and collapsed status labels.
+- `artifacts/mentors-world/tests/layout-regressions.test.mjs` — asserts generic collapsed labels, retained expanded profile names, and responsive header layout.
+- `replit.md` — records this completion audit.
+
+**How it works:** The collapsed header renders each profile's health label without the saved profile name. Expanding the card still shows the saved name alongside that profile's detailed diagnostics.
+
+**Diagnostic — if this breaks, check:**
+1. Run `pnpm --filter @workspace/mentors-world run test:ui-layout`; the layout assertions and related UI checks passed.
+2. Run `pnpm --filter @workspace/mentors-world run typecheck` and `PORT=18772 BASE_PATH=/ pnpm --filter @workspace/mentors-world run build`; both passed.
+3. The browser screenshot of `/broker-api` showed Sign In. Authenticated visual verification was unavailable without a disposable session state; authenticated route tests were skipped, and production authentication was not bypassed.
+4. No API, database, saved profile, feed behavior, or HSI changes were made. Follow-ups were proposed for collapsed multi-profile warning clarity (#436) and signed-in browser verification (#437).
+
+**Architecture Audit:** PASS
+**Plan conformance:** MATCH
+**Architecture conformance:** MATCH
+**Evidence:** The accepted Task #432 plan, current `replit.md`, the UI and layout-test diff, 31 layout regression tests plus the connected key-settings/dashboard tests, frontend typecheck, successful production build, and the sign-in-only preview result.
+**Deviations:** None.
+**Unresolved blockers:** None for the requested presentation change. The protected card was not visually inspected in an authenticated browser because no disposable session state was available.
