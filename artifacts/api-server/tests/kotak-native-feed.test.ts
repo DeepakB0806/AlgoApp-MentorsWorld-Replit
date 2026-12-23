@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   buildNativeFeedSubscriptionFrame,
   buildNativeFeedAuthFrame,
@@ -29,7 +30,7 @@ test("native feed auth uses the session ID rather than the REST access token", (
   assert.equal(frame.format, "native_batch");
 });
 
-test("SFeed relay converts secure Key Settings into a WSS tunnel and keeps headers relay-only", () => {
+test("SFeed relay converts Key Settings into the matching WS scheme and keeps headers relay-only", () => {
   const route = buildSFeedRelayConnection(
     "wss://e41.kotaksecurities.com/realtime?feed=account-session",
     "https://relay.example.test:8443",
@@ -42,16 +43,22 @@ test("SFeed relay converts secure Key Settings into a WSS tunnel and keeps heade
   assert.equal(route.headers["x-relay-secret"], "relay-secret");
 });
 
-test("SFeed relay rejects insecure HTTP settings and does not create a direct route", () => {
+test("SFeed relay maps the current HTTP setting to WS", () => {
   const route = buildSFeedRelayConnection(
     "wss://e41.kotaksecurities.com/realtime",
     "http://relay.example.test:8080",
     "relay-secret",
   );
-  assert.deepEqual(route, {
-    ok: false,
-    error: "SFeed relay requires a root HTTPS URL without embedded credentials",
-  });
+  assert.equal(route.ok, true);
+  if (!route.ok) return;
+  assert.equal(route.url, "ws://relay.example.test:8080/realtime");
+  assert.equal(route.headers["x-target-url"], "wss://e41.kotaksecurities.com/realtime");
+});
+
+test("SFeed socket always dials the relay and never falls back to the account feed", () => {
+  const source = readFileSync(new URL("../src/kotak-native-feed.ts", import.meta.url), "utf8");
+  assert.match(source, /new WebSocket\(relayConnection\.url/);
+  assert.doesNotMatch(source, /new WebSocket\(\s*feedUrl/);
 });
 
 test("SFeed relay rejects non-Kotak targets and missing relay secrets", () => {

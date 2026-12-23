@@ -5,6 +5,8 @@ description: User-confirmed status of Kotak's old HSM and the active HSI/native 
 
 Kotak has discontinued HSM, while HSI is functional. The native market-data feed is a separate WebSocket that uses Kotak's account-specific feed URL and session `sid`; do not treat HSI authentication as proof that the native market feed is connected.
 
-**Why:** The broker login and HSI can succeed while market-data ticks remain unavailable until the separate native feed URL, session ID, and subscription flow are correct.
+The user confirms the Bangalore relay supports HTTP and WSS, and that HSI and HSM have already used it. Distinguish the app-to-relay scheme from the relay-to-Kotak target: an HTTP listener can accept a WS upgrade and proxy the account's WSS feed, while an HTTPS probe only tests TLS on that listener.
 
-**How to apply:** Keep legacy HSM startup stopped. Validate HSI and the native market feed independently; for the native feed, confirm Kotak auth acknowledgement and a subscribed tick rather than relying on socket-open status alone.
+**Why:** The broker login and HSI can succeed while market-data ticks remain unavailable until the separate native feed URL, session ID, and subscription flow are correct. Confusing plain-HTTP relay ingress with WSS proxy support leads to incorrect conclusions about the existing relay.
+
+**How to apply:** Keep legacy HSM startup stopped. Follow the established HSI/HSM relay URL conversion for SFeed, but validate the native feed independently: confirm Kotak auth acknowledgement and a subscribed tick rather than relying on socket-open status alone. Inspect the current relay implementation before claiming upstream TLS verification or relay-header filtering.
