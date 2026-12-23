@@ -472,6 +472,17 @@ function KotakTestHarnessCard({ brokerConfigs }: { brokerConfigs: BrokerConfigVi
                       <span className="font-medium">SFeed server:</span>{" "}
                       {feed.feedServer ?? (feed.endpointConfigured ? "Unavailable" : "Not configured")}
                     </div>
+                    <div
+                      className="text-[11px] text-muted-foreground"
+                      data-testid={`text-sfeed-route-${feed.brokerConfigId}`}
+                    >
+                      <span className="font-medium">Connection route:</span>{" "}
+                      {feed.connectionMode === "relay"
+                        ? "Bangalore relay only"
+                        : feed.connectionMode === "direct"
+                          ? "Direct — Development server needs relay update"
+                          : "Not established"}
+                    </div>
                     <div className="flex flex-wrap justify-between gap-x-3 text-[11px] text-muted-foreground">
                       <span>Heartbeat: {feed.heartbeatStatus.replaceAll("_", " ")}</span>
                       <span>Last tick: {fmtTime(feed.lastTickAt ?? undefined)}</span>
@@ -3257,7 +3268,7 @@ interface SFeedStatus {
   runningInstanceCount: number;
   connectedInstanceCount: number;
   authenticatedInstanceCount: number;
-  connectionMode: "relay" | null;
+  connectionMode: "relay" | "direct" | null;
   connecting: boolean;
   reconnecting: boolean;
   reconnectDelayMs: number;

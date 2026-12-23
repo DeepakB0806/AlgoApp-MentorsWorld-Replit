@@ -340,6 +340,8 @@ test("WebSocket Test Harness uses SFeed status and keeps HSM credentials out of 
   assert.match(harness, /hidden=\{!isHarnessExpanded\}/);
   assert.match(harness, /target: "hsi"/);
   assert.match(harness, /Uses the existing server connection; no extra socket is opened/);
+  assert.match(harness, /Connection route:/);
+  assert.match(harness, /Bangalore relay only/);
   assert.doesNotMatch(harness, /hsm/i);
   assert.match(demo, /Kotak SFeed Test Harness/);
   assert.doesNotMatch(demo, /hsm|hslib|accessToken|sessionId/i);
