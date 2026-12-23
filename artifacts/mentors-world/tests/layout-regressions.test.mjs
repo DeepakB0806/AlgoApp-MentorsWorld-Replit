@@ -242,6 +242,16 @@ test("Settings nests the archived Kotak card under Other Settings", async () => 
   assert.match(source, /data-testid="panel-archived-broker-api-kotak"/);
 });
 
+test("Trading Execution keeps REST market quote retries separate from fill retries", async () => {
+  const source = await readSource("pages/settings.tsx");
+  assert.match(source, /REST Market Quote Retry Attempts/);
+  assert.match(source, /REST Market Quote Retry Delay/);
+  assert.match(source, /market_quote_rest_retry_count/);
+  assert.match(source, /market_quote_rest_retry_delay_ms/);
+  assert.match(source, /fill_price_rest_retry_count/);
+  assert.match(source, /HSI and order-history fill confirmation/);
+});
+
 test("Broker API health cards keep separate Kotak API version visibility", async () => {
   const source = await readSource("pages/broker-api.tsx");
   assert.match(source, /status-by-version/);

@@ -955,6 +955,8 @@ function GeneralTradingSettings() {
   const [fitCheckTimeValue, setFitCheckTimeValue] = useState<string>("09:15");
   const [fillRetryCount, setFillRetryCount] = useState<string>("3");
   const [fillRetryDelayMs, setFillRetryDelayMs] = useState<string>("2000");
+  const [marketQuoteRetryCount, setMarketQuoteRetryCount] = useState<string>("3");
+  const [marketQuoteRetryDelayMs, setMarketQuoteRetryDelayMs] = useState<string>("1000");
   const { toast } = useToast();
 
   const { data: setting, isLoading } = useQuery<{ key: string; value: string | null }>({
@@ -1003,6 +1005,14 @@ function GeneralTradingSettings() {
 
   const { data: fillRetryDelaySetting, isLoading: fillRetryDelayLoading } = useQuery<{ key: string; value: string | null }>({
     queryKey: ["/api/settings/fill_price_rest_retry_delay_ms"],
+  });
+
+  const { data: marketQuoteRetryCountSetting, isLoading: marketQuoteRetryCountLoading } = useQuery<{ key: string; value: string | null }>({
+    queryKey: ["/api/settings/market_quote_rest_retry_count"],
+  });
+
+  const { data: marketQuoteRetryDelaySetting, isLoading: marketQuoteRetryDelayLoading } = useQuery<{ key: string; value: string | null }>({
+    queryKey: ["/api/settings/market_quote_rest_retry_delay_ms"],
   });
 
   useEffect(() => {
@@ -1098,6 +1108,22 @@ function GeneralTradingSettings() {
       setFillRetryDelayMs("2000");
     }
   }, [fillRetryDelaySetting, fillRetryDelayLoading]);
+
+  useEffect(() => {
+    if (marketQuoteRetryCountSetting?.value !== undefined && marketQuoteRetryCountSetting?.value !== null) {
+      setMarketQuoteRetryCount(marketQuoteRetryCountSetting.value);
+    } else if (!marketQuoteRetryCountLoading) {
+      setMarketQuoteRetryCount("3");
+    }
+  }, [marketQuoteRetryCountSetting, marketQuoteRetryCountLoading]);
+
+  useEffect(() => {
+    if (marketQuoteRetryDelaySetting?.value !== undefined && marketQuoteRetryDelaySetting?.value !== null) {
+      setMarketQuoteRetryDelayMs(marketQuoteRetryDelaySetting.value);
+    } else if (!marketQuoteRetryDelayLoading) {
+      setMarketQuoteRetryDelayMs("1000");
+    }
+  }, [marketQuoteRetryDelaySetting, marketQuoteRetryDelayLoading]);
 
   const saveMutation = useMutation({
     mutationFn: async () => {
@@ -1287,6 +1313,42 @@ function GeneralTradingSettings() {
     },
   });
 
+  const saveMarketQuoteRetryCountMutation = useMutation({
+    mutationFn: async () => {
+      const count = Number(marketQuoteRetryCount);
+      if (!Number.isInteger(count) || count < 1 || count > 5) {
+        throw new Error("Enter a whole number between 1 and 5");
+      }
+      const res = await apiRequest("POST", "/api/settings/market_quote_rest_retry_count", { value: String(count) });
+      return res.json();
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/settings/market_quote_rest_retry_count"] });
+      toast({ title: "Saved", description: "REST market quote retry attempts updated." });
+    },
+    onError: (err: any) => {
+      toast({ title: "Error", description: err.message, variant: "destructive" });
+    },
+  });
+
+  const saveMarketQuoteRetryDelayMutation = useMutation({
+    mutationFn: async () => {
+      const delayMs = Number(marketQuoteRetryDelayMs);
+      if (!Number.isInteger(delayMs) || delayMs < 0 || delayMs > 30_000) {
+        throw new Error("Enter a whole number from 0 to 30000 ms");
+      }
+      const res = await apiRequest("POST", "/api/settings/market_quote_rest_retry_delay_ms", { value: String(delayMs) });
+      return res.json();
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/settings/market_quote_rest_retry_delay_ms"] });
+      toast({ title: "Saved", description: "REST market quote retry delay updated." });
+    },
+    onError: (err: any) => {
+      toast({ title: "Error", description: err.message, variant: "destructive" });
+    },
+  });
+
   return (
     <Card data-testid="card-general-trading-settings">
       <CardHeader>
@@ -1299,7 +1361,7 @@ function GeneralTradingSettings() {
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-6">
-        {isLoading || shortfallLoading || rollbackLoading || maxCloseRetryLoading || bufferLoading || orderDelayLoading || syncClockLoading || intradayIntervalLoading || marginCalcTimeLoading || fitCheckTimeLoading || fillRetryCountLoading || fillRetryDelayLoading ? (
+        {isLoading || shortfallLoading || rollbackLoading || maxCloseRetryLoading || bufferLoading || orderDelayLoading || syncClockLoading || intradayIntervalLoading || marginCalcTimeLoading || fitCheckTimeLoading || fillRetryCountLoading || fillRetryDelayLoading || marketQuoteRetryCountLoading || marketQuoteRetryDelayLoading ? (
           <div className="text-center py-8 text-muted-foreground">Loading...</div>
         ) : (
           <>
@@ -1486,6 +1548,70 @@ function GeneralTradingSettings() {
                 disabled={saveFillRetryDelayMutation.isPending}
               >
                 {saveFillRetryDelayMutation.isPending ? "Saving..." : "Save"}
+              </Button>
+            </div>
+
+            <div className="space-y-3 pt-2 border-t">
+              <Label htmlFor="input-market-quote-retry-count">
+                REST Market Quote Retry Attempts
+              </Label>
+              <p className="text-sm text-muted-foreground">
+                Retries the exact-option REST LTP used after SFeed or Scrip Master has resolved the contract for basket limit pricing. This is separate from HSI and order-history fill confirmation.
+              </p>
+              <div className="flex items-center gap-3 max-w-xs">
+                <span className="text-xs font-semibold text-amber-600 dark:text-amber-400 whitespace-nowrap">Kotak Neo</span>
+                <Input
+                  id="input-market-quote-retry-count"
+                  data-testid="input-market-quote-retry-count"
+                  type="number"
+                  min="1"
+                  max="5"
+                  step="1"
+                  value={marketQuoteRetryCount}
+                  onChange={(e) => setMarketQuoteRetryCount(e.target.value)}
+                  placeholder="3"
+                />
+                <span className="text-sm text-muted-foreground whitespace-nowrap">attempts</span>
+              </div>
+              <p className="text-xs text-muted-foreground">Default 3; valid range 1–5. SFeed/Scrip Master strike resolution does not replace the live option quote required for an LMT price.</p>
+              <Button
+                data-testid="button-save-market-quote-retry-count"
+                onClick={() => saveMarketQuoteRetryCountMutation.mutate()}
+                disabled={saveMarketQuoteRetryCountMutation.isPending}
+              >
+                {saveMarketQuoteRetryCountMutation.isPending ? "Saving..." : "Save"}
+              </Button>
+            </div>
+
+            <div className="space-y-3 pt-2 border-t">
+              <Label htmlFor="input-market-quote-retry-delay">
+                REST Market Quote Retry Delay
+              </Label>
+              <p className="text-sm text-muted-foreground">
+                Delay between exact-option REST LTP attempts after SFeed or Scrip Master has resolved the contract. This does not change the separate HSI-to-order-history fill retry settings.
+              </p>
+              <div className="flex items-center gap-3 max-w-xs">
+                <span className="text-xs font-semibold text-amber-600 dark:text-amber-400 whitespace-nowrap">Kotak Neo</span>
+                <Input
+                  id="input-market-quote-retry-delay"
+                  data-testid="input-market-quote-retry-delay"
+                  type="number"
+                  min="0"
+                  max="30000"
+                  step="250"
+                  value={marketQuoteRetryDelayMs}
+                  onChange={(e) => setMarketQuoteRetryDelayMs(e.target.value)}
+                  placeholder="1000"
+                />
+                <span className="text-sm text-muted-foreground whitespace-nowrap">ms</span>
+              </div>
+              <p className="text-xs text-muted-foreground">Default 1000ms; valid range 0–30000ms. Zero retries immediately without a delay.</p>
+              <Button
+                data-testid="button-save-market-quote-retry-delay"
+                onClick={() => saveMarketQuoteRetryDelayMutation.mutate()}
+                disabled={saveMarketQuoteRetryDelayMutation.isPending}
+              >
+                {saveMarketQuoteRetryDelayMutation.isPending ? "Saving..." : "Save"}
               </Button>
             </div>
 

@@ -38,6 +38,7 @@ import {
   saveAppManagedKeys,
   type AppManagedKeyName,
 } from "../key-settings";
+import { validateMarketQuoteRetrySetting } from "../kotak-market-price";
 import { sanitizeTradeFailureMessage } from "../webhook-trade-audit";
 
 const errorRouteInput = insertErrorRoutingSchema.extend({
@@ -229,13 +230,21 @@ export function registerAdminRoutes(app: Express, storage: IStorage) {
         return;
       }
       if (req.params.key === LEGACY_V2_ARCHIVED_SETTING || req.params.key === LEGACY_V2_HISTORY_SETTING) {
-        return res.status(409).json({ error: "Legacy v2 archive state is managed only by the archive and restore actions." });
+        res.status(409).json({ error: "Legacy v2 archive state is managed only by the archive and restore actions." });
+        return;
       }
       const { value } = req.body;
       if (typeof value !== "string") {
-        return res.status(400).json({ error: "Value must be a string" });
+        res.status(400).json({ error: "Value must be a string" });
+        return;
       }
-      const setting = await storage.setSetting(req.params.key, value);
+      const quoteRetryValidation = validateMarketQuoteRetrySetting(req.params.key, value);
+      if (quoteRetryValidation.kind === "invalid") {
+        res.status(400).json({ error: quoteRetryValidation.error });
+        return;
+      }
+      const savedValue = quoteRetryValidation.kind === "valid" ? quoteRetryValidation.value : value;
+      const setting = await storage.setSetting(req.params.key, savedValue);
       if (req.params.key === "scrip_master_sync_time") {
         rescheduleScripMasterSync(storage).catch(err =>
           console.error(`[SCRIP-MASTER] Failed to reschedule after settings save: ${err}`)

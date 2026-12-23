@@ -25,6 +25,8 @@ import {
   getTargetExpiry,
 } from "./option-symbol-builder";
 import { liveContractCache, brokerSymbolToTokenMap } from "./smc-kotak-neo-v3";
+import { cmBuildTokenAndPriceMap } from "./cm-kotak-neo-v3";
+import { chooseKotakEntryStrikeInput } from "./kotak-market-price";
 import {
   registerOrderCallbackForConfig,
   deregisterOrderCallbackForConfig,
@@ -34,7 +36,10 @@ import {
 } from "./hsi-kotak-neo";
 import { subscribe as subscribeMarketData } from "./md-kotak-neo-v3";
 import { registerNewTrail } from "./tsl-kotak-neo-v3";
-import { getNativeFeedStatus } from "./kotak-native-feed";
+import {
+  getSFeedIndexSpotDiagnostics,
+  subscribeNativeIndex,
+} from "./kotak-native-feed";
 import { routeBrokerFailure, type ErrorRouteContext } from "./kotak-error-routing";
 import { safeErrorMessage, type KotakFailure } from "./kotak-error-policy";
 import {
@@ -401,35 +406,10 @@ export async function processTradeSignal(
     results.push({ success: false, action: "hold", broker: bc?.brokerName || "unknown", planId: plan.id, message: msg });
   }
 
-  const nativeFeedByConfig = new Map(getNativeFeedStatus().feeds.map((feed) => [feed.brokerConfigId, feed]));
-  const blockedForFeedRisk = new Set<string>();
-  for (const plan of plans.filter(p => p.autoResume !== false)) {
-    const bc = brokerConfigs.get(plan.brokerConfigId!);
-    if (bc?.brokerName !== "kotak_neo") continue;
-    const feed = nativeFeedByConfig.get(bc.id);
-    let freshRestQuoteAvailable = false;
-    if (!feed || feed.status === "critical") {
-      const token = brokerSymbolToTokenMap.get(plan.ticker || "");
-      if (token && plan.exchange) {
-        try {
-          const quote = await EL.getQuote(bc, EL.mapExchange(plan.exchange), token);
-          freshRestQuoteAvailable = !!quote.success && Number(quote.ltp) > 0;
-        } catch {
-          freshRestQuoteAvailable = false;
-        }
-      }
-    }
-    if ((!feed || feed.status === "critical") && !freshRestQuoteAvailable) {
-      blockedForFeedRisk.add(plan.id);
-      const reason = feed?.lastError || feed?.riskReasons?.join("; ") || "No validated native-feed tick is available; market-feed risk is critical";
-      const msg = `New entry blocked by Kotak feed risk (${reason})`;
-      logPFL(plan, bc.brokerName, webhookData, "held", msg, { resolvedAction: signalContext?.resolvedAction, ticker: plan.ticker || "", exchange: plan.exchange || "" });
-      results.push({ success: false, action: "hold", broker: bc.brokerName, planId: plan.id, message: msg });
-    } else if (freshRestQuoteAvailable) {
-      logPFL(plan, bc.brokerName, webhookData, "info", "Native feed risk is elevated; fresh Kotak REST quote validated as fallback", { resolvedAction: signalContext?.resolvedAction, ticker: plan.ticker || "", exchange: plan.exchange || "" });
-    }
-  }
-  const gateablePlans = plans.filter(p => p.autoResume !== false && !blockedForFeedRisk.has(p.id));
+  // Market-price safety is checked after the plan's legs and expiry are known.
+  // The earlier feed gate looked up the underlying ticker in an option-token map,
+  // so it could block before resolving the exact contract needed for a REST quote.
+  const gateablePlans = plans.filter(p => p.autoResume !== false);
 
   // #183: Read available capital from DB snapshots (refreshed by Capital Manager at 09:00 IST)
   // E10+E20: missing/zero snapshot → Infinity = no gate
@@ -599,6 +579,54 @@ function logPFL(plan: StrategyPlan, broker: string, data: WebhookData, actionTak
   });
 }
 
+function parseBoundedRetrySetting(value: string | null | undefined, fallback: number, min: number, max: number): number {
+  if (value == null || value.trim() === "") return fallback;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed)) return fallback;
+  return Math.min(max, Math.max(min, parsed));
+}
+
+async function getKotakMarketQuote(
+  storage: IStorage,
+  brokerConfig: BrokerConfig,
+  exchange: string,
+  token: string,
+): Promise<{ result: Awaited<ReturnType<typeof EL.getQuote>>; retryCount: number; retryDelayMs: number }> {
+  const [retryCountSetting, retryDelaySetting] = await Promise.all([
+    storage.getSetting("market_quote_rest_retry_count"),
+    storage.getSetting("market_quote_rest_retry_delay_ms"),
+  ]);
+  const retryCount = parseBoundedRetrySetting(retryCountSetting?.value, 3, 1, 5);
+  const retryDelayMs = parseBoundedRetrySetting(retryDelaySetting?.value, 1_000, 0, 30_000);
+  const result = await EL.getQuote(brokerConfig, exchange, token, { retryCount, retryDelayMs });
+  return { result, retryCount, retryDelayMs };
+}
+
+function getNearestScripMasterExpiry(ticker: string, targetExpiryDate: string): string | null {
+  const targetTime = Date.parse(`${targetExpiryDate}T00:00:00Z`);
+  if (!Number.isFinite(targetTime)) return null;
+  const normalizedTicker = ticker.trim().toUpperCase();
+  const todayIST = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+  const todayTime = Date.parse(`${todayIST}T00:00:00Z`);
+  let closestDate: string | null = null;
+  let closestDistance = Infinity;
+
+  for (const key of liveContractCache.keys()) {
+    const [keyTicker, expiryDate] = key.split("_");
+    if (keyTicker?.toUpperCase() !== normalizedTicker || !/^\d{4}-\d{2}-\d{2}$/.test(expiryDate || "")) continue;
+    const expiryTime = Date.parse(`${expiryDate}T00:00:00Z`);
+    if (!Number.isFinite(expiryTime) || expiryTime < todayTime) continue;
+    const distance = Math.abs(expiryTime - targetTime);
+    if (distance <= 3 * 24 * 60 * 60 * 1000 && distance < closestDistance) {
+      closestDate = expiryDate;
+      closestDistance = distance;
+    }
+  }
+  return closestDate;
+}
+
+const ENTRY_SAFE_SFEED_TICK_MAX_AGE_MS = 3_000;
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // TRADE ROUTING
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -627,7 +655,7 @@ async function executeTradeForPlan(
 
   const broker = brokerConfig.brokerName;
   const signalType = data.signalType;
-  const price = Number(data.price) || 0;
+  let price = Number(data.price) || 0;
   const ticker = plan.ticker || data.indices || signalContext?.parentTicker || "UNKNOWN";
   const exchange = plan.exchange || data.exchange || signalContext?.parentExchange;
   const resolvedAction = signalContext?.resolvedAction || "N/A";
@@ -728,13 +756,91 @@ async function executeTradeForPlan(
     console.log(`[TE] Resolved target expiry: ${expiryDay} + ${expiryType} + offset=${weekOffset} → ${targetExpiryDate}`);
   }
 
+  const actionForPrice = signalContext?.resolvedAction
+    || (signalType === "buy" ? "ENTRY" : signalType === "sell" ? "EXIT" : "HOLD");
+  const strikeNeedsSpot = actionForPrice === "ENTRY"
+    && broker === "kotak_neo"
+    && normalizeKotakApiVersion(brokerConfig.apiVersion) === "v3_current"
+    && isOptionExchange(exchange)
+    && [...legs, ...neutralLegs].some((leg) =>
+      (leg.type === "CE" || leg.type === "PE") && isStrikeSpec(leg.strike),
+    );
+  let marketSpotSource = "signal price";
+  if (strikeNeedsSpot) {
+    subscribeNativeIndex(ticker, brokerConfig.id);
+    const spot = getSFeedIndexSpotDiagnostics(ticker, {
+      brokerConfigId: brokerConfig.id,
+      now: Date.now(),
+      maxAgeMs: ENTRY_SAFE_SFEED_TICK_MAX_AGE_MS,
+    });
+    const candidateSFeedValue = spot.spot?.value;
+    const freshSFeedValue = spot.status === "fresh"
+      && typeof candidateSFeedValue === "number"
+      && Number.isFinite(candidateSFeedValue)
+      && candidateSFeedValue > 0
+      ? candidateSFeedValue
+      : null;
+    const fallbackExpiry = freshSFeedValue != null || !targetExpiryDate
+      ? null
+      : getNearestScripMasterExpiry(ticker, targetExpiryDate);
+    const scripMasterFallback = fallbackExpiry
+      ? cmBuildTokenAndPriceMap(ticker, exchange, fallbackExpiry, idxMarginSetting?.strikeInterval ?? instrumentConfig?.strikeInterval ?? 50)
+      : null;
+    const strikeInput = chooseKotakEntryStrikeInput(
+      freshSFeedValue,
+      scripMasterFallback?.parityAtmStrike ?? null,
+    );
+    if (strikeInput?.source === "SFeed index spot") {
+      price = strikeInput.price;
+      marketSpotSource = strikeInput.source;
+      logPFL(
+        plan,
+        broker,
+        data,
+        "info",
+        `Entry strike input: fresh SFeed index spot selected (age=${spot.ageMs}ms).`,
+        { resolvedAction: actionForPrice, ticker, exchange, price },
+      );
+    } else if (strikeInput?.source === "Scrip Master parity ATM") {
+      // pScripBasePrice is used only to infer a strike anchor here. It is not a
+      // live option quote and is never used as the basket LMT price or fill.
+      price = strikeInput.price;
+      marketSpotSource = `${strikeInput.source} (${fallbackExpiry})`;
+      logPFL(
+        plan,
+        broker,
+        data,
+        "info",
+        `SFeed index spot ${spot.status}${spot.ageMs == null ? "" : ` (age=${spot.ageMs}ms)`}; Scrip Master pScripBasePrice parity selected ATM ${price} for strike resolution only. The exact option LMT price still requires a REST quote.`,
+        { resolvedAction: actionForPrice, ticker, exchange, price },
+      );
+    } else {
+      const message = `Entry held: SFeed index spot is ${spot.status}${spot.ageMs == null ? "" : ` (${spot.ageMs}ms old)`}; Scrip Master parity fallback is unavailable for ${ticker} ${targetExpiryDate || "target expiry"}. No safe strike anchor exists, so no option contract or LMT price can be resolved.`;
+      logPFL(plan, broker, data, "held", message, {
+        resolvedAction: actionForPrice,
+        ticker,
+        exchange,
+        price: Number(data.price) || 0,
+        executionTimeMs: Date.now() - startTime,
+      });
+      return {
+        success: false,
+        action: "hold",
+        broker,
+        planId: plan.id,
+        message,
+        executionTimeMs: Date.now() - startTime,
+      };
+    }
+  }
+
   let openTrades = tradingCache.getOpenTradesByPlanId(plan.id);
   if (!openTrades) {
     openTrades = await storage.getOpenTradesByPlan(plan.id);
     tradingCache.setOpenTradesByPlanId(plan.id, openTrades);
   }
 
-  const ctx: TradeContext = { ticker, exchange, price, resolvedBlockType, lotMultiplier, now, today, data, openTrades, signalContext, startTime, legs, neutralLegs, blockConfig, instrumentConfig, idxMarginSetting, targetExpiryDate };
+  const ctx: TradeContext = { ticker, exchange, price, resolvedBlockType, lotMultiplier, now, today, data, openTrades, signalContext, startTime, legs, neutralLegs, blockConfig, instrumentConfig, idxMarginSetting, targetExpiryDate, marketSpotSource };
 
   // ═══════════════════════════════════════════════════════════════════════════
   // POST-EOD ENTRY GATE
@@ -850,7 +956,7 @@ async function executeTradeForPlan(
 // TRADE CONTEXT & ORDER PARAMETER RESOLUTION
 // ═══════════════════════════════════════════════════════════════════════════════
 interface TradeContext {
-  ticker: string; exchange: string; price: number; resolvedBlockType: string; lotMultiplier: number; now: string; today: string; data: WebhookData; openTrades: StrategyTrade[]; signalContext?: SignalContext; startTime: number; legs: PlanTradeLeg[]; neutralLegs: PlanTradeLeg[]; blockConfig: Record<string, any>; instrumentConfig?: InstrumentConfig; idxMarginSetting?: IndexMarginSetting; targetExpiryDate?: string;
+  ticker: string; exchange: string; price: number; resolvedBlockType: string; lotMultiplier: number; now: string; today: string; data: WebhookData; openTrades: StrategyTrade[]; signalContext?: SignalContext; startTime: number; legs: PlanTradeLeg[]; neutralLegs: PlanTradeLeg[]; blockConfig: Record<string, any>; instrumentConfig?: InstrumentConfig; idxMarginSetting?: IndexMarginSetting; targetExpiryDate?: string; marketSpotSource?: string;
 }
 
 function getBufferedLimitPrice(currentPrice: number, action: string, bufferPoints: number): string {
@@ -1065,16 +1171,23 @@ async function executeLegBasket(
         if (isOptionExchange(ctx.exchange) && resolved.priceMode === "LMT") {
           const token = brokerSymbolToTokenMap.get(resolved.tradingSymbol);
           if (!token) {
-            const abortMsg = `ABORT: Token not found for ${resolved.tradingSymbol} in scrip master — run scrip sync first.`;
+            const abortMsg = `ABORT: Exact Scrip Master token is missing for ${resolved.tradingSymbol}; REST market quote was not attempted (0 attempts). The underlying ticker is not an option-contract token. Run Scrip Master sync and verify the resolved expiry/strike.`;
             logPFL(plan, broker, ctx.data, "error", abortMsg);
             throw new Error(abortMsg);
           }
-          const quoteRes = await EL.getQuote(brokerConfig, EL.mapExchange(ctx.exchange), token);
+          const quoteLookup = await getKotakMarketQuote(storage, brokerConfig, EL.mapExchange(ctx.exchange), token);
+          const quoteRes = quoteLookup.result;
+          const quotePathMessage = `LMT market-price lookup: REST quote for exact Scrip Master contract ${resolved.tradingSymbol} (token=${token}) after ${ctx.marketSpotSource || "existing strike resolution"}; configured attempts=${quoteLookup.retryCount}, delay=${quoteLookup.retryDelayMs}ms.`;
           if (!quoteRes.success || !quoteRes.ltp) {
-            const abortMsg = `ABORT: Live quote fetch failed for ${resolved.tradingSymbol}: ${quoteRes.error}`;
-            logPFL(plan, broker, ctx.data, "error", abortMsg);
+            const abortMsg = `ABORT: ${quotePathMessage} ${safeErrorMessage(quoteRes.error || "No valid positive LTP returned.")}`;
+            logPFL(plan, broker, ctx.data, "error", abortMsg, { resolvedAction: ctx.signalContext?.resolvedAction, ticker: ctx.ticker, exchange: ctx.exchange });
             throw new Error(abortMsg);
           }
+          logPFL(plan, broker, ctx.data, "info", `${quotePathMessage} Valid live LTP received; Scrip Master base price was not used as the LMT quote.`, {
+            resolvedAction: ctx.signalContext?.resolvedAction,
+            ticker: ctx.ticker,
+            exchange: ctx.exchange,
+          });
           basePriceForLimit = quoteRes.ltp;
         }
         const finalPrice = resolved.priceMode === "LMT"
@@ -1268,13 +1381,15 @@ async function executeLegBasket(
                 startPersistentRollback(storage, plan.id, brokerConfig);
                 continue;
               }
-              const rbQuoteRes = await EL.getQuote(brokerConfig, EL.mapExchange(ctx.exchange), rbToken);
+              const rbQuoteLookup = await getKotakMarketQuote(storage, brokerConfig, EL.mapExchange(ctx.exchange), rbToken);
+              const rbQuoteRes = rbQuoteLookup.result;
               if (!rbQuoteRes.success || !rbQuoteRes.ltp) {
-                logPFL(plan, broker, ctx.data, "error", `ABORT: Live quote fetch failed for ${landed.tradingSymbol} during rollback: ${rbQuoteRes.error}. Marking rollback_failed.`);
+                logPFL(plan, broker, ctx.data, "error", `ABORT: REST market quote failed for ${landed.tradingSymbol} during rollback after ${rbQuoteLookup.retryCount} attempt(s): ${safeErrorMessage(rbQuoteRes.error || "No valid positive LTP returned.")}. Marking rollback_failed.`);
                 await storage.updateStrategyTrade(landed.id, { status: "rollback_failed", updatedAt: ctx.now });
                 startPersistentRollback(storage, plan.id, brokerConfig);
                 continue;
               }
+              logPFL(plan, broker, ctx.data, "info", `Rollback LMT price used a REST market quote for exact Scrip Master contract ${landed.tradingSymbol}; configured attempts=${rbQuoteLookup.retryCount}, delay=${rbQuoteLookup.retryDelayMs}ms.`);
               rbBasePriceForLimit = rbQuoteRes.ltp;
             }
             const rbPrice = rbPriceMode === "LMT"
@@ -1813,9 +1928,10 @@ async function closeTrade(
         tradingCache.invalidateOpenTrades(trade.planId);
         return failedUpd || trade;
       }
-      const ctQuoteRes = await EL.getQuote(brokerConfig, EL.mapExchange(trade.exchange), ctToken);
+      const ctQuoteLookup = await getKotakMarketQuote(storage, brokerConfig, EL.mapExchange(trade.exchange), ctToken);
+      const ctQuoteRes = ctQuoteLookup.result;
       if (!ctQuoteRes.success || !ctQuoteRes.ltp) {
-        const qfMsg = ctQuoteRes.error || "live quote fetch failed";
+        const qfMsg = `REST market quote failed after ${ctQuoteLookup.retryCount} attempt(s): ${safeErrorMessage(ctQuoteRes.error || "No valid positive LTP returned.")}`;
         console.warn(`[TE] Quote fetch failed for ${trade.tradingSymbol}: ${qfMsg}. Marking as closed.`);
         addProcessFlowLog({
           planId: trade.planId,
@@ -1839,6 +1955,19 @@ async function closeTrade(
         tradingCache.invalidateOpenTrades(trade.planId);
         return closedUpdate || trade;
       }
+      addProcessFlowLog({
+        planId: trade.planId,
+        planName: "Auto-Close Guard",
+        signalType: "SYSTEM",
+        alert: "REST_MARKET_QUOTE",
+        resolvedAction: exitAction,
+        blockType: "SQUARE_OFF",
+        actionTaken: "info",
+        message: `REST market quote used for exact Scrip Master contract ${trade.tradingSymbol}; configured attempts=${ctQuoteLookup.retryCount}, delay=${ctQuoteLookup.retryDelayMs}ms.`,
+        broker,
+        ticker: trade.tradingSymbol,
+        exchange: trade.exchange,
+      });
       ctBasePriceForLimit = ctQuoteRes.ltp;
     }
     const ctFinalPrice = ctPriceMode === "LMT"
@@ -2231,13 +2360,17 @@ export function startPersistentRollback(
             await storage.updateStrategyTrade(trade.id, { status: "rollback_failed", updatedAt: now });
             continue;
           }
-          const prQuoteRes = await EL.getQuote(brokerConfig, EL.mapExchange(trade.exchange || "NFO"), prToken);
+          const prQuoteLookup = await getKotakMarketQuote(storage, brokerConfig, EL.mapExchange(trade.exchange || "NFO"), prToken);
+          const prQuoteRes = prQuoteLookup.result;
           if (!prQuoteRes.success || !prQuoteRes.ltp) {
-            const abortMsg = `ABORT: Live quote fetch failed for ${trade.tradingSymbol} in persistent rollback: ${prQuoteRes.error}.`;
+            const abortMsg = `ABORT: REST market quote failed for ${trade.tradingSymbol} in persistent rollback after ${prQuoteLookup.retryCount} attempt(s): ${safeErrorMessage(prQuoteRes.error || "No valid positive LTP returned.")}.`;
             if (plan) logPFL(plan, brokerConfig.brokerName, mockWebhookData, "error", abortMsg);
             else console.error(`[TE] ${abortMsg}`);
             await storage.updateStrategyTrade(trade.id, { status: "rollback_failed", updatedAt: now });
             continue;
+          }
+          if (plan) {
+            logPFL(plan, brokerConfig.brokerName, mockWebhookData, "info", `Persistent rollback LMT price used a REST market quote for exact Scrip Master contract ${trade.tradingSymbol}; configured attempts=${prQuoteLookup.retryCount}, delay=${prQuoteLookup.retryDelayMs}ms.`);
           }
           prBasePriceForLimit = prQuoteRes.ltp;
         }

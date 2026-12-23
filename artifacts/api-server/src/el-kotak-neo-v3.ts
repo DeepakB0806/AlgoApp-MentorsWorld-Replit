@@ -690,6 +690,7 @@ class ExecutionLayer {
     config: BrokerConfig,
     exchange: string,
     token: string,
+    retryOptions: { retryCount?: number; retryDelayMs?: number } = {},
   ): Promise<{ success: boolean; ltp?: number; error?: string }> {
     if (!this.ready && !(await this.ensureReady())) {
       return { success: false, error: `EL not ready: ${this.initError || "initialization failed"}` };
@@ -706,10 +707,17 @@ class ExecutionLayer {
 
     const url = `${config.baseUrl}/script-details/1.0/quotes/neosymbol/${exchange}|${token}/all`;
 
-    // TASK #150: 3-attempt retry loop for transient 502/5xx errors at market open
+    const requestedRetryCount = Number.isFinite(retryOptions.retryCount)
+      ? Math.trunc(retryOptions.retryCount!)
+      : 3;
+    const retryCount = Math.min(5, Math.max(1, requestedRetryCount));
+    const requestedRetryDelayMs = Number.isFinite(retryOptions.retryDelayMs)
+      ? Math.trunc(retryOptions.retryDelayMs!)
+      : 1_000;
+    const retryDelayMs = Math.min(30_000, Math.max(0, requestedRetryDelayMs));
     const keywords = ["ltp", "lastPrice", "last_price", "last_traded_price", "LTP"];
     let lastError = "";
-    for (let attempt = 1; attempt <= 3; attempt++) {
+    for (let attempt = 1; attempt <= retryCount; attempt++) {
       try {
         const res = await this.executeRelayFetch(url, { method: "GET", headers });
         if (res.status === 401 || res.status === 403) {
@@ -722,19 +730,20 @@ class ExecutionLayer {
         // RECURSIVE DEEP SEARCH FOR LTP (Resilient against API shape-shifts)
         const ltpValue = this.findKeyDeep(data, keywords);
         if (ltpValue !== undefined && ltpValue !== null) {
-          return { success: true, ltp: Number(ltpValue) };
+          const ltp = Number(ltpValue);
+          if (Number.isFinite(ltp) && ltp > 0) return { success: true, ltp };
         }
-        throw new Error(`LTP keyword not found in response tree: ${JSON.stringify(data).substring(0, 200)}...`);
+        throw new Error("Quote response did not contain a valid positive LTP");
       } catch (err: any) {
         lastError = err.message || String(err);
-        if (attempt < 3) {
-          console.log(`${LOG_PREFIX} Quote retry attempt ${attempt + 1}/3 for ${exchange}|${token} (previous error: ${lastError})`);
-          await new Promise((r) => setTimeout(r, 1_000));
+        if (attempt < retryCount) {
+          console.log(`${LOG_PREFIX} Quote retry attempt ${attempt + 1}/${retryCount} for ${exchange}|${token} after ${retryDelayMs}ms`);
+          if (retryDelayMs > 0) await new Promise((r) => setTimeout(r, retryDelayMs));
         }
       }
     }
 
-    return { success: false, error: `Quote fetch failed after 3 attempts. Last error: ${lastError}` };
+    return { success: false, error: `Quote fetch failed after ${retryCount} attempt(s). Last error: ${lastError}` };
   }
 
   async getOrderHistory(
