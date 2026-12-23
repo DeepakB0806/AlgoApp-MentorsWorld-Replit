@@ -70,6 +70,12 @@ test("SFeed socket always dials the relay and never falls back to the account fe
   assert.doesNotMatch(source, /new WebSocket\(\s*feedUrl/);
 });
 
+test("SFeed socket errors log the already-sanitized failure reason", () => {
+  const source = readFileSync(new URL("../src/kotak-native-feed.ts", import.meta.url), "utf8");
+  assert.match(source, /state\.lastError = sanitizeFeedError\(error\.message, state\.config, \[relayTargetUrl, relaySecret\]\)/);
+  assert.match(source, /reason:\s*state\.lastError/);
+});
+
 test("SFeed relay rejects non-Kotak targets and missing relay secrets", () => {
   assert.equal(
     buildSFeedRelayConnection("wss://feed.example.test/realtime", "https://relay.example.test", "secret").ok,

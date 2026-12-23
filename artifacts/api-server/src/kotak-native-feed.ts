@@ -759,6 +759,7 @@ async function connect(state: FeedState) {
       profileName: state.config.name || "Unnamed Kotak profile",
       connectionAttempt,
       failures: state.failures,
+      reason: state.lastError,
     }, "Kotak SFeed socket error");
   });
   ws.on("close", (code) => {
