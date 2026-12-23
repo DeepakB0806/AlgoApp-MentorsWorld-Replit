@@ -1650,7 +1650,7 @@ function GeneralTradingSettings() {
                 Scrip Master Fallback Retry Delay (ms)
               </Label>
               <p className="text-sm text-muted-foreground">
-                Time to wait between local Scrip Master fallback lookups. Saving this setting takes effect on the next signal without restarting the API.
+                When the SFeed index spot is stale or unavailable, the first Scrip Master fallback lookup runs immediately. If it fails, wait this many milliseconds between failed Scrip Master fallback lookups, up to the configured attempt count. Saving applies to later eligible entry signals; it does not pause this signal until another one arrives. No API restart is required.
               </p>
               <div className="flex items-center gap-3 max-w-xs">
                 <span className="text-xs font-semibold text-amber-600 dark:text-amber-400 whitespace-nowrap">Kotak Neo</span>

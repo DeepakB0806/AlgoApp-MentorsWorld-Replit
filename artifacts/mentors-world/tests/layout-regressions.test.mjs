@@ -246,6 +246,11 @@ test("Trading Execution keeps REST market quote retries separate from fill retri
   const source = await readSource("pages/settings.tsx");
   assert.match(source, /Scrip Master Fallback Retry Attempts/);
   assert.match(source, /Scrip Master Fallback Retry Delay \(ms\)/);
+  assert.match(
+    source,
+    /When the SFeed index spot is stale or unavailable, the first Scrip Master fallback lookup runs immediately\. If it fails, wait this many milliseconds between failed Scrip Master fallback lookups, up to the configured attempt count\./,
+  );
+  assert.doesNotMatch(source, /Saving this setting takes effect on the next signal/);
   assert.match(source, /scrip_master_fallback_retry_count/);
   assert.match(source, /scrip_master_fallback_retry_delay_ms/);
   assert.match(source, /does not use a Scrip Master base price as the option's live LMT quote/);
