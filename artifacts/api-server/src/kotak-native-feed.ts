@@ -410,8 +410,8 @@ export function buildSFeedRelayConnection(
     return { ok: false, error: "Kotak SFeed or relay URL is invalid" };
   }
 
-  if (relay.protocol !== "https:" || relay.username || relay.password || relay.search || relay.hash || !["", "/"].includes(relay.pathname)) {
-    return { ok: false, error: "SFeed relay requires a root HTTPS URL without embedded credentials" };
+  if (!["http:", "https:"].includes(relay.protocol) || relay.username || relay.password || relay.search || relay.hash || !["", "/"].includes(relay.pathname)) {
+    return { ok: false, error: "SFeed relay requires a root HTTP(S) URL without embedded credentials" };
   }
   if (!relaySecret.trim()) {
     return { ok: false, error: "SFeed relay secret is not configured" };
@@ -421,6 +421,8 @@ export function buildSFeedRelayConnection(
     return { ok: false, error: "Kotak SFeed target must be a credential-free WSS endpoint on a Kotak domain" };
   }
 
+  // RELAY_TARGET_URL is shared with relay HTTP requests. Keep its saved scheme
+  // intact for those callers, but always use TLS for the SFeed WebSocket tunnel.
   relay.protocol = "wss:";
   relay.pathname = "/realtime";
   relay.search = "";
