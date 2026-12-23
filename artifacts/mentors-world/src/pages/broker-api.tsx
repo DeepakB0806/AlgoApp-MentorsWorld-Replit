@@ -235,6 +235,15 @@ function KotakTestHarnessCard({ brokerConfigs }: { brokerConfigs: BrokerConfigVi
     refetchInterval: 30_000,
   });
   const {
+    data: hsiVersionStatuses,
+    isLoading: hsiStatusLoading,
+    isError: hsiStatusError,
+    dataUpdatedAt: hsiStatusUpdatedAt,
+  } = useQuery<VersionedGatewayStatus[]>({
+    queryKey: ["/api/admin/hsi/status-by-version"],
+    refetchInterval: 10_000,
+  });
+  const {
     data: sfeedStatus,
     isLoading: sfeedLoading,
     isError: sfeedError,
@@ -382,6 +391,17 @@ function KotakTestHarnessCard({ brokerConfigs }: { brokerConfigs: BrokerConfigVi
   }
 
   const feeds = sfeedStatus?.feeds ?? [];
+  const currentHsiStatus = hsiVersionStatuses?.find((status) => status.apiVersion === "v3_current");
+  const currentHsiStatusLabel = hsiStatusError
+    ? "Unavailable"
+    : gatewayStatusLabel(currentHsiStatus, hsiStatusLoading);
+  const currentHsiStatusClass = hsiStatusError
+    ? "text-destructive"
+    : !hsiStatusLoading && currentHsiStatus?.connected && currentHsiStatus.authOk
+      ? "text-green-600 dark:text-green-400"
+      : !hsiStatusLoading && currentHsiStatus?.reconnecting
+        ? "text-amber-600 dark:text-amber-400"
+        : "text-muted-foreground";
 
   return (
     <Card className="mt-6">
@@ -497,17 +517,55 @@ function KotakTestHarnessCard({ brokerConfigs }: { brokerConfigs: BrokerConfigVi
               <span className="shrink-0">{sfeedUpdatedAt ? fmtTime(new Date(sfeedUpdatedAt).toISOString()) : "—"}</span>
             </div>
           </div>
-          <div className="rounded-md border bg-muted/30 px-3 py-2 text-sm space-y-1" data-testid="probe-result-hsi">
+          <div className="rounded-md border bg-muted/30 px-3 py-2 text-sm space-y-2" data-testid="probe-result-hsi">
             <div className="flex items-center justify-between">
-              <span className="font-semibold text-xs tracking-wider text-muted-foreground">HSI</span>
-              <span className={`font-semibold text-xs ${statusColor(probeStatus?.hsi?.status)}`}>{statusLabel(probeStatus?.hsi?.status)}</span>
+              <span className="font-semibold text-xs tracking-wider text-muted-foreground">HSI · ORDER-EVENT CONNECTION</span>
+              <span className={`font-semibold text-xs ${currentHsiStatusClass}`} data-testid="text-harness-hsi-live-status">
+                {currentHsiStatusLabel}
+              </span>
             </div>
-            <div className="text-xs text-muted-foreground truncate">{probeStatus?.hsi?.endpoint ?? "—"}</div>
-            <div className="flex items-center justify-between text-xs text-muted-foreground">
-              <span>{probeStatus?.hsi ? `${probeStatus.hsi.durationMs}ms` : "No probe yet"}</span>
-              <span>{fmtTime(probeStatus?.hsi?.testedAt)}</span>
+            <div className="space-y-1">
+              <div className="break-all text-[11px] text-muted-foreground" data-testid="text-harness-hsi-server">
+                <span className="font-medium">HSI server address:</span>{" "}
+                {currentHsiStatus?.hsiUrl ?? probeStatus?.hsi?.endpoint?.replace(/\s*\(via relay\)\s*$/, "") ?? "—"}
+              </div>
+              <div className="text-[11px] text-muted-foreground" data-testid="text-harness-hsi-route">
+                <span className="font-medium">Connection route:</span>{" "}
+                {currentHsiStatus?.lifecycle === "running"
+                  ? currentHsiStatus.connectionMode === "relay" ? "Bangalore relay only" : "Direct to Kotak"
+                  : "Not established"}
+              </div>
+              <div className="flex flex-wrap justify-between gap-x-3 text-[11px] text-muted-foreground">
+                <span data-testid="text-harness-hsi-auth">
+                  Authentication: {hsiStatusLoading ? "Checking…" : currentHsiStatus?.lifecycle === "running" ? currentHsiStatus.authOk ? "confirmed" : "pending" : "—"}
+                </span>
+                <span data-testid="text-harness-hsi-heartbeat">
+                  Last heartbeat: {hsiStatusLoading || currentHsiStatus?.lifecycle !== "running" ? "—" : formatGatewayExact(currentHsiStatus?.lastHeartbeatAt ?? null)}
+                </span>
+              </div>
+              <div className="flex flex-wrap justify-between gap-x-3 text-[11px] text-muted-foreground">
+                <span>Last connected: {hsiStatusLoading || currentHsiStatus?.lifecycle !== "running" ? "—" : formatGatewayExact(currentHsiStatus?.lastConnectedAt ?? null)}</span>
+                <span>Reconnect attempts: {hsiStatusLoading || currentHsiStatus?.lifecycle !== "running" ? "—" : currentHsiStatus?.reconnectAttempts ?? 0}</span>
+              </div>
+              <div className="flex flex-wrap justify-between gap-x-3 text-[11px] text-muted-foreground">
+                <span>Last disconnected: {hsiStatusLoading || currentHsiStatus?.lifecycle !== "running" ? "—" : formatGatewayExact(currentHsiStatus?.lastDisconnectedAt ?? null)}</span>
+                <span>Connected instances: {hsiStatusLoading ? "—" : `${currentHsiStatus?.connectedInstanceCount ?? 0}/${currentHsiStatus?.runningInstanceCount ?? 0}`}</span>
+              </div>
             </div>
-            {probeLoading && <p className="text-[11px] text-muted-foreground">Loading HSI probe result…</p>}
+            <div className="border-t border-border/50 pt-2 text-[11px] text-muted-foreground">
+              <div className="flex flex-wrap justify-between gap-x-3 gap-y-1">
+                <span>
+                  Last one-shot diagnostic:{" "}
+                  <span className={statusColor(probeStatus?.hsi?.status)}>{statusLabel(probeStatus?.hsi?.status)}</span>
+                  {probeStatus?.hsi ? ` · ${probeStatus.hsi.durationMs} ms` : " · No probe yet"}
+                </span>
+                <span>Checked: {fmtTime(probeStatus?.hsi?.testedAt)}</span>
+              </div>
+              <div className="mt-1 text-right">
+                Live status updated: {hsiStatusUpdatedAt ? fmtTime(new Date(hsiStatusUpdatedAt).toISOString()) : "—"}
+              </div>
+            </div>
+            {(probeLoading || hsiStatusLoading) && <p className="text-[11px] text-muted-foreground">Loading HSI status…</p>}
           </div>
         </div>
         {!probeLoading && !sfeedLoading && !probeStatus?.hsi && feeds.length === 0 && (

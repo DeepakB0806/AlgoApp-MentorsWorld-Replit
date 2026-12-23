@@ -334,6 +334,13 @@ test("WebSocket Test Harness uses SFeed status and keeps HSM credentials out of 
 
   assert.match(harness, /probe-result-sfeed/);
   assert.match(harness, /probe-result-hsi/);
+  assert.match(harness, /HSI · ORDER-EVENT CONNECTION/);
+  assert.match(harness, /hsi\/status-by-version/);
+  assert.match(harness, /HSI server address:/);
+  assert.match(harness, /text-harness-hsi-route/);
+  assert.match(harness, /Last one-shot diagnostic:/);
+  assert.match(harness, /Last heartbeat:/);
+  assert.match(harness, /Last disconnected:/);
   assert.match(harness, /const \[isHarnessExpanded, setIsHarnessExpanded\] = useState\(true\)/);
   assert.match(harness, /button-toggle-websocket-test-harness/);
   assert.match(harness, /aria-expanded=\{isHarnessExpanded\}/);
