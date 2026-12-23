@@ -26,7 +26,7 @@ import {
 } from "./option-symbol-builder";
 import { liveContractCache, brokerSymbolToTokenMap } from "./smc-kotak-neo-v3";
 import { cmBuildTokenAndPriceMap } from "./cm-kotak-neo-v3";
-import { chooseKotakEntryStrikeInput } from "./kotak-market-price";
+import { chooseKotakEntryStrikeInput, retryScripMasterFallbackLookup } from "./kotak-market-price";
 import {
   registerOrderCallbackForConfig,
   deregisterOrderCallbackForConfig,
@@ -780,12 +780,35 @@ async function executeTradeForPlan(
       && candidateSFeedValue > 0
       ? candidateSFeedValue
       : null;
-    const fallbackExpiry = freshSFeedValue != null || !targetExpiryDate
-      ? null
-      : getNearestScripMasterExpiry(ticker, targetExpiryDate);
-    const scripMasterFallback = fallbackExpiry
-      ? cmBuildTokenAndPriceMap(ticker, exchange, fallbackExpiry, idxMarginSetting?.strikeInterval ?? instrumentConfig?.strikeInterval ?? 50)
-      : null;
+    let fallbackExpiry: string | null = null;
+    let scripMasterFallback: ReturnType<typeof cmBuildTokenAndPriceMap> = null;
+    let scripMasterAttempts = 0;
+    let scripMasterRetryDelayMs = 0;
+    let scripMasterFallbackLastError: string | undefined;
+    if (freshSFeedValue == null && targetExpiryDate) {
+      const [retryCountSetting, retryDelaySetting] = await Promise.all([
+        storage.getSetting("scrip_master_fallback_retry_count"),
+        storage.getSetting("scrip_master_fallback_retry_delay_ms"),
+      ]);
+      const retryCount = parseBoundedRetrySetting(retryCountSetting?.value, 3, 1, 5);
+      scripMasterRetryDelayMs = parseBoundedRetrySetting(retryDelaySetting?.value, 50, 0, 30_000);
+      const lookup = await retryScripMasterFallbackLookup(() => {
+        const expiry = getNearestScripMasterExpiry(ticker, targetExpiryDate);
+        if (!expiry) return null;
+        const map = cmBuildTokenAndPriceMap(
+          ticker,
+          exchange,
+          expiry,
+          idxMarginSetting?.strikeInterval ?? instrumentConfig?.strikeInterval ?? 50,
+        );
+        if (!map?.parityAtmStrike) return null;
+        return { expiry, map };
+      }, { retryCount, retryDelayMs: scripMasterRetryDelayMs });
+      scripMasterAttempts = lookup.attempts;
+      scripMasterFallbackLastError = lookup.lastError;
+      fallbackExpiry = lookup.value?.expiry ?? null;
+      scripMasterFallback = lookup.value?.map ?? null;
+    }
     const strikeInput = chooseKotakEntryStrikeInput(
       freshSFeedValue,
       scripMasterFallback?.parityAtmStrike ?? null,
@@ -811,11 +834,11 @@ async function executeTradeForPlan(
         broker,
         data,
         "info",
-        `SFeed index spot ${spot.status}${spot.ageMs == null ? "" : ` (age=${spot.ageMs}ms)`}; Scrip Master pScripBasePrice parity selected ATM ${price} for strike resolution only. The exact option LMT price still requires a REST quote.`,
+        `SFeed index spot ${spot.status}${spot.ageMs == null ? "" : ` (age=${spot.ageMs}ms)`}; Scrip Master fallback resolved ATM ${price} from parity after ${scripMasterAttempts} attempt(s) with ${scripMasterRetryDelayMs}ms retry delay. pScripBasePrice is used for strike resolution only; the exact option LMT price still requires a REST quote.`,
         { resolvedAction: actionForPrice, ticker, exchange, price },
       );
     } else {
-      const message = `Entry held: SFeed index spot is ${spot.status}${spot.ageMs == null ? "" : ` (${spot.ageMs}ms old)`}; Scrip Master parity fallback is unavailable for ${ticker} ${targetExpiryDate || "target expiry"}. No safe strike anchor exists, so no option contract or LMT price can be resolved.`;
+      const message = `Entry held: SFeed index spot is ${spot.status}${spot.ageMs == null ? "" : ` (${spot.ageMs}ms old)`}; Scrip Master parity fallback failed after ${scripMasterAttempts} attempt(s) with ${scripMasterRetryDelayMs}ms retry delay for ${ticker} ${targetExpiryDate || "target expiry"}. No safe strike anchor exists, so no option contract or LMT price can be resolved.${scripMasterFallbackLastError ? ` Last lookup error: ${safeErrorMessage(scripMasterFallbackLastError)}` : ""}`;
       logPFL(plan, broker, data, "held", message, {
         resolvedAction: actionForPrice,
         ticker,

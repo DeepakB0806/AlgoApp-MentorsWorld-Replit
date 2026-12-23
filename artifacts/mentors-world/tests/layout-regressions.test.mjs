@@ -244,6 +244,11 @@ test("Settings nests the archived Kotak card under Other Settings", async () => 
 
 test("Trading Execution keeps REST market quote retries separate from fill retries", async () => {
   const source = await readSource("pages/settings.tsx");
+  assert.match(source, /Scrip Master Fallback Retry Attempts/);
+  assert.match(source, /Scrip Master Fallback Retry Delay \(ms\)/);
+  assert.match(source, /scrip_master_fallback_retry_count/);
+  assert.match(source, /scrip_master_fallback_retry_delay_ms/);
+  assert.match(source, /does not use a Scrip Master base price as the option's live LMT quote/);
   assert.match(source, /REST Market Quote Retry Attempts/);
   assert.match(source, /REST Market Quote Retry Delay/);
   assert.match(source, /market_quote_rest_retry_count/);

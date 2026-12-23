@@ -4,6 +4,8 @@ import { ExecutionLayer } from "../src/el-kotak-neo-v3";
 import {
   chooseKotakEntryStrikeInput,
   validateMarketQuoteRetrySetting,
+  validateScripMasterFallbackRetrySetting,
+  retryScripMasterFallbackLookup,
 } from "../src/kotak-market-price";
 
 function fakeResponse(status: number, body: unknown): Response {
@@ -56,6 +58,60 @@ test("market quote retry settings validate bounded integer values", () => {
   assert.deepEqual(validateMarketQuoteRetrySetting("market_quote_rest_retry_delay_ms", "30000").kind, "valid");
   assert.deepEqual(validateMarketQuoteRetrySetting("market_quote_rest_retry_delay_ms", "30001").kind, "invalid");
   assert.deepEqual(validateMarketQuoteRetrySetting("unrelated_setting", "abc"), { kind: "unrelated" });
+});
+
+test("Scrip Master fallback retry settings validate bounded integer values", () => {
+  assert.deepEqual(validateScripMasterFallbackRetrySetting("scrip_master_fallback_retry_count", "3"), {
+    kind: "valid",
+    value: "3",
+  });
+  assert.deepEqual(validateScripMasterFallbackRetrySetting("scrip_master_fallback_retry_count", "0").kind, "invalid");
+  assert.deepEqual(validateScripMasterFallbackRetrySetting("scrip_master_fallback_retry_count", "6").kind, "invalid");
+  assert.deepEqual(validateScripMasterFallbackRetrySetting("scrip_master_fallback_retry_count", "1.5").kind, "invalid");
+  assert.deepEqual(validateScripMasterFallbackRetrySetting("scrip_master_fallback_retry_delay_ms", "0"), {
+    kind: "valid",
+    value: "0",
+  });
+  assert.deepEqual(validateScripMasterFallbackRetrySetting("scrip_master_fallback_retry_delay_ms", "30000").kind, "valid");
+  assert.deepEqual(validateScripMasterFallbackRetrySetting("scrip_master_fallback_retry_delay_ms", "30001").kind, "invalid");
+  assert.deepEqual(validateScripMasterFallbackRetrySetting("unrelated_setting", "abc"), { kind: "unrelated" });
+});
+
+test("Scrip Master fallback retries local lookup and waits only between failed attempts", async () => {
+  let calls = 0;
+  const waits: number[] = [];
+  const result = await retryScripMasterFallbackLookup(
+    () => (++calls < 3 ? null : { parityAtmStrike: 25_200 }),
+    {
+      retryCount: 4,
+      retryDelayMs: 50,
+      wait: async (delayMs) => { waits.push(delayMs); },
+    },
+  );
+
+  assert.deepEqual(result, { value: { parityAtmStrike: 25_200 }, attempts: 3 });
+  assert.equal(calls, 3);
+  assert.deepEqual(waits, [50, 50]);
+});
+
+test("Scrip Master fallback reports exhaustion and the last local lookup error", async () => {
+  let calls = 0;
+  const result = await retryScripMasterFallbackLookup(
+    () => {
+      calls++;
+      throw new Error("temporary Scrip Master read failure");
+    },
+    {
+      retryCount: 2,
+      retryDelayMs: 0,
+      wait: async () => {},
+    },
+  );
+
+  assert.equal(result.value, null);
+  assert.equal(result.attempts, 2);
+  assert.equal(result.lastError, "temporary Scrip Master read failure");
+  assert.equal(calls, 2);
 });
 
 test("REST quote retries use the configured market-quote attempt count without live broker access", async () => {

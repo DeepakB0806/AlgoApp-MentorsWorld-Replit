@@ -38,7 +38,10 @@ import {
   saveAppManagedKeys,
   type AppManagedKeyName,
 } from "../key-settings";
-import { validateMarketQuoteRetrySetting } from "../kotak-market-price";
+import {
+  validateMarketQuoteRetrySetting,
+  validateScripMasterFallbackRetrySetting,
+} from "../kotak-market-price";
 import { startNativeFeed } from "../kotak-native-feed";
 import { sanitizeTradeFailureMessage } from "../webhook-trade-audit";
 
@@ -249,7 +252,16 @@ export function registerAdminRoutes(app: Express, storage: IStorage) {
         res.status(400).json({ error: quoteRetryValidation.error });
         return;
       }
-      const savedValue = quoteRetryValidation.kind === "valid" ? quoteRetryValidation.value : value;
+      const scripMasterRetryValidation = validateScripMasterFallbackRetrySetting(req.params.key, value);
+      if (scripMasterRetryValidation.kind === "invalid") {
+        res.status(400).json({ error: scripMasterRetryValidation.error });
+        return;
+      }
+      const savedValue = quoteRetryValidation.kind === "valid"
+        ? quoteRetryValidation.value
+        : scripMasterRetryValidation.kind === "valid"
+          ? scripMasterRetryValidation.value
+          : value;
       const setting = await storage.setSetting(req.params.key, savedValue);
       if (req.params.key === "scrip_master_sync_time") {
         rescheduleScripMasterSync(storage).catch(err =>

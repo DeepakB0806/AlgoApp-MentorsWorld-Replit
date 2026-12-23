@@ -955,6 +955,8 @@ function GeneralTradingSettings() {
   const [fitCheckTimeValue, setFitCheckTimeValue] = useState<string>("09:15");
   const [fillRetryCount, setFillRetryCount] = useState<string>("3");
   const [fillRetryDelayMs, setFillRetryDelayMs] = useState<string>("2000");
+  const [scripMasterFallbackRetryCount, setScripMasterFallbackRetryCount] = useState<string>("3");
+  const [scripMasterFallbackRetryDelayMs, setScripMasterFallbackRetryDelayMs] = useState<string>("50");
   const [marketQuoteRetryCount, setMarketQuoteRetryCount] = useState<string>("3");
   const [marketQuoteRetryDelayMs, setMarketQuoteRetryDelayMs] = useState<string>("1000");
   const { toast } = useToast();
@@ -1005,6 +1007,14 @@ function GeneralTradingSettings() {
 
   const { data: fillRetryDelaySetting, isLoading: fillRetryDelayLoading } = useQuery<{ key: string; value: string | null }>({
     queryKey: ["/api/settings/fill_price_rest_retry_delay_ms"],
+  });
+
+  const { data: scripMasterFallbackRetryCountSetting, isLoading: scripMasterFallbackRetryCountLoading } = useQuery<{ key: string; value: string | null }>({
+    queryKey: ["/api/settings/scrip_master_fallback_retry_count"],
+  });
+
+  const { data: scripMasterFallbackRetryDelaySetting, isLoading: scripMasterFallbackRetryDelayLoading } = useQuery<{ key: string; value: string | null }>({
+    queryKey: ["/api/settings/scrip_master_fallback_retry_delay_ms"],
   });
 
   const { data: marketQuoteRetryCountSetting, isLoading: marketQuoteRetryCountLoading } = useQuery<{ key: string; value: string | null }>({
@@ -1108,6 +1118,22 @@ function GeneralTradingSettings() {
       setFillRetryDelayMs("2000");
     }
   }, [fillRetryDelaySetting, fillRetryDelayLoading]);
+
+  useEffect(() => {
+    if (scripMasterFallbackRetryCountSetting?.value !== undefined && scripMasterFallbackRetryCountSetting?.value !== null) {
+      setScripMasterFallbackRetryCount(scripMasterFallbackRetryCountSetting.value);
+    } else if (!scripMasterFallbackRetryCountLoading) {
+      setScripMasterFallbackRetryCount("3");
+    }
+  }, [scripMasterFallbackRetryCountSetting, scripMasterFallbackRetryCountLoading]);
+
+  useEffect(() => {
+    if (scripMasterFallbackRetryDelaySetting?.value !== undefined && scripMasterFallbackRetryDelaySetting?.value !== null) {
+      setScripMasterFallbackRetryDelayMs(scripMasterFallbackRetryDelaySetting.value);
+    } else if (!scripMasterFallbackRetryDelayLoading) {
+      setScripMasterFallbackRetryDelayMs("50");
+    }
+  }, [scripMasterFallbackRetryDelaySetting, scripMasterFallbackRetryDelayLoading]);
 
   useEffect(() => {
     if (marketQuoteRetryCountSetting?.value !== undefined && marketQuoteRetryCountSetting?.value !== null) {
@@ -1313,6 +1339,42 @@ function GeneralTradingSettings() {
     },
   });
 
+  const saveScripMasterFallbackRetryCountMutation = useMutation({
+    mutationFn: async () => {
+      const count = Number(scripMasterFallbackRetryCount);
+      if (!Number.isInteger(count) || count < 1 || count > 5) {
+        throw new Error("Enter a whole number between 1 and 5");
+      }
+      const res = await apiRequest("POST", "/api/settings/scrip_master_fallback_retry_count", { value: String(count) });
+      return res.json();
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/settings/scrip_master_fallback_retry_count"] });
+      toast({ title: "Saved", description: "Scrip Master fallback attempts updated." });
+    },
+    onError: (err: any) => {
+      toast({ title: "Error", description: err.message, variant: "destructive" });
+    },
+  });
+
+  const saveScripMasterFallbackRetryDelayMutation = useMutation({
+    mutationFn: async () => {
+      const delayMs = Number(scripMasterFallbackRetryDelayMs);
+      if (!Number.isInteger(delayMs) || delayMs < 0 || delayMs > 30_000) {
+        throw new Error("Enter a whole number from 0 to 30000 ms");
+      }
+      const res = await apiRequest("POST", "/api/settings/scrip_master_fallback_retry_delay_ms", { value: String(delayMs) });
+      return res.json();
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/settings/scrip_master_fallback_retry_delay_ms"] });
+      toast({ title: "Saved", description: "Scrip Master fallback retry delay updated." });
+    },
+    onError: (err: any) => {
+      toast({ title: "Error", description: err.message, variant: "destructive" });
+    },
+  });
+
   const saveMarketQuoteRetryCountMutation = useMutation({
     mutationFn: async () => {
       const count = Number(marketQuoteRetryCount);
@@ -1361,7 +1423,7 @@ function GeneralTradingSettings() {
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-6">
-        {isLoading || shortfallLoading || rollbackLoading || maxCloseRetryLoading || bufferLoading || orderDelayLoading || syncClockLoading || intradayIntervalLoading || marginCalcTimeLoading || fitCheckTimeLoading || fillRetryCountLoading || fillRetryDelayLoading || marketQuoteRetryCountLoading || marketQuoteRetryDelayLoading ? (
+        {isLoading || shortfallLoading || rollbackLoading || maxCloseRetryLoading || bufferLoading || orderDelayLoading || syncClockLoading || intradayIntervalLoading || marginCalcTimeLoading || fitCheckTimeLoading || fillRetryCountLoading || fillRetryDelayLoading || scripMasterFallbackRetryCountLoading || scripMasterFallbackRetryDelayLoading || marketQuoteRetryCountLoading || marketQuoteRetryDelayLoading ? (
           <div className="text-center py-8 text-muted-foreground">Loading...</div>
         ) : (
           <>
@@ -1548,6 +1610,70 @@ function GeneralTradingSettings() {
                 disabled={saveFillRetryDelayMutation.isPending}
               >
                 {saveFillRetryDelayMutation.isPending ? "Saving..." : "Save"}
+              </Button>
+            </div>
+
+            <div className="space-y-3 pt-2 border-t">
+              <Label htmlFor="input-scrip-master-fallback-retry-count">
+                Scrip Master Fallback Retry Attempts
+              </Label>
+              <p className="text-sm text-muted-foreground">
+                When the SFeed index spot is stale or unavailable, rechecks the local Scrip Master data for the target expiry and parity-based strike anchor before holding the entry. This does not use a Scrip Master base price as the option's live LMT quote.
+              </p>
+              <div className="flex items-center gap-3 max-w-xs">
+                <span className="text-xs font-semibold text-amber-600 dark:text-amber-400 whitespace-nowrap">Kotak Neo</span>
+                <Input
+                  id="input-scrip-master-fallback-retry-count"
+                  data-testid="input-scrip-master-fallback-retry-count"
+                  type="number"
+                  min="1"
+                  max="5"
+                  step="1"
+                  value={scripMasterFallbackRetryCount}
+                  onChange={(e) => setScripMasterFallbackRetryCount(e.target.value)}
+                  placeholder="3"
+                />
+                <span className="text-sm text-muted-foreground whitespace-nowrap">attempts</span>
+              </div>
+              <p className="text-xs text-muted-foreground">Default 3; valid range 1–5. The first lookup is immediate; the delay below applies only between failed lookups.</p>
+              <Button
+                data-testid="button-save-scrip-master-fallback-retry-count"
+                onClick={() => saveScripMasterFallbackRetryCountMutation.mutate()}
+                disabled={saveScripMasterFallbackRetryCountMutation.isPending}
+              >
+                {saveScripMasterFallbackRetryCountMutation.isPending ? "Saving..." : "Save"}
+              </Button>
+            </div>
+
+            <div className="space-y-3 pt-2 border-t">
+              <Label htmlFor="input-scrip-master-fallback-retry-delay">
+                Scrip Master Fallback Retry Delay (ms)
+              </Label>
+              <p className="text-sm text-muted-foreground">
+                Time to wait between local Scrip Master fallback lookups. Saving this setting takes effect on the next signal without restarting the API.
+              </p>
+              <div className="flex items-center gap-3 max-w-xs">
+                <span className="text-xs font-semibold text-amber-600 dark:text-amber-400 whitespace-nowrap">Kotak Neo</span>
+                <Input
+                  id="input-scrip-master-fallback-retry-delay"
+                  data-testid="input-scrip-master-fallback-retry-delay"
+                  type="number"
+                  min="0"
+                  max="30000"
+                  step="10"
+                  value={scripMasterFallbackRetryDelayMs}
+                  onChange={(e) => setScripMasterFallbackRetryDelayMs(e.target.value)}
+                  placeholder="50"
+                />
+                <span className="text-sm text-muted-foreground whitespace-nowrap">ms</span>
+              </div>
+              <p className="text-xs text-muted-foreground">Default 50ms; valid range 0–30000ms. This is separate from REST market-quote retries and HSI order-history fill retries.</p>
+              <Button
+                data-testid="button-save-scrip-master-fallback-retry-delay"
+                onClick={() => saveScripMasterFallbackRetryDelayMutation.mutate()}
+                disabled={saveScripMasterFallbackRetryDelayMutation.isPending}
+              >
+                {saveScripMasterFallbackRetryDelayMutation.isPending ? "Saving..." : "Save"}
               </Button>
             </div>
 

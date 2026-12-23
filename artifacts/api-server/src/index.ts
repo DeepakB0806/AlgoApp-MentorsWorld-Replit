@@ -279,6 +279,10 @@ app.get("/api/health", (_req, res) => {
     if (!existingMarketQuoteRetryCount) await storage.setSetting("market_quote_rest_retry_count", "3");
     const existingMarketQuoteRetryDelay = await storage.getSetting("market_quote_rest_retry_delay_ms");
     if (!existingMarketQuoteRetryDelay) await storage.setSetting("market_quote_rest_retry_delay_ms", "1000");
+    const existingScripMasterFallbackRetryCount = await storage.getSetting("scrip_master_fallback_retry_count");
+    if (!existingScripMasterFallbackRetryCount) await storage.setSetting("scrip_master_fallback_retry_count", "3");
+    const existingScripMasterFallbackRetryDelay = await storage.getSetting("scrip_master_fallback_retry_delay_ms");
+    if (!existingScripMasterFallbackRetryDelay) await storage.setSetting("scrip_master_fallback_retry_delay_ms", "50");
   } catch (err) {
     log(`[STARTUP] Default settings seed warning: ${err}`);
   }
