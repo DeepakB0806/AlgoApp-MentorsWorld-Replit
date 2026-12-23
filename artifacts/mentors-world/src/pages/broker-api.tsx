@@ -3257,7 +3257,7 @@ interface SFeedStatus {
   runningInstanceCount: number;
   connectedInstanceCount: number;
   authenticatedInstanceCount: number;
-  connectionMode: "direct" | null;
+  connectionMode: "relay" | null;
   connecting: boolean;
   reconnecting: boolean;
   reconnectDelayMs: number;

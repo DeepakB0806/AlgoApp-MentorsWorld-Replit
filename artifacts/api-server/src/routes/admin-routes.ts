@@ -39,6 +39,7 @@ import {
   type AppManagedKeyName,
 } from "../key-settings";
 import { validateMarketQuoteRetrySetting } from "../kotak-market-price";
+import { startNativeFeed } from "../kotak-native-feed";
 import { sanitizeTradeFailureMessage } from "../webhook-trade-audit";
 
 const errorRouteInput = insertErrorRoutingSchema.extend({
@@ -132,6 +133,11 @@ export function registerAdminRoutes(app: Express, storage: IStorage) {
 
     try {
       await saveAppManagedKeys(storage, updates);
+      if (changedKeys.some((keyName) => keyName === "RELAY_TARGET_URL" || keyName === "RELAY_SECRET_KEY")) {
+        startNativeFeed(storage).catch(() => {
+          console.warn("[SFEED] Failed to refresh relay connections after Key Settings changed");
+        });
+      }
       res.json({
         settings: await getAppManagedKeyStatuses(storage),
         restartRequired: changedKeys.some((keyName) => keyName !== "RELAY_PUBLIC_IP"),

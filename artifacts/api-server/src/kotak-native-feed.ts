@@ -5,6 +5,7 @@ import { updatePrice } from "./md-kotak-neo-v3";
 import { processTick, updateLastWsTick } from "./tsl-kotak-neo-v3";
 import type { IStorage } from "./storage";
 import { logger } from "./lib/logger";
+import { readAppManagedKey } from "./key-settings";
 
 export type KotakIndexFeedSpec = {
   ticker: string;
@@ -81,7 +82,9 @@ export const SFEED_INDEX_STALE_MS = 60_000;
 
 type FeedState = {
   config: BrokerConfig;
+  storage: IStorage;
   ws: WebSocket | null;
+  connectionMode: "relay";
   subscriptions: Map<string, { exchange: string; token: string }>;
   indexSubscriptions: Map<string, { ticker: string; exchange: string; indexName: string }>;
   confirmedSubscriptions: Set<string>;
@@ -165,8 +168,8 @@ export function clearSFeedConnectionTimers(
   state.authTimeout = undefined;
 }
 
-function sanitizeFeedError(message: string, config: BrokerConfig): string {
-  return [config.feedUrl, config.sessionId, config.accessToken, config.ucc]
+function sanitizeFeedError(message: string, config: BrokerConfig, extraSecrets: string[] = []): string {
+  return [config.feedUrl, config.sessionId, config.accessToken, config.ucc, ...extraSecrets]
     .filter((value): value is string => typeof value === "string" && value.length > 0)
     .reduce((safeMessage, secret) => safeMessage.split(secret).join("[redacted]"), message);
 }
@@ -393,6 +396,45 @@ export function buildNativeIndexSnapshotFrame(exchange: string, indexName: strin
   };
 }
 
+export function buildSFeedRelayConnection(
+  feedUrl: string,
+  relayTargetUrl: string,
+  relaySecret: string,
+): { ok: true; url: string; headers: Record<string, string> } | { ok: false; error: string } {
+  let feed: URL;
+  let relay: URL;
+  try {
+    feed = new URL(feedUrl);
+    relay = new URL(relayTargetUrl);
+  } catch {
+    return { ok: false, error: "Kotak SFeed or relay URL is invalid" };
+  }
+
+  if (relay.protocol !== "https:" || relay.username || relay.password || relay.search || relay.hash || !["", "/"].includes(relay.pathname)) {
+    return { ok: false, error: "SFeed relay requires a root HTTPS URL without embedded credentials" };
+  }
+  if (!relaySecret.trim()) {
+    return { ok: false, error: "SFeed relay secret is not configured" };
+  }
+  if (feed.protocol === "https:") feed.protocol = "wss:";
+  if (feed.protocol !== "wss:" || feed.username || feed.password || !/(^|\.)kotaksecurities\.com$/i.test(feed.hostname)) {
+    return { ok: false, error: "Kotak SFeed target must be a credential-free WSS endpoint on a Kotak domain" };
+  }
+
+  relay.protocol = "wss:";
+  relay.pathname = "/realtime";
+  relay.search = "";
+  relay.hash = "";
+  return {
+    ok: true,
+    url: relay.toString(),
+    headers: {
+      "x-target-url": feed.toString(),
+      "x-relay-secret": relaySecret,
+    },
+  };
+}
+
 function send(state: FeedState, event: string, inputtoken: string) {
   if (state.ws?.readyState === WebSocket.OPEN) state.ws.send(JSON.stringify({ event, inputtoken }));
 }
@@ -440,7 +482,7 @@ function subscribeInitialSymbols(state: FeedState, initialSymbols: string[]) {
   }
 }
 
-function connect(state: FeedState) {
+async function connect(state: FeedState) {
   const feedUrl = state.config.feedUrl?.trim();
   const sessionId = state.config.sessionId;
   const ucc = state.config.ucc;
@@ -448,23 +490,72 @@ function connect(state: FeedState) {
     state.lastError = "Kotak login is missing feed URL, session ID, or UCC";
     return;
   }
-  let ws: WebSocket;
+  const connectionAttempt = ++state.connectionAttempt;
+  let relayTargetUrl = "";
+  let relaySecret = "";
   try {
-    const url = new URL(feedUrl);
-    if (url.protocol === "https:") url.protocol = "wss:";
-    if (url.protocol === "http:") url.protocol = "ws:";
-    if (url.protocol !== "wss:" && url.protocol !== "ws:") {
-      state.lastError = "Kotak feed URL must use HTTP(S) or WS(S)";
+    const [relayTargetSetting, relaySecretSetting] = await Promise.all([
+      readAppManagedKey(state.storage, "RELAY_TARGET_URL"),
+      readAppManagedKey(state.storage, "RELAY_SECRET_KEY"),
+    ]);
+    if (states.get(state.config.id) !== state || state.connectionAttempt !== connectionAttempt) return;
+    if (relayTargetSetting.source !== "key_settings" || relaySecretSetting.source !== "key_settings") {
+      state.lastError = "Secure SFeed relay settings are missing or invalid in Key Settings";
+      state.failures++;
+      state.reconnecting = false;
+      state.reconnectDelayMs = 0;
+      logger.warn({
+        profileName: state.config.name || "Unnamed Kotak profile",
+        connectionAttempt,
+      }, "Kotak SFeed relay configuration is unavailable");
       return;
     }
-    ws = new WebSocket(url.toString());
+    relayTargetUrl = relayTargetSetting.value;
+    relaySecret = relaySecretSetting.value;
+  } catch {
+    state.lastError = "Unable to read secure SFeed relay settings from Key Settings";
+    state.failures++;
+    state.reconnecting = false;
+    state.reconnectDelayMs = 0;
+    logger.warn({
+      profileName: state.config.name || "Unnamed Kotak profile",
+      connectionAttempt,
+    }, "Kotak SFeed relay configuration could not be loaded");
+    return;
+  }
+
+  const relayConnection = buildSFeedRelayConnection(feedUrl, relayTargetUrl, relaySecret);
+  if (!relayConnection.ok) {
+    state.lastError = relayConnection.error;
+    state.failures++;
+    state.reconnecting = false;
+    state.reconnectDelayMs = 0;
+    logger.warn({
+      profileName: state.config.name || "Unnamed Kotak profile",
+      connectionAttempt,
+      reason: relayConnection.error,
+    }, "Kotak SFeed relay configuration failed validation");
+    return;
+  }
+
+  let ws: WebSocket;
+  try {
+    ws = new WebSocket(relayConnection.url, {
+      headers: relayConnection.headers,
+      rejectUnauthorized: true,
+    });
   } catch (error) {
-    state.lastError = error instanceof Error ? error.message : "Invalid Kotak feed URL";
+    state.lastError = sanitizeFeedError(
+      error instanceof Error ? error.message : "Invalid SFeed relay connection",
+      state.config,
+      [relayTargetUrl, relaySecret],
+    );
+    state.failures++;
     return;
   }
   state.ws = ws;
+  state.connectionMode = "relay";
   state.reconnecting = false;
-  const connectionAttempt = ++state.connectionAttempt;
   state.connectTimeout = setTimeout(() => {
     if (state.ws !== ws || ws.readyState !== WebSocket.CONNECTING) return;
     state.lastError = "Kotak SFeed connection timed out before opening";
@@ -496,7 +587,8 @@ function connect(state: FeedState) {
     logger.info({
       profileName: state.config.name || "Unnamed Kotak profile",
       connectionAttempt,
-    }, "Kotak SFeed socket opened; awaiting authentication");
+      connectionMode: "relay",
+    }, "Kotak SFeed relay socket opened; awaiting authentication");
     ws.send(JSON.stringify(buildNativeFeedAuthFrame(ucc, sessionId)));
     state.authTimeout = setTimeout(() => {
       if (state.ws !== ws || state.authenticatedAt !== null) return;
@@ -537,7 +629,11 @@ function connect(state: FeedState) {
           ws.terminate();
         }, SFEED_PONG_TIMEOUT_MS);
       } catch (error) {
-        state.lastError = sanitizeFeedError(error instanceof Error ? error.message : "Failed to send Kotak SFeed heartbeat", state.config);
+        state.lastError = sanitizeFeedError(
+          error instanceof Error ? error.message : "Failed to send Kotak SFeed heartbeat",
+          state.config,
+          [relayTargetUrl, relaySecret],
+        );
         state.failures++;
         ws.terminate();
       }
@@ -655,7 +751,7 @@ function connect(state: FeedState) {
   });
   ws.on("error", (error) => {
     if (state.ws !== ws) return;
-    state.lastError = sanitizeFeedError(error.message, state.config);
+    state.lastError = sanitizeFeedError(error.message, state.config, [relayTargetUrl, relaySecret]);
     state.failures++;
     logger.warn({
       profileName: state.config.name || "Unnamed Kotak profile",
@@ -692,7 +788,7 @@ function connect(state: FeedState) {
       state.manualReconnectPending = false;
       state.retryTimer = setTimeout(() => {
         state.retryTimer = undefined;
-        connect(state);
+        void connect(state);
       }, state.reconnectDelayMs);
     } else {
       state.reconnecting = false;
@@ -721,25 +817,29 @@ export async function startNativeFeed(storage: IStorage) {
     const initialSymbols = config.isPrimary
       ? Array.from(new Set([...planTickers, ...allRequiredIndexTickers]))
       : Array.from(new Set(planTickers));
-    configureNativeFeed(config, initialSymbols);
+    configureNativeFeed(config, storage, initialSymbols);
   }
 }
 
-export function configureNativeFeed(config: BrokerConfig, initialSymbols: string[] = []) {
+export function configureNativeFeed(config: BrokerConfig, storage: IStorage, initialSymbols: string[] = []) {
   if (config.isArchived || !config.isConnected) {
     stopNativeFeed(config.id);
     return;
   }
   let state = states.get(config.id);
-  if (state?.ws) {
+  if (state) {
     state.config = config;
+    state.storage = storage;
     subscribeInitialSymbols(state, initialSymbols);
-    state.ws.close();
+    if (state.ws) state.ws.close();
+    else void connect(state);
     return;
   }
   state = {
     config,
+    storage,
     ws: null,
+    connectionMode: "relay",
     subscriptions: new Map(),
     indexSubscriptions: new Map(),
     confirmedSubscriptions: new Set(),
@@ -764,7 +864,7 @@ export function configureNativeFeed(config: BrokerConfig, initialSymbols: string
   };
   states.set(config.id, state);
   subscribeInitialSymbols(state, initialSymbols);
-  connect(state);
+  void connect(state);
 }
 
 export function stopNativeFeed(brokerConfigId: string) {
@@ -780,15 +880,17 @@ export function stopNativeFeed(brokerConfigId: string) {
   states.delete(brokerConfigId);
 }
 
-export function requestNativeFeedReconnect(config: BrokerConfig, initialSymbols: string[] = []) {
+export function requestNativeFeedReconnect(config: BrokerConfig, storage?: IStorage, initialSymbols: string[] = []) {
   if (config.isArchived || !config.isConnected || !config.feedUrl || !config.sessionId || !config.ucc) return false;
+  if (!storage) return false;
   const state = states.get(config.id);
   if (!state) {
-    configureNativeFeed(config, initialSymbols);
+    configureNativeFeed(config, storage, initialSymbols);
     return true;
   }
 
   state.config = config;
+  state.storage = storage;
   if (state.retryTimer) clearTimeout(state.retryTimer);
   state.retryTimer = undefined;
   state.manualReconnectPending = true;
@@ -799,7 +901,7 @@ export function requestNativeFeedReconnect(config: BrokerConfig, initialSymbols:
     state.ws = null;
     state.reconnecting = false;
     state.manualReconnectPending = false;
-    connect(state);
+    void connect(state);
   } else {
     state.ws.close();
   }
@@ -881,7 +983,7 @@ export function getNativeFeedStatus(configs?: BrokerConfig[]) {
       runningInstanceCount: running ? 1 : 0,
       connectedInstanceCount: connected ? 1 : 0,
       authenticatedInstanceCount: authenticated ? 1 : 0,
-      connectionMode: s ? "direct" : null,
+      connectionMode: s?.connectionMode ?? null,
       connecting,
       reconnecting: s?.reconnecting ?? false,
       reconnectDelayMs: s?.reconnectDelayMs ?? 0,

@@ -345,7 +345,7 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
       .filter((plan) => plan.deploymentStatus === "active" || plan.deploymentStatus === "deployed")
       .map((plan) => plan.ticker)
       .filter((ticker): ticker is string => !!ticker);
-    if (!requestNativeFeedReconnect(config, symbols)) {
+    if (!requestNativeFeedReconnect(config, storage, symbols)) {
       res.status(409).json({ error: "Kotak feed credentials are not ready for reconnection" });
       return;
     }
@@ -936,7 +936,7 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
         const plans = updated.isPrimary
           ? await storage.getStrategyPlans()
           : await storage.getStrategyPlansByConfig(updated.id);
-        configureNativeFeed(updated, Array.from(new Set(plans
+        configureNativeFeed(updated, storage, Array.from(new Set(plans
           .filter((plan) => plan.deploymentStatus === "active" || plan.deploymentStatus === "deployed" || plan.deploymentStatus === "paused")
           .map((plan) => plan.ticker)
           .filter((ticker): ticker is string => !!ticker))));

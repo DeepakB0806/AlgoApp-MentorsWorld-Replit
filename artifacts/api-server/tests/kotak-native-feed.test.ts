@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   buildNativeFeedSubscriptionFrame,
   buildNativeFeedAuthFrame,
+  buildSFeedRelayConnection,
   buildNativeIndexSnapshotFrame,
   buildNativeIndexSubscriptionFrame,
   clearSFeedConnectionTimers,
@@ -26,6 +27,45 @@ test("native feed auth uses the session ID rather than the REST access token", (
   assert.equal(frame.auth, "sid-value");
   assert.equal("accessToken" in frame, false);
   assert.equal(frame.format, "native_batch");
+});
+
+test("SFeed relay converts secure Key Settings into a WSS tunnel and keeps headers relay-only", () => {
+  const route = buildSFeedRelayConnection(
+    "wss://e41.kotaksecurities.com/realtime?feed=account-session",
+    "https://relay.example.test:8443",
+    "relay-secret",
+  );
+  assert.equal(route.ok, true);
+  if (!route.ok) return;
+  assert.equal(route.url, "wss://relay.example.test:8443/realtime");
+  assert.equal(route.headers["x-target-url"], "wss://e41.kotaksecurities.com/realtime?feed=account-session");
+  assert.equal(route.headers["x-relay-secret"], "relay-secret");
+});
+
+test("SFeed relay rejects insecure HTTP settings and does not create a direct route", () => {
+  const route = buildSFeedRelayConnection(
+    "wss://e41.kotaksecurities.com/realtime",
+    "http://relay.example.test:8080",
+    "relay-secret",
+  );
+  assert.deepEqual(route, {
+    ok: false,
+    error: "SFeed relay requires a root HTTPS URL without embedded credentials",
+  });
+});
+
+test("SFeed relay rejects non-Kotak targets and missing relay secrets", () => {
+  assert.equal(
+    buildSFeedRelayConnection("wss://feed.example.test/realtime", "https://relay.example.test", "secret").ok,
+    false,
+  );
+  const missingSecret = buildSFeedRelayConnection(
+    "wss://e41.kotaksecurities.com/realtime",
+    "https://relay.example.test",
+    " ",
+  );
+  assert.equal(missingSecret.ok, false);
+  if (!missingSecret.ok) assert.equal(missingSecret.error, "SFeed relay secret is not configured");
 });
 
 test("native feed subscriptions request Kotak's documented acknowledgement", () => {
