@@ -410,8 +410,8 @@ export function buildSFeedRelayConnection(
     return { ok: false, error: "Kotak SFeed or relay URL is invalid" };
   }
 
-  if (!["http:", "https:"].includes(relay.protocol) || relay.username || relay.password || relay.search || relay.hash || !["", "/"].includes(relay.pathname)) {
-    return { ok: false, error: "SFeed relay requires a root HTTP(S) URL without embedded credentials" };
+  if (relay.protocol !== "https:" || relay.username || relay.password || relay.search || relay.hash || !["", "/"].includes(relay.pathname)) {
+    return { ok: false, error: "SFeed relay requires a root HTTPS URL without embedded credentials" };
   }
   if (!relaySecret.trim()) {
     return { ok: false, error: "SFeed relay secret is not configured" };
@@ -421,7 +421,7 @@ export function buildSFeedRelayConnection(
     return { ok: false, error: "Kotak SFeed target must be a credential-free WSS endpoint on a Kotak domain" };
   }
 
-  relay.protocol = relay.protocol === "https:" ? "wss:" : "ws:";
+  relay.protocol = "wss:";
   relay.pathname = "/realtime";
   relay.search = "";
   relay.hash = "";

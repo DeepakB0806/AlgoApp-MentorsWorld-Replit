@@ -43,15 +43,23 @@ test("SFeed relay converts Key Settings into the matching WS scheme and keeps he
   assert.equal(route.headers["x-relay-secret"], "relay-secret");
 });
 
-test("SFeed relay maps the current HTTP setting to WS", () => {
-  const route = buildSFeedRelayConnection(
+test("SFeed relay requires HTTPS and maps it to WSS", () => {
+  const insecureRoute = buildSFeedRelayConnection(
     "wss://e41.kotaksecurities.com/realtime",
     "http://relay.example.test:8080",
     "relay-secret",
   );
+  assert.equal(insecureRoute.ok, false);
+  if (!insecureRoute.ok) assert.match(insecureRoute.error, /requires a root HTTPS URL/);
+
+  const route = buildSFeedRelayConnection(
+    "wss://e41.kotaksecurities.com/realtime",
+    "https://relay.example.test:8443",
+    "relay-secret",
+  );
   assert.equal(route.ok, true);
   if (!route.ok) return;
-  assert.equal(route.url, "ws://relay.example.test:8080/realtime");
+  assert.equal(route.url, "wss://relay.example.test:8443/realtime");
   assert.equal(route.headers["x-target-url"], "wss://e41.kotaksecurities.com/realtime");
 });
 
