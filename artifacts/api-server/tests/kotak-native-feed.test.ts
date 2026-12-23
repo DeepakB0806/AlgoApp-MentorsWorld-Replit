@@ -43,7 +43,7 @@ test("SFeed relay converts Key Settings into the matching WS scheme and keeps he
   assert.equal(route.headers["x-relay-secret"], "relay-secret");
 });
 
-test("SFeed uses WSS with the shared HTTP relay host and port", () => {
+test("SFeed preserves the shared relay's HTTP-to-WS and HTTPS-to-WSS mapping", () => {
   const route = buildSFeedRelayConnection(
     "wss://e41.kotaksecurities.com/realtime",
     "http://relay.example.test:8080",
@@ -51,7 +51,7 @@ test("SFeed uses WSS with the shared HTTP relay host and port", () => {
   );
   assert.equal(route.ok, true);
   if (!route.ok) return;
-  assert.equal(route.url, "wss://relay.example.test:8080/realtime");
+  assert.equal(route.url, "ws://relay.example.test:8080/realtime");
   assert.equal(route.headers["x-target-url"], "wss://e41.kotaksecurities.com/realtime");
 
   const httpsRoute = buildSFeedRelayConnection(

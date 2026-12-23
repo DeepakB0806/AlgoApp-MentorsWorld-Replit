@@ -421,9 +421,7 @@ export function buildSFeedRelayConnection(
     return { ok: false, error: "Kotak SFeed target must be a credential-free WSS endpoint on a Kotak domain" };
   }
 
-  // RELAY_TARGET_URL is shared with relay HTTP requests. Keep its saved scheme
-  // intact for those callers, but always use TLS for the SFeed WebSocket tunnel.
-  relay.protocol = "wss:";
+  relay.protocol = relay.protocol === "https:" ? "wss:" : "ws:";
   relay.pathname = "/realtime";
   relay.search = "";
   relay.hash = "";
