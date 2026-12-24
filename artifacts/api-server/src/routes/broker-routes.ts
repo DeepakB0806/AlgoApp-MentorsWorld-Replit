@@ -1497,6 +1497,14 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
         Promise.all(plans.map(async (plan) => [plan.id, await storage.getOrderAttemptsByPlan(plan.id, 200)] as const)),
         Promise.all(plans.map(async (plan) => [plan.id, await storage.getReconciliationEventsByPlan(plan.id, 100)] as const)),
       ]);
+      const [maxCloseRetrySetting, exitRetryIntervalSetting] = profile.ownerUserId === getUserFromRequest(req)?.id
+        ? await Promise.all([
+            storage.getSetting("max_close_retry_count"),
+            storage.getSetting("squareoff_retry_interval_ms"),
+          ])
+        : [undefined, undefined];
+      const maxCloseRetryCount = Number(maxCloseRetrySetting?.value ?? "0");
+      const exitRetryIntervalMs = Number(exitRetryIntervalSetting?.value);
       const attempts = attemptRowsByPlan.flatMap(([, rows]) => rows);
       const basketIds = [...new Set(attempts.map((attempt) => attempt.basketId))];
       const baskets = await Promise.all(basketIds.map((basketId) => storage.getExecutionBasketById(basketId)));
@@ -1515,6 +1523,12 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
         orderAttemptsByPlanId: Object.fromEntries(attemptEntries),
         reconciliationEventsByPlanId: Object.fromEntries(reconciliationEntries),
         canManuallyRecover: profile.ownerUserId === getUserFromRequest(req)?.id,
+        exitRetryPolicy: profile.ownerUserId === getUserFromRequest(req)?.id
+          ? {
+              maxRetries: Number.isInteger(maxCloseRetryCount) && maxCloseRetryCount >= 0 ? maxCloseRetryCount : null,
+              intervalMs: Number.isInteger(exitRetryIntervalMs) && exitRetryIntervalMs >= 0 ? exitRetryIntervalMs : null,
+            }
+          : null,
       });
     } catch {
       res.status(500).json({ error: "Failed to fetch profile trades" });

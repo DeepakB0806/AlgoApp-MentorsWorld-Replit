@@ -38,6 +38,7 @@ import {
 import { toast } from "sonner";
 import {
   TradeRecoveryPanel,
+  type DashboardExitRetryPolicy,
   type DashboardOrderAttempt,
   type DashboardReconciliationEvent,
 } from "@/components/trade-recovery-panel";
@@ -63,6 +64,7 @@ interface DashboardLiveTrades {
   orderAttemptsByPlanId?: Record<string, DashboardOrderAttempt[]>;
   reconciliationEventsByPlanId?: Record<string, DashboardReconciliationEvent[]>;
   canManuallyRecover?: boolean;
+  exitRetryPolicy?: DashboardExitRetryPolicy | null;
 }
 
 async function fetchDashboardData<T>(path: string, brokerConfigId: string): Promise<T> {
@@ -1124,6 +1126,7 @@ function DashboardTradeCard({
   reconciliationEvents,
   brokerConfigId,
   canManuallyRecover,
+  exitRetryPolicy,
   nfoPositions,
   livePrices,
   brokerProfileName,
@@ -1137,6 +1140,7 @@ function DashboardTradeCard({
   reconciliationEvents: DashboardReconciliationEvent[];
   brokerConfigId: string;
   canManuallyRecover: boolean;
+  exitRetryPolicy: DashboardExitRetryPolicy | null;
   nfoPositions: Position[];
   livePrices: Map<string, number>;
   brokerProfileName: string;
@@ -1287,6 +1291,7 @@ function DashboardTradeCard({
           reconciliationEvents={reconciliationEvents}
           brokerConfigId={brokerConfigId}
           canManuallyRecover={canManuallyRecover}
+          exitRetryPolicy={exitRetryPolicy}
           onUpdated={onRefresh}
         />
       </CardContent>
@@ -1347,6 +1352,7 @@ function LiveTradesPanel({
               reconciliationEvents={data.reconciliationEventsByPlanId?.[plan.id] ?? []}
               brokerConfigId={brokerConfigId}
               canManuallyRecover={data.canManuallyRecover ?? false}
+              exitRetryPolicy={data.exitRetryPolicy ?? null}
               nfoPositions={nfoPositions}
               livePrices={livePrices}
               brokerProfileName={brokerProfileName}

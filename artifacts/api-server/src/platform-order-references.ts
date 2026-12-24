@@ -23,6 +23,29 @@ export function normalizeBlockCode(blockType: string): "UT" | "DT" | "NE" {
   throw new Error(`Cannot create an AlgoApp Order Ref for unsupported strategy block "${blockType}".`);
 }
 
+export async function getPersistedExitRetryCount(
+  storage: IStorage,
+  planId: string,
+  trades: Array<Pick<StrategyOrderAttempt, "tradeId">>,
+  purpose: "SE" | "SO",
+  blockType?: string,
+): Promise<number> {
+  const tradeIds = new Set(trades.map((trade) => trade.tradeId).filter((id): id is string => Boolean(id)));
+  if (tradeIds.size === 0) return 0;
+  const attempts = await storage.getOrderAttemptsByPlan(planId, 1000);
+  const blockCode = blockType ? normalizeBlockCode(blockType) : undefined;
+  const lastSequence = Math.max(0, ...attempts
+    .filter((attempt) =>
+      attempt.tradeId
+      && tradeIds.has(attempt.tradeId)
+      && attempt.purpose === purpose
+      && (!blockCode || attempt.blockCode === blockCode))
+    .map((attempt) => attempt.attemptSequence));
+  // A strategy EXIT begins with its signal-driven order before PersistentExit
+  // starts retrying. Square Off's persistent loop counts its first order too.
+  return Math.max(0, lastSequence - (purpose === "SE" ? 1 : 0));
+}
+
 function normalizedStrikeKey(value: string): string {
   const key = value.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
   if (!key) throw new Error("Cannot create an AlgoApp Order Ref without the resolved strike key.");

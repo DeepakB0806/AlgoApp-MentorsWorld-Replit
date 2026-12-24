@@ -49,6 +49,11 @@ export interface DashboardReconciliationEvent {
   retryAttempt?: number;
 }
 
+export interface DashboardExitRetryPolicy {
+  maxRetries: number | null;
+  intervalMs: number | null;
+}
+
 export function TradeRecoveryPanel({
   plan,
   trades,
@@ -56,6 +61,7 @@ export function TradeRecoveryPanel({
   reconciliationEvents,
   brokerConfigId,
   canManuallyRecover,
+  exitRetryPolicy,
   onUpdated,
 }: {
   plan: StrategyPlan;
@@ -64,6 +70,7 @@ export function TradeRecoveryPanel({
   reconciliationEvents: DashboardReconciliationEvent[];
   brokerConfigId: string;
   canManuallyRecover: boolean;
+  exitRetryPolicy: DashboardExitRetryPolicy | null;
   onUpdated: () => void;
 }) {
   const [reviewTrade, setReviewTrade] = useState<StrategyTrade | null>(null);
@@ -88,6 +95,8 @@ export function TradeRecoveryPanel({
     const event = latestEventFor(trade);
     return event && ["failed", "pending", "sending"].includes(event.notificationStatus) ? event : undefined;
   };
+  const exitAttemptsFor = (trade: StrategyTrade) => attemptsFor(trade)
+    .filter((attempt) => ["SE", "SO"].includes(attempt.purpose));
 
   const recheckMutation = useMutation({
     mutationFn: async () => {
@@ -187,6 +196,19 @@ export function TradeRecoveryPanel({
                   Last profile check: {new Date(event.verifiedAt).toLocaleString()} · POS quantity: {event.netPositionQuantity ?? "not available"} · working orders: {event.matchingWorkingOrderCount ?? "not available"} · Order Book: {event.orderReportStatus ?? "not available"} · Positions report: {event.positionReportStatus ?? "not available"}
                 </span>
               )}
+              <span className="text-xs">
+                Exit order attempts: {exitAttemptsFor(trade).length > 0
+                  ? exitAttemptsFor(trade).map((attempt) => `${attempt.purpose} #${attempt.attemptSequence}`).join(", ")
+                  : "none"}
+                {" · "}configured cap: {exitRetryPolicy?.maxRetries === null || exitRetryPolicy?.maxRetries === undefined
+                  ? "unavailable"
+                  : exitRetryPolicy.maxRetries === 0
+                    ? "unlimited"
+                    : exitRetryPolicy.maxRetries}
+                {" · "}retry delay: {exitRetryPolicy?.intervalMs === null || exitRetryPolicy?.intervalMs === undefined
+                  ? "unavailable"
+                  : `${exitRetryPolicy.intervalMs} ms`}
+              </span>
               {notificationIssue && (
                 <span className="text-xs font-medium text-destructive">
                   Owner alert email {notificationIssue.notificationStatus}
@@ -280,7 +302,7 @@ export function TradeRecoveryPanel({
           <DialogHeader>
             <DialogTitle>Record a manual broker review</DialogTitle>
             <DialogDescription>
-              Enter what you checked in this profile’s Order Book, Trade Book, and Positions. For a rejected exit, enter the signed remaining position and confirm no matching order is working. This is stored as user-submitted evidence, not a live API result. If an earlier EXIT exists, the server runs a fresh broker check and resumes the normal retry path only if exposure remains and no order is working.
+              Enter what you checked in this profile’s Order Book, Trade Book, and Positions within the last 60 seconds. Older evidence cannot resolve the trade. For a rejected exit, enter the signed remaining position and confirm no matching order is working. This is stored as user-submitted evidence, not a live API result. If an earlier EXIT exists, the server runs a fresh broker check and resumes the normal retry path only if exposure remains and no order is working.
             </DialogDescription>
           </DialogHeader>
           {reviewTrade && (

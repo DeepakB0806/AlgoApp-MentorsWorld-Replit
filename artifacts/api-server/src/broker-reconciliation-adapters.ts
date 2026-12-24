@@ -61,7 +61,7 @@ function asRows(response: { success: boolean; data?: unknown[]; error?: string }
   return { availability: "available", rows: response.data as Record<string, unknown>[] };
 }
 
-function upper(value: string | null | undefined): string {
+function upper(value: unknown): string {
   return String(value ?? "").trim().toUpperCase();
 }
 

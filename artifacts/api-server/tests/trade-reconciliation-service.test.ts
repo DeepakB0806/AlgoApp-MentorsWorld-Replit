@@ -1,6 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { recordManualTradeReviewUnlocked, resolveTradeEvidence } from "../src/trade-reconciliation";
+import {
+  createEvent,
+  getUnresolvedTradesForStrategyProfile,
+  notifyOwnerIfNeeded,
+  recordManualTradeReviewUnlocked,
+  reconcileBrokerProfile,
+  resolveBrokerTradeReconciliationIntervalSeconds,
+  resolveTradeEvidence,
+  runReconciliationCycle,
+} from "../src/trade-reconciliation";
 
 const profile = { id: "profile-1", brokerName: "kotak_neo", apiVersion: "v3_current" } as any;
 profile.ownerUserId = "owner-1";
@@ -58,11 +67,13 @@ function makeReports({
     quantityExplicit: true,
     averagePrice: 102.5,
   }],
+  fetchedAt = new Date(),
 }: {
   orderStatus?: string;
   orderSide?: string;
   tradeRows?: Array<Record<string, unknown>>;
   positionRows?: Array<Record<string, unknown>>;
+  fetchedAt?: Date;
 } = {}) {
   const orderBookRows = orderStatus
     ? [{
@@ -80,9 +91,9 @@ function makeReports({
     provider: "kotak_neo",
     apiVersion: "v3_current",
     contractVersion: "reconciliation-v1",
-    orderBook: { availability: "available", fetchedAt: new Date(), rows: orderBookRows },
-    tradeBook: { availability: "available", fetchedAt: new Date(), rows: tradeRows },
-    positions: { availability: "available", fetchedAt: new Date(), rows: positionRows },
+    orderBook: { availability: "available", fetchedAt, rows: orderBookRows },
+    tradeBook: { availability: "available", fetchedAt, rows: tradeRows },
+    positions: { availability: "available", fetchedAt, rows: positionRows },
   } as any;
 }
 
@@ -114,6 +125,12 @@ function makeManualStorage(trade: any, attempts: any[] = [], additionalPlans: an
       const saved = { id: `event-${events.length + 1}`, ...event };
       events.push(saved);
       return saved;
+    },
+    getReconciliationEventsByPlan: async (planId: string) => events.filter((event) => event.planId === planId),
+    updateTradeReconciliationEvent: async (eventId: string, patch: Record<string, unknown>) => {
+      const event = events.find((item) => item.id === eventId);
+      if (event) Object.assign(event, patch);
+      return event;
     },
     updateUnresolvedStrategyTrade: async (_id: string, patch: Record<string, unknown>) => {
       patches.push(patch);
@@ -360,16 +377,98 @@ test("exact Order ID evidence with a different contract remains unresolved", asy
   assert.equal(patches.length, 0);
 });
 
+test("matching symbol with a different product does not satisfy exact-trade evidence", async () => {
+  const { storage, patches } = makeStorage();
+  const result = await resolveTradeEvidence(
+    storage,
+    profile,
+    plan,
+    makeTrade(),
+    [makeTrade()],
+    [makeAttempt()],
+    makeReports({ tradeRows: [{
+      brokerOrderId: "order-1",
+      tradingSymbol: "NIFTY26D2225200PE",
+      exchange: "NFO",
+      productType: "NRML",
+      side: "BUY",
+      quantity: 50,
+      averagePrice: 102.5,
+      status: "",
+    }] }),
+    "scheduled",
+  );
+  assert.equal(result.resolution, "unresolved");
+  assert.equal(result.reasonCode, "tradebook_contract_or_side_mismatch");
+  assert.equal(patches.length, 0);
+});
+
+test("a stale broker Positions snapshot cannot resolve the order or release exposure holds", async () => {
+  const { storage, patches } = makeStorage();
+  const result = await resolveTradeEvidence(
+    storage,
+    profile,
+    plan,
+    makeTrade(),
+    [makeTrade()],
+    [makeAttempt()],
+    makeReports({ fetchedAt: new Date(Date.now() - 60_001) }),
+    "scheduled",
+  );
+  assert.equal(result.resolution, "unresolved");
+  assert.equal(result.reasonCode, "stale_or_untimed_report");
+  assert.equal(patches.length, 0);
+});
+
 test("manual rejected exit records evidence and resumes as known-open close_failed", async () => {
   const trade = makeTrade({ exitAction: "SELL" });
   const attempt = makeAttempt({ purpose: "SE", side: "SELL", createdAt: new Date() });
   const { storage, patches, events } = makeManualStorage(trade, [attempt]);
-  await recordManualTradeReviewUnlocked(storage, makeManualInput(trade, attempt));
+  await recordManualTradeReviewUnlocked(storage, makeManualInput(trade, attempt), () => undefined);
   assert.equal(events[0]?.resolution, "open");
   assert.equal(events[0]?.triggerSource, "manual_review");
   assert.equal(events[0]?.manualEvidenceSource, "Kotak Order Book and Positions");
+  assert.equal(events[0]?.actorUserId, "owner-1");
+  assert.equal(new Date(events[0]?.manualEvidenceObservedAt as any).toISOString().slice(0, 10), new Date().toISOString().slice(0, 10));
   assert.equal(patches[0]?.status, "close_failed");
   assert.equal(patches[0]?.quantity, 50);
+});
+
+test("manual confirmed-open and broker-flat outcomes use only evidence-supported lifecycle states", async () => {
+  const openTrade = makeTrade();
+  const openAttempt = makeAttempt();
+  const openStore = makeManualStorage(openTrade, [openAttempt]);
+  await recordManualTradeReviewUnlocked(openStore.storage, makeManualInput(openTrade, openAttempt, {
+    outcome: "confirmed_open",
+    averagePrice: 102.5,
+  }), () => undefined);
+  assert.equal(openStore.events[0]?.resolution, "open");
+  assert.equal(openStore.patches[0]?.status, "open");
+
+  const flatTrade = makeTrade();
+  const flatAttempt = makeAttempt();
+  const flatStore = makeManualStorage(flatTrade, [flatAttempt]);
+  await recordManualTradeReviewUnlocked(flatStore.storage, makeManualInput(flatTrade, flatAttempt, {
+    outcome: "broker_flat",
+    quantity: 0,
+    brokerOrderStatus: null,
+  }), () => undefined);
+  assert.equal(flatStore.events[0]?.resolution, "broker_flat");
+  assert.equal(flatStore.patches[0]?.status, "broker_flat");
+});
+
+test("manual evidence older than the sixty-second freshness window cannot resolve an order", async () => {
+  const trade = makeTrade({ exitAction: "SELL" });
+  const attempt = makeAttempt({ purpose: "SE", side: "SELL", createdAt: new Date() });
+  const { storage, events, patches } = makeManualStorage(trade, [attempt]);
+  await assert.rejects(
+    recordManualTradeReviewUnlocked(storage, makeManualInput(trade, attempt, {
+      observedAt: new Date(Date.now() - 60_001),
+    }), () => undefined),
+    /within the past 60 seconds/,
+  );
+  assert.equal(events.length, 0);
+  assert.equal(patches.length, 0);
 });
 
 test("manual recovery rejects an exit with a working order or unsafe signed position", async () => {
@@ -377,12 +476,28 @@ test("manual recovery rejects an exit with a working order or unsafe signed posi
   const attempt = makeAttempt({ purpose: "SE", side: "SELL", createdAt: new Date() });
   const { storage, events, patches } = makeManualStorage(trade, [attempt]);
   await assert.rejects(
-    recordManualTradeReviewUnlocked(storage, makeManualInput(trade, attempt, { matchingWorkingOrderCount: 1 })),
+    recordManualTradeReviewUnlocked(storage, makeManualInput(trade, attempt, { matchingWorkingOrderCount: 1 }), () => undefined),
     /no matching working order/,
   );
   await assert.rejects(
-    recordManualTradeReviewUnlocked(storage, makeManualInput(trade, attempt, { quantity: -50 })),
+    recordManualTradeReviewUnlocked(storage, makeManualInput(trade, attempt, { quantity: -50 }), () => undefined),
     /signed Positions quantity/,
+  );
+  await assert.rejects(
+    recordManualTradeReviewUnlocked(storage, makeManualInput(trade, attempt, { actorUserId: "another-owner" }), () => undefined),
+    /Only this broker profile's exact owner/,
+  );
+  assert.equal(events.length, 0);
+  assert.equal(patches.length, 0);
+});
+
+test("manual rejected entry remains unresolved if exact-contract exposure is still present", async () => {
+  const trade = makeTrade();
+  const attempt = makeAttempt();
+  const { storage, events, patches } = makeManualStorage(trade, [attempt]);
+  await assert.rejects(
+    recordManualTradeReviewUnlocked(storage, makeManualInput(trade, attempt), () => undefined),
+    /requires zero exact-contract Positions exposure/,
   );
   assert.equal(events.length, 0);
   assert.equal(patches.length, 0);
@@ -397,8 +512,134 @@ test("manual recovery cannot assign a shared contract to another active strategy
     ? [trade]
     : [makeTrade({ id: "other-trade", planId: otherPlan.id, status: "open" })];
   await assert.rejects(
-    recordManualTradeReviewUnlocked(storage, makeManualInput(trade, attempt)),
+    recordManualTradeReviewUnlocked(storage, makeManualInput(trade, attempt), () => undefined),
     /Other live strategy records share this exact contract/,
   );
   assert.equal(events.length, 0);
+});
+
+test("unresolved email goes only to the exact profile owner and is sent once", async () => {
+  const trade = makeTrade();
+  const profileOne = { ...profile, id: "profile-1", ownerUserId: "owner-1" };
+  const profileTwo = { ...profile, id: "profile-2", ownerUserId: "owner-2" };
+  const { storage, events } = makeManualStorage(trade);
+  const sentTo: string[] = [];
+  const dependencies = {
+    getOwner: async (ownerUserId: string) => ({ email: `${ownerUserId}@example.test`, firstName: ownerUserId, lastName: null }),
+    send: async (message: { to: string }) => {
+      sentTo.push(message.to);
+      return true;
+    },
+  } as any;
+
+  for (const targetProfile of [profileOne, profileTwo]) {
+    const event = await createEvent(storage, targetProfile, plan, trade, makeReports(), "scheduled", "unresolved", "insufficient_exact_evidence");
+    await notifyOwnerIfNeeded(storage, event, trade, plan, targetProfile, "No definitive broker evidence.", dependencies);
+  }
+  assert.deepEqual(sentTo, ["owner-1@example.test", "owner-2@example.test"]);
+  assert.equal(events.every((event) => event.notificationStatus === "sent"), true);
+});
+
+test("failed unresolved alert delivery stays visible and does not resend on every poll", async () => {
+  const trade = makeTrade();
+  const { storage, events } = makeManualStorage(trade);
+  const sentTo: string[] = [];
+  const dependencies = {
+    getOwner: async (ownerUserId: string) => ({ email: `${ownerUserId}@example.test`, firstName: null, lastName: null }),
+    send: async (message: { to: string }) => {
+      sentTo.push(message.to);
+      return false;
+    },
+  } as any;
+  const firstEvent = await createEvent(storage, profile, plan, trade, makeReports(), "scheduled", "unresolved", "insufficient_exact_evidence");
+  await notifyOwnerIfNeeded(storage, firstEvent, trade, plan, profile, "No definitive broker evidence.", dependencies);
+  assert.equal(events[0]?.notificationStatus, "failed");
+
+  const laterEvent = await createEvent(storage, profile, plan, trade, makeReports(), "scheduled", "unresolved", "insufficient_exact_evidence");
+  assert.equal(laterEvent.notificationStatus, "failed");
+  assert.equal(laterEvent.notificationError, "Email delivery failed; check configured mail service");
+  assert.equal(laterEvent.notificationDedupKey, null);
+  await notifyOwnerIfNeeded(storage, laterEvent, trade, plan, profile, "No definitive broker evidence.", dependencies);
+  assert.deepEqual(sentTo, ["owner-1@example.test"]);
+});
+
+test("scheduled cycles check each eligible UCC once and continue after one profile fails", async () => {
+  const profiles = [
+    { id: "profile-a", isArchived: false },
+    { id: "profile-b", isArchived: false },
+    { id: "profile-empty", isArchived: false },
+    { id: "profile-archived", isArchived: true },
+  ] as any[];
+  const plansByProfile: Record<string, any[]> = {
+    "profile-a": [{ id: "plan-a", brokerConfigId: "profile-a" }],
+    "profile-b": [{ id: "plan-b", brokerConfigId: "profile-b" }],
+    "profile-empty": [{ id: "plan-empty", brokerConfigId: "profile-empty" }],
+    "profile-archived": [{ id: "plan-archived", brokerConfigId: "profile-archived" }],
+  };
+  const tradesByPlan: Record<string, any[]> = {
+    "plan-a": [makeTrade({ id: "trade-a", planId: "plan-a", status: "unresolved" })],
+    "plan-b": [makeTrade({ id: "trade-b", planId: "plan-b", status: "close_failed" })],
+    "plan-empty": [],
+    "plan-archived": [makeTrade({ id: "trade-archived", planId: "plan-archived" })],
+  };
+  const tradesById = Object.fromEntries(Object.values(tradesByPlan).flat().map((trade) => [trade.id, trade]));
+  const storage = {
+    getStrategyPlansByBrokerConfigId: async (profileId: string) => plansByProfile[profileId] ?? [],
+    getStrategyTradesByPlan: async (planId: string) => tradesByPlan[planId] ?? [],
+    getStrategyTrade: async (tradeId: string) => tradesById[tradeId],
+  } as any;
+  const checked: string[] = [];
+  const resumed: string[] = [];
+  const originalConsoleError = console.error;
+  console.error = () => undefined;
+  try {
+    const checkedProfiles = await runReconciliationCycle(
+      storage,
+      profiles,
+      async (_storage, targetProfile) => {
+        checked.push(targetProfile.id);
+        if (targetProfile.id === "profile-a") throw new Error("report fetch failed");
+        return { checked: 1, resolved: 0, unresolved: 0, retryEligibleTradeIds: ["trade-b"] };
+      },
+      async (_storage, planId, blockType, targetProfile) => {
+        resumed.push(`${targetProfile.id}:${planId}:${blockType}`);
+      },
+    );
+    assert.equal(checkedProfiles, 2);
+  } finally {
+    console.error = originalConsoleError;
+  }
+  assert.deepEqual(checked, ["profile-a", "profile-b"]);
+  assert.deepEqual(resumed, ["profile-b:plan-b:uptrendLegs"]);
+});
+
+test("broker reconciliation interval defaults to sixty seconds and validates the saved range", () => {
+  assert.equal(resolveBrokerTradeReconciliationIntervalSeconds(undefined), 60);
+  assert.equal(resolveBrokerTradeReconciliationIntervalSeconds("60"), 60);
+  assert.equal(resolveBrokerTradeReconciliationIntervalSeconds("5"), 5);
+  assert.equal(resolveBrokerTradeReconciliationIntervalSeconds("3600"), 3600);
+  assert.equal(resolveBrokerTradeReconciliationIntervalSeconds("4"), 60);
+  assert.equal(resolveBrokerTradeReconciliationIntervalSeconds("3601"), 60);
+  assert.equal(resolveBrokerTradeReconciliationIntervalSeconds("5.5"), 60);
+});
+
+test("the entry hold spans sibling plans for the same strategy/profile but not other profiles", async () => {
+  const currentPlan = { id: "plan-current", configId: "config-1", brokerConfigId: "profile-1" } as any;
+  const plans = [
+    currentPlan,
+    { id: "plan-sibling", configId: "config-1", brokerConfigId: "profile-1" },
+    { id: "plan-other-profile", configId: "config-1", brokerConfigId: "profile-2" },
+    { id: "plan-other-strategy", configId: "config-2", brokerConfigId: "profile-1" },
+  ];
+  let unresolvedSibling = [makeTrade({ id: "trade-sibling", planId: "plan-sibling", status: "unresolved" })];
+  const storage = {
+    getStrategyPlansByConfig: async (configId: string) => plans.filter((plan) => plan.configId === configId),
+    getUnresolvedTradesByPlan: async (planId: string) => planId === "plan-sibling" ? unresolvedSibling : [],
+  } as any;
+  assert.deepEqual(
+    (await getUnresolvedTradesForStrategyProfile(storage, currentPlan)).map((trade) => trade.id),
+    ["trade-sibling"],
+  );
+  unresolvedSibling = [];
+  assert.deepEqual(await getUnresolvedTradesForStrategyProfile(storage, currentPlan), []);
 });

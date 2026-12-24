@@ -50,13 +50,15 @@ import {
 } from "./kotak-native-feed";
 import { routeBrokerFailure, type ErrorRouteContext } from "./kotak-error-routing";
 import { safeErrorMessage, type KotakFailure } from "./kotak-error-policy";
+import { exitRetryCapReached, parseExitRetryIntervalMs, parseMaxCloseRetryCount } from "./exit-retry-policy";
 import {
   createExecutionReferenceContext,
   createFollowupExecutionReferenceContext,
   createPlatformOrderAttempt,
+  getPersistedExitRetryCount,
   makeTradeChainRef,
 } from "./platform-order-references";
-import { reconcileBrokerProfile, requestImmediateReconciliation } from "./trade-reconciliation";
+import { getUnresolvedTradesForStrategyProfile, reconcileBrokerProfile, requestImmediateReconciliation } from "./trade-reconciliation";
 import {
   isKotakAuthFailure,
   persistUnknownKotakBasket,
@@ -1921,16 +1923,6 @@ function buildEntryBasket(ctx: TradeContext, currentOpen: StrategyTrade[]): Bask
 // ═══════════════════════════════════════════════════════════════════════════════
 // BUY EXECUTION (HANDLES "ENTRY" SIGNALS)
 // ═══════════════════════════════════════════════════════════════════════════════
-async function getUnresolvedTradesForStrategyProfile(
-  storage: IStorage,
-  plan: StrategyPlan,
-): Promise<StrategyTrade[]> {
-  const plans = (await storage.getStrategyPlansByConfig(plan.configId))
-    .filter((candidate) => candidate.brokerConfigId === plan.brokerConfigId);
-  const tradeGroups = await Promise.all(plans.map((candidate) => storage.getUnresolvedTradesByPlan(candidate.id)));
-  return tradeGroups.flat();
-}
-
 async function executeBuySignal(
   storage: IStorage, plan: StrategyPlan, brokerConfig: BrokerConfig, ctx: TradeContext,
 ): Promise<TradeResult> {
@@ -2682,10 +2674,22 @@ export function startPersistentSquareOff(
       persistentSquareOffActive.delete(planId);
       return;
     }
+    const persistedRetryCount = await getPersistedExitRetryCount(
+      storage,
+      planId,
+      unclosed.filter((trade) => safeTradeIds.includes(trade.id)).map((trade) => ({ tradeId: trade.id })),
+      "SO",
+    );
+    retryAttempt = Math.max(retryAttempt, persistedRetryCount);
     // Max retry cap — if configured, stop retrying after N attempts and leave for Force-Close
     const maxRetrySetting = await storage.getSetting("max_close_retry_count");
-    const maxRetries = parseInt(maxRetrySetting?.value || "0", 10);
-    if (maxRetries > 0 && retryAttempt >= maxRetries) {
+    const maxRetries = parseMaxCloseRetryCount(maxRetrySetting?.value);
+    if (maxRetries === null) {
+      console.error("[TE] PersistentSquareOff stopped: max_close_retry_count is invalid.");
+      persistentSquareOffActive.delete(planId);
+      return;
+    }
+    if (exitRetryCapReached(maxRetries, retryAttempt)) {
       console.error(`[TE] PersistentSquareOff cap reached (${maxRetries} attempts) for plan ${planId}. Stopping — use Force-Close button to manually clear.`);
       persistentSquareOffActive.delete(planId);
       return;
@@ -2695,12 +2699,12 @@ export function startPersistentSquareOff(
     console.log(`[TE] PersistentSquareOff — ${unclosed.length} unclosed leg(s) for plan ${planId}, attempt ${retryAttempt}${maxRetries > 0 ? `/${maxRetries}` : ""}...`);
     await squareOffPlan(storage, planId, brokerConfig, safeTradeIds);
     const settingRow = await storage.getSetting("squareoff_retry_interval_ms");
-    if (!settingRow?.value && settingRow?.value !== "0") {
+    const intervalMs = parseExitRetryIntervalMs(settingRow?.value);
+    if (intervalMs === null) {
       const abortMsg = "ABORT: squareoff_retry_interval_ms is missing from app_settings.";
       console.error(`[TE] ${abortMsg}`);
       throw new Error(abortMsg);
     }
-    const intervalMs = Math.max(0, parseInt(settingRow.value, 10));
     setTimeout(attempt, intervalMs);
   }
 
@@ -2752,14 +2756,22 @@ export function startPersistentExit(
       persistentExitActive.delete(key);
       return;
     }
+    const persistedRetryCount = await getPersistedExitRetryCount(
+      storage,
+      planId,
+      safelyRetryable.map((trade) => ({ tradeId: trade.id })),
+      "SE",
+      blockType,
+    );
+    retryAttempt = Math.max(retryAttempt, persistedRetryCount);
     const maxRetrySetting = await storage.getSetting("max_close_retry_count");
-    const maxRetries = Number(maxRetrySetting?.value ?? "0");
-    if (!Number.isInteger(maxRetries) || maxRetries < 0) {
+    const maxRetries = parseMaxCloseRetryCount(maxRetrySetting?.value);
+    if (maxRetries === null) {
       console.error(`[TE] PersistentExit stopped: max_close_retry_count is invalid.`);
       persistentExitActive.delete(key);
       return;
     }
-    if (maxRetries > 0 && retryAttempt >= maxRetries) {
+    if (exitRetryCapReached(maxRetries, retryAttempt)) {
       console.error(`[TE] PersistentExit cap reached (${maxRetries} attempts) for plan ${planId} block ${blockType}.`);
       persistentExitActive.delete(key);
       return;
@@ -2774,12 +2786,12 @@ export function startPersistentExit(
     }
     tradingCache.invalidateOpenTrades(planId);
     const settingRow = await storage.getSetting("squareoff_retry_interval_ms");
-    if (!settingRow?.value && settingRow?.value !== "0") {
+    const intervalMs = parseExitRetryIntervalMs(settingRow?.value);
+    if (intervalMs === null) {
       const abortMsg = "ABORT: squareoff_retry_interval_ms is missing from app_settings.";
       console.error(`[TE] ${abortMsg}`);
       throw new Error(abortMsg);
     }
-    const intervalMs = Math.max(0, parseInt(settingRow.value, 10));
     setTimeout(attempt, intervalMs);
   }
 

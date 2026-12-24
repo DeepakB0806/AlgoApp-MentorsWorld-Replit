@@ -13,7 +13,7 @@ import {
   resolveBrokerReconciliationAdapter,
 } from "../src/broker-reconciliation-adapters";
 import { getDefaultBrokerApiVersion, isSupportedBrokerApiVersion } from "../src/broker-api-version-registry";
-import { makePlatformOrderRef } from "../src/platform-order-references";
+import { getPersistedExitRetryCount, makePlatformOrderRef } from "../src/platform-order-references";
 
 test("reconciliation adapter requires an exact active provider/API version", () => {
   assert.equal(resolveBrokerReconciliationAdapter({ brokerName: "kotak_neo", apiVersion: "v3_current" })?.contractVersion, "reconciliation-v1");
@@ -80,6 +80,19 @@ test("Order Ref preserves hierarchy, block, contract, side, purpose, and sequenc
     purpose: "SE",
     sequence: 3,
   }));
+});
+
+test("persistent exit caps resume from saved Order Ref sequences after a process restart", async () => {
+  const attempts = [
+    { tradeId: "trade-1", purpose: "SE", blockCode: "UT", attemptSequence: 1 },
+    { tradeId: "trade-1", purpose: "SE", blockCode: "UT", attemptSequence: 3 },
+    { tradeId: "trade-2", purpose: "SE", blockCode: "DT", attemptSequence: 6 },
+    { tradeId: "trade-1", purpose: "SO", blockCode: "UT", attemptSequence: 2 },
+  ];
+  const storage = { getOrderAttemptsByPlan: async () => attempts } as any;
+  assert.equal(await getPersistedExitRetryCount(storage, "plan-1", [{ tradeId: "trade-1" }], "SE", "uptrendLegs"), 2);
+  assert.equal(await getPersistedExitRetryCount(storage, "plan-1", [{ tradeId: "trade-1" }], "SO"), 2);
+  assert.equal(await getPersistedExitRetryCount(storage, "plan-1", [{ tradeId: "trade-2" }], "SE", "uptrendLegs"), 0);
 });
 
 test("Current v3 order reports preserve returned provider IDs and normalized contract", () => {

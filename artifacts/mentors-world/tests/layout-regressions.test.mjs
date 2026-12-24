@@ -131,6 +131,10 @@ test("Dashboard trade recovery exposes Basket and Order Refs, scoped reports, an
   assert.match(panel, /Open this profile in Dashboard POS/);
   assert.match(panel, /Open this strategy in Process Flow/);
   assert.match(panel, /notificationStatus/);
+  assert.match(panel, /Exit order attempts/);
+  assert.match(panel, /configured cap/);
+  assert.match(panel, /within the last 60 seconds/);
+  assert.match(dashboard, /exitRetryPolicy/);
   assert.match(dashboard, /get\("brokerConfigId"\)/);
   assert.match(brokerApi, /processFlowPlanId/);
   assert.match(brokerApi, /initialPlanId=\{initialProcessFlowPlanId\}/);

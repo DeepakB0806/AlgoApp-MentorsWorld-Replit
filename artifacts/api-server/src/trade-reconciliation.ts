@@ -35,6 +35,7 @@ const ACTIVE_OR_UNRESOLVED_STATUSES = [
   "rolling_back",
   "rollback_failed",
 ];
+export const MAX_RECONCILIATION_REPORT_AGE_MS = 60_000;
 const inFlightProfiles = new Set<string>();
 let monitorTimer: ReturnType<typeof setTimeout> | undefined;
 let monitorStarted = false;
@@ -89,19 +90,29 @@ function messageForAlert(
   ].join(" ");
 }
 
-async function notifyOwnerIfNeeded(
+export async function notifyOwnerIfNeeded(
   storage: IStorage,
   event: Awaited<ReturnType<IStorage["createTradeReconciliationEvent"]>>,
   trade: StrategyTrade,
   plan: StrategyPlan,
   profile: BrokerConfig,
   reason: string,
+  dependencies: {
+    getOwner: (ownerUserId: string) => Promise<{ email: string | null; firstName: string | null; lastName: string | null } | undefined>;
+    send: typeof sendEmail;
+  } = {
+    getOwner: async (ownerUserId) => {
+      const [owner] = await db.select({ email: users.email, firstName: users.firstName, lastName: users.lastName })
+        .from(users)
+        .where(eq(users.id, ownerUserId))
+        .limit(1);
+      return owner;
+    },
+    send: sendEmail,
+  },
 ): Promise<void> {
   if (!profile.ownerUserId || !event.notificationDedupKey || event.notificationStatus === "not_required" || event.notificationStatus === "sent") return;
-  const [owner] = await db.select({ email: users.email, firstName: users.firstName, lastName: users.lastName })
-    .from(users)
-    .where(eq(users.id, profile.ownerUserId))
-    .limit(1);
+  const owner = await dependencies.getOwner(profile.ownerUserId);
   if (!owner?.email) {
     await storage.updateTradeReconciliationEvent(event.id, {
       notificationStatus: "failed",
@@ -117,7 +128,7 @@ async function notifyOwnerIfNeeded(
   const body = messageForAlert(event, trade, plan, profile, reason);
   let sent = false;
   try {
-    sent = await sendEmail({
+    sent = await dependencies.send({
       to: owner.email,
       toName: [owner.firstName, owner.lastName].filter(Boolean).join(" ") || owner.email,
       subject: `Trade status needs review: ${plan.name}`,
@@ -192,7 +203,7 @@ async function synchronizePlanTradeState(
   await storage.updateStrategyPlan(plan.id, { tradedStatus: "not_traded", awaitingCleanEntry: true });
 }
 
-async function createEvent(
+export async function createEvent(
   storage: IStorage,
   profile: BrokerConfig,
   plan: StrategyPlan,
@@ -259,6 +270,16 @@ async function createEvent(
   return event;
 }
 
+export async function getUnresolvedTradesForStrategyProfile(
+  storage: IStorage,
+  plan: StrategyPlan,
+): Promise<StrategyTrade[]> {
+  const plans = (await storage.getStrategyPlansByConfig(plan.configId))
+    .filter((candidate) => candidate.brokerConfigId === plan.brokerConfigId);
+  const tradeGroups = await Promise.all(plans.map((candidate) => storage.getUnresolvedTradesByPlan(candidate.id)));
+  return tradeGroups.flat();
+}
+
 export async function resolveTradeEvidence(
   storage: IStorage,
   profile: BrokerConfig,
@@ -275,6 +296,12 @@ export async function resolveTradeEvidence(
     || reports.positions.availability !== "available"
   ) {
     return { resolution: "unresolved", reasonCode: "report_unavailable", reason: "One or more exact-profile broker reports were unavailable or malformed." };
+  }
+  const nowMs = Date.now();
+  const reportTimes = [reports.orderBook.fetchedAt, reports.tradeBook.fetchedAt, reports.positions.fetchedAt]
+    .map((timestamp) => timestamp instanceof Date ? timestamp.getTime() : Number.NaN);
+  if (reportTimes.some((timestamp) => !Number.isFinite(timestamp) || timestamp > nowMs || nowMs - timestamp > MAX_RECONCILIATION_REPORT_AGE_MS)) {
+    return { resolution: "unresolved", reasonCode: "stale_or_untimed_report", reason: "At least one broker report is older than 60 seconds or has no valid observation time; fetch current evidence before resolving this trade." };
   }
 
   const orders = reportRows<ReconciliationOrder>(reports, "orderBook");
@@ -428,7 +455,12 @@ export async function resolveTradeEvidence(
           reason: "The exit was rejected/cancelled, but live Positions do not confirm attributable open exposure with no working order.",
         };
       }
-      const patch = { status: "close_failed", rejectedReason: `Broker confirmed exit ${order.status}`, updatedAt: new Date().toISOString() };
+      const patch = {
+        status: "close_failed",
+        quantity: Math.abs(explicitPosition.quantity),
+        rejectedReason: `Broker confirmed exit ${order.status}`,
+        updatedAt: new Date().toISOString(),
+      };
       const updated = await storage.updateUnresolvedStrategyTrade(trade.id, patch);
       if (!updated) await storage.updateStrategyTrade(trade.id, patch);
       return { resolution: "open", reasonCode: "exit_rejected_position_confirmed", reason: `Broker confirmed the exit order was ${order.status}; exact-profile Positions confirms exposure and no matching working order.` };
@@ -698,6 +730,7 @@ export async function recordManualTradeReviewUnlocked(
     brokerOrderStatus: string | null;
     matchingWorkingOrderCount: number;
   },
+  audit: typeof addPfl = addPfl,
 ): Promise<void> {
   const { profile, plan, trade } = input;
   if (!profile.ownerUserId || profile.ownerUserId !== input.actorUserId) {
@@ -705,6 +738,14 @@ export async function recordManualTradeReviewUnlocked(
   }
   if (plan.brokerConfigId !== profile.id || trade.planId !== plan.id) throw new Error("The selected strategy trade does not belong to this broker profile.");
   if (!["unresolved", "pending_basket"].includes(trade.status)) throw new Error("This trade is no longer unresolved.");
+  const observedAtMs = new Date(input.observedAt).getTime();
+  if (
+    !Number.isFinite(observedAtMs)
+    || observedAtMs > Date.now()
+    || Date.now() - observedAtMs > MAX_RECONCILIATION_REPORT_AGE_MS
+  ) {
+    throw new Error("Manual broker evidence must be checked within the past 60 seconds. Refresh the broker reports before recording a resolution.");
+  }
   if (!sameContract({
     tradingSymbol: trade.tradingSymbol,
     exchange: trade.exchange,
@@ -769,6 +810,9 @@ export async function recordManualTradeReviewUnlocked(
     const expected = input.outcome === "confirmed_rejected" ? "REJECTED" : "CANCELLED";
     if (!input.brokerOrderId || !input.brokerOrderStatus || upper(input.brokerOrderStatus) !== expected) {
       throw new Error("Rejected/cancelled requires the exact broker Order ID and matching terminal status.");
+    }
+    if (!isExitAttempt && (input.quantity !== 0 || input.matchingWorkingOrderCount !== 0)) {
+      throw new Error("A rejected/cancelled entry requires zero exact-contract Positions exposure and no matching working order.");
     }
     if (
       isExitAttempt
@@ -858,7 +902,7 @@ export async function recordManualTradeReviewUnlocked(
     if (!updated) throw new Error("The unresolved trade changed during manual review; reload the profile and recheck.");
     await synchronizePlanTradeState(storage, plan, "flat");
   }
-  addPfl(plan, profile, trade, resolution === "unresolved" ? "error" : "info",
+  audit(plan, profile, trade, resolution === "unresolved" ? "error" : "info",
     `[MANUAL REVIEW] User-submitted evidence (${input.evidenceSource.trim()}) recorded at ${input.observedAt.toISOString()}; outcome=${resolution}. This is not a live broker API result. ${input.evidenceSummary.trim()}`);
   if (resolution === "unresolved") await notifyOwnerIfNeeded(storage, event, trade, plan, profile, "Manual review left the lifecycle unresolved.");
 }
@@ -894,6 +938,49 @@ export async function recordManualTradeReview(
   }
 }
 
+export async function runReconciliationCycle(
+  storage: IStorage,
+  profiles: BrokerConfig[],
+  reconcile: typeof reconcileBrokerProfile = reconcileBrokerProfile,
+  resumeExit: (storage: IStorage, planId: string, blockType: string, profile: BrokerConfig) => Promise<void> = async (storage, planId, blockType, profile) => {
+    const executor = await import("./te-kotak-neo-v3");
+    executor.startPersistentExit(storage, planId, blockType, profile);
+  },
+): Promise<number> {
+  let checkedProfiles = 0;
+  for (const profile of profiles.filter((item) => !item.isArchived)) {
+    try {
+      const plans = (await storage.getStrategyPlansByBrokerConfigId(profile.id))
+        .filter((plan) => plan.brokerConfigId === profile.id);
+      let hasCandidate = false;
+      for (const plan of plans) {
+        const trades = await storage.getStrategyTradesByPlan(plan.id);
+        if (trades.some((trade) => ACTIVE_OR_UNRESOLVED_STATUSES.includes(trade.status))) {
+          hasCandidate = true;
+          break;
+        }
+      }
+      if (!hasCandidate) continue;
+      checkedProfiles++;
+      const result = await reconcile(storage, profile, "scheduled");
+      for (const tradeId of result.retryEligibleTradeIds || []) {
+        const trade = await storage.getStrategyTrade(tradeId);
+        if (trade) await resumeExit(storage, trade.planId, trade.blockType, profile);
+      }
+    } catch (error) {
+      console.error(`[TRADE-RECONCILIATION] Scheduled profile check failed (${profile.id}); continuing with other broker profiles:`, error);
+    }
+  }
+  return checkedProfiles;
+}
+
+export function resolveBrokerTradeReconciliationIntervalSeconds(value: string | undefined): number {
+  const configuredInterval = Number(value ?? "60");
+  return Number.isInteger(configuredInterval) && configuredInterval >= 5 && configuredInterval <= 3600
+    ? configuredInterval
+    : 60;
+}
+
 export function startTradeReconciliationMonitor(storage: IStorage): void {
   if (monitorStarted) return;
   monitorStarted = true;
@@ -901,38 +988,9 @@ export function startTradeReconciliationMonitor(storage: IStorage): void {
   const schedule = async () => {
     try {
       const intervalRow = await storage.getSetting("broker_trade_reconciliation_interval_seconds");
-      const configuredInterval = Number(intervalRow?.value ?? 60);
-      const intervalSeconds = Number.isInteger(configuredInterval) && configuredInterval >= 5 && configuredInterval <= 3600
-        ? configuredInterval
-        : 60;
+      const intervalSeconds = resolveBrokerTradeReconciliationIntervalSeconds(intervalRow?.value);
       const profiles = await storage.getBrokerConfigs();
-      const activeProfiles = profiles.filter((profile) => !profile.isArchived);
-      let checkedProfiles = 0;
-      for (const profile of activeProfiles) {
-        try {
-          const plans = await storage.getStrategyPlansByBrokerConfigId(profile.id);
-          let hasCandidate = false;
-          for (const plan of plans) {
-            const trades = await storage.getStrategyTradesByPlan(plan.id);
-            if (trades.some((trade) => ACTIVE_OR_UNRESOLVED_STATUSES.includes(trade.status))) {
-              hasCandidate = true;
-              break;
-            }
-          }
-          if (!hasCandidate) continue;
-          checkedProfiles++;
-          const result = await reconcileBrokerProfile(storage, profile, "scheduled");
-          if (result.retryEligibleTradeIds?.length) {
-            const executor = await import("./te-kotak-neo-v3");
-            for (const tradeId of result.retryEligibleTradeIds) {
-              const trade = await storage.getStrategyTrade(tradeId);
-              if (trade) executor.startPersistentExit(storage, trade.planId, trade.blockType, profile);
-            }
-          }
-        } catch (error) {
-          console.error(`[TRADE-RECONCILIATION] Scheduled profile check failed (${profile.id}); continuing with other broker profiles:`, error);
-        }
-      }
+      const checkedProfiles = await runReconciliationCycle(storage, profiles);
       cycle++;
       if (cycle % 10 === 1) console.log(`[TRADE-RECONCILIATION] Cycle ${cycle}: checked ${checkedProfiles} eligible profile(s); interval=${intervalSeconds}s`);
       monitorTimer = setTimeout(() => void schedule(), intervalSeconds * 1000);
