@@ -6,6 +6,7 @@ import {
   notifyOwnerIfNeeded,
   recordManualTradeReviewUnlocked,
   reconcileBrokerProfile,
+  resolveBrokerReconciliationEvidenceMaxAgeSeconds,
   resolveBrokerTradeReconciliationIntervalSeconds,
   resolveTradeEvidence,
   runReconciliationCycle,
@@ -97,7 +98,7 @@ function makeReports({
   } as any;
 }
 
-function makeStorage() {
+function makeStorage(settings: Record<string, string> = {}) {
   const patches: Array<Record<string, unknown>> = [];
   const storage = {
     updateUnresolvedStrategyTrade: async (_id: string, patch: Record<string, unknown>) => {
@@ -110,11 +111,12 @@ function makeStorage() {
     },
     getStrategyTradesByPlan: async () => [],
     updateStrategyPlan: async () => undefined,
+    getSetting: async (key: string) => settings[key] === undefined ? undefined : { key, value: settings[key] },
   } as any;
   return { storage, patches };
 }
 
-function makeManualStorage(trade: any, attempts: any[] = [], additionalPlans: any[] = []) {
+function makeManualStorage(trade: any, attempts: any[] = [], additionalPlans: any[] = [], settings: Record<string, string> = {}) {
   const patches: Array<Record<string, unknown>> = [];
   const events: Array<Record<string, unknown>> = [];
   const storage = {
@@ -137,6 +139,7 @@ function makeManualStorage(trade: any, attempts: any[] = [], additionalPlans: an
       return { ...trade, ...patch };
     },
     updateStrategyPlan: async () => undefined,
+    getSetting: async (key: string) => settings[key] === undefined ? undefined : { key, value: settings[key] },
   } as any;
   return { storage, patches, events };
 }
@@ -420,6 +423,36 @@ test("a stale broker Positions snapshot cannot resolve the order or release expo
   assert.equal(patches.length, 0);
 });
 
+test("configured evidence freshness applies to all broker reports without changing the default", async () => {
+  const observedAt = new Date(Date.now() - 90_000);
+  const reports = makeReports({ fetchedAt: observedAt });
+  const defaultStore = makeStorage();
+  const defaultResult = await resolveTradeEvidence(
+    defaultStore.storage,
+    profile,
+    plan,
+    makeTrade(),
+    [makeTrade()],
+    [makeAttempt()],
+    reports,
+    "scheduled",
+  );
+  assert.equal(defaultResult.reasonCode, "stale_or_untimed_report");
+
+  const configuredStore = makeStorage({ broker_trade_reconciliation_evidence_max_age_seconds: "120" });
+  const configuredResult = await resolveTradeEvidence(
+    configuredStore.storage,
+    profile,
+    plan,
+    makeTrade(),
+    [makeTrade()],
+    [makeAttempt()],
+    reports,
+    "scheduled",
+  );
+  assert.equal(configuredResult.resolution, "open");
+});
+
 test("manual rejected exit records evidence and resumes as known-open close_failed", async () => {
   const trade = makeTrade({ exitAction: "SELL" });
   const attempt = makeAttempt({ purpose: "SE", side: "SELL", createdAt: new Date() });
@@ -465,10 +498,22 @@ test("manual evidence older than the sixty-second freshness window cannot resolv
     recordManualTradeReviewUnlocked(storage, makeManualInput(trade, attempt, {
       observedAt: new Date(Date.now() - 60_001),
     }), () => undefined),
-    /within the past 60 seconds/,
+    /within the configured 60-second freshness window/,
   );
   assert.equal(events.length, 0);
   assert.equal(patches.length, 0);
+});
+
+test("manual review uses the saved evidence freshness window", async () => {
+  const trade = makeTrade({ exitAction: "SELL" });
+  const attempt = makeAttempt({ purpose: "SE", side: "SELL", createdAt: new Date() });
+  const { storage, events } = makeManualStorage(trade, [attempt], [], {
+    broker_trade_reconciliation_evidence_max_age_seconds: "120",
+  });
+  await recordManualTradeReviewUnlocked(storage, makeManualInput(trade, attempt, {
+    observedAt: new Date(Date.now() - 90_000),
+  }), () => undefined);
+  assert.equal(events[0]?.resolution, "open");
 });
 
 test("manual recovery rejects an exit with a working order or unsafe signed position", async () => {
@@ -621,6 +666,16 @@ test("broker reconciliation interval defaults to sixty seconds and validates the
   assert.equal(resolveBrokerTradeReconciliationIntervalSeconds("4"), 60);
   assert.equal(resolveBrokerTradeReconciliationIntervalSeconds("3601"), 60);
   assert.equal(resolveBrokerTradeReconciliationIntervalSeconds("5.5"), 60);
+});
+
+test("broker evidence freshness defaults to sixty seconds and validates the saved range", () => {
+  assert.equal(resolveBrokerReconciliationEvidenceMaxAgeSeconds(undefined), 60);
+  assert.equal(resolveBrokerReconciliationEvidenceMaxAgeSeconds("60"), 60);
+  assert.equal(resolveBrokerReconciliationEvidenceMaxAgeSeconds("1"), 1);
+  assert.equal(resolveBrokerReconciliationEvidenceMaxAgeSeconds("3600"), 3600);
+  assert.equal(resolveBrokerReconciliationEvidenceMaxAgeSeconds("0"), 60);
+  assert.equal(resolveBrokerReconciliationEvidenceMaxAgeSeconds("3601"), 60);
+  assert.equal(resolveBrokerReconciliationEvidenceMaxAgeSeconds("1.5"), 60);
 });
 
 test("the entry hold spans sibling plans for the same strategy/profile but not other profiles", async () => {

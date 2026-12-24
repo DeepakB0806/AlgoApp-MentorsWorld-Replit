@@ -264,6 +264,13 @@ export function registerAdminRoutes(app: Express, storage: IStorage) {
           return;
         }
       }
+      if (req.params.key === "broker_trade_reconciliation_evidence_max_age_seconds") {
+        const seconds = Number(value);
+        if (!Number.isInteger(seconds) || seconds < 1 || seconds > 3600) {
+          res.status(400).json({ error: "Maximum broker evidence age must be a whole number from 1 to 3600 seconds." });
+          return;
+        }
+      }
       const savedValue = quoteRetryValidation.kind === "valid"
         ? quoteRetryValidation.value
         : scripMasterRetryValidation.kind === "valid"

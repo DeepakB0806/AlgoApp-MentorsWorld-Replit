@@ -133,7 +133,7 @@ test("Dashboard trade recovery exposes Basket and Order Refs, scoped reports, an
   assert.match(panel, /notificationStatus/);
   assert.match(panel, /Exit order attempts/);
   assert.match(panel, /configured cap/);
-  assert.match(panel, /within the last 60 seconds/);
+  assert.match(panel, /within the currently configured evidence freshness window in Trade Execution \(default 60 seconds\)/);
   assert.match(dashboard, /exitRetryPolicy/);
   assert.match(dashboard, /get\("brokerConfigId"\)/);
   assert.match(brokerApi, /processFlowPlanId/);
@@ -289,6 +289,10 @@ test("Trade Execution exposes the live broker reconciliation interval separately
   assert.match(source, /Default 60 seconds/);
   assert.match(source, /without a restart/);
   assert.match(source, /separate from the plan\/expiry monitor/i);
+  assert.match(source, /Maximum Broker Evidence Age/);
+  assert.match(source, /broker_trade_reconciliation_evidence_max_age_seconds/);
+  assert.match(source, /Order Book, Trade Book, and Positions reports—and evidence entered during manual review/);
+  assert.match(source, /valid range 1–3600 seconds/);
 });
 
 test("Broker API health cards keep separate Kotak API version visibility", async () => {

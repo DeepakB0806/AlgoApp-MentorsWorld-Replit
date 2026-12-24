@@ -286,6 +286,8 @@ app.get("/api/health", (_req, res) => {
     if (!existingScripMasterFallbackRetryDelay) await storage.setSetting("scrip_master_fallback_retry_delay_ms", "50");
     const existingTradeReconciliationInterval = await storage.getSetting("broker_trade_reconciliation_interval_seconds");
     if (!existingTradeReconciliationInterval) await storage.setSetting("broker_trade_reconciliation_interval_seconds", "60");
+    const existingTradeReconciliationEvidenceMaxAge = await storage.getSetting("broker_trade_reconciliation_evidence_max_age_seconds");
+    if (!existingTradeReconciliationEvidenceMaxAge) await storage.setSetting("broker_trade_reconciliation_evidence_max_age_seconds", "60");
   } catch (err) {
     log(`[STARTUP] Default settings seed warning: ${err}`);
   }

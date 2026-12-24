@@ -35,7 +35,10 @@ const ACTIVE_OR_UNRESOLVED_STATUSES = [
   "rolling_back",
   "rollback_failed",
 ];
-export const MAX_RECONCILIATION_REPORT_AGE_MS = 60_000;
+export const DEFAULT_BROKER_RECONCILIATION_EVIDENCE_MAX_AGE_SECONDS = 60;
+export const BROKER_RECONCILIATION_EVIDENCE_MAX_AGE_SETTING = "broker_trade_reconciliation_evidence_max_age_seconds";
+const MIN_BROKER_RECONCILIATION_EVIDENCE_MAX_AGE_SECONDS = 1;
+const MAX_BROKER_RECONCILIATION_EVIDENCE_MAX_AGE_SECONDS = 3600;
 const inFlightProfiles = new Set<string>();
 let monitorTimer: ReturnType<typeof setTimeout> | undefined;
 let monitorStarted = false;
@@ -297,11 +300,27 @@ export async function resolveTradeEvidence(
   ) {
     return { resolution: "unresolved", reasonCode: "report_unavailable", reason: "One or more exact-profile broker reports were unavailable or malformed." };
   }
+  let evidenceMaxAgeSeconds: number;
+  try {
+    const setting = await storage.getSetting(BROKER_RECONCILIATION_EVIDENCE_MAX_AGE_SETTING);
+    evidenceMaxAgeSeconds = resolveBrokerReconciliationEvidenceMaxAgeSeconds(setting?.value);
+  } catch {
+    return {
+      resolution: "unresolved",
+      reasonCode: "evidence_freshness_setting_unavailable",
+      reason: "The configured broker-evidence freshness limit could not be loaded; keep this trade unresolved until the setting is available.",
+    };
+  }
   const nowMs = Date.now();
   const reportTimes = [reports.orderBook.fetchedAt, reports.tradeBook.fetchedAt, reports.positions.fetchedAt]
     .map((timestamp) => timestamp instanceof Date ? timestamp.getTime() : Number.NaN);
-  if (reportTimes.some((timestamp) => !Number.isFinite(timestamp) || timestamp > nowMs || nowMs - timestamp > MAX_RECONCILIATION_REPORT_AGE_MS)) {
-    return { resolution: "unresolved", reasonCode: "stale_or_untimed_report", reason: "At least one broker report is older than 60 seconds or has no valid observation time; fetch current evidence before resolving this trade." };
+  const maxEvidenceAgeMs = evidenceMaxAgeSeconds * 1000;
+  if (reportTimes.some((timestamp) => !Number.isFinite(timestamp) || timestamp > nowMs || nowMs - timestamp > maxEvidenceAgeMs)) {
+    return {
+      resolution: "unresolved",
+      reasonCode: "stale_or_untimed_report",
+      reason: `At least one broker report is older than the configured ${evidenceMaxAgeSeconds}-second evidence limit or has no valid observation time; fetch current evidence before resolving this trade.`,
+    };
   }
 
   const orders = reportRows<ReconciliationOrder>(reports, "orderBook");
@@ -739,12 +758,19 @@ export async function recordManualTradeReviewUnlocked(
   if (plan.brokerConfigId !== profile.id || trade.planId !== plan.id) throw new Error("The selected strategy trade does not belong to this broker profile.");
   if (!["unresolved", "pending_basket"].includes(trade.status)) throw new Error("This trade is no longer unresolved.");
   const observedAtMs = new Date(input.observedAt).getTime();
+  let evidenceMaxAgeSeconds: number;
+  try {
+    const setting = await storage.getSetting(BROKER_RECONCILIATION_EVIDENCE_MAX_AGE_SETTING);
+    evidenceMaxAgeSeconds = resolveBrokerReconciliationEvidenceMaxAgeSeconds(setting?.value);
+  } catch {
+    throw new Error("The configured broker-evidence freshness limit could not be loaded. Refresh the setting and retry.");
+  }
   if (
     !Number.isFinite(observedAtMs)
     || observedAtMs > Date.now()
-    || Date.now() - observedAtMs > MAX_RECONCILIATION_REPORT_AGE_MS
+    || Date.now() - observedAtMs > evidenceMaxAgeSeconds * 1000
   ) {
-    throw new Error("Manual broker evidence must be checked within the past 60 seconds. Refresh the broker reports before recording a resolution.");
+    throw new Error(`Manual broker evidence must be checked within the configured ${evidenceMaxAgeSeconds}-second freshness window. Refresh the broker reports before recording a resolution.`);
   }
   if (!sameContract({
     tradingSymbol: trade.tradingSymbol,
@@ -979,6 +1005,15 @@ export function resolveBrokerTradeReconciliationIntervalSeconds(value: string | 
   return Number.isInteger(configuredInterval) && configuredInterval >= 5 && configuredInterval <= 3600
     ? configuredInterval
     : 60;
+}
+
+export function resolveBrokerReconciliationEvidenceMaxAgeSeconds(value: string | undefined): number {
+  const configuredAge = Number(value ?? DEFAULT_BROKER_RECONCILIATION_EVIDENCE_MAX_AGE_SECONDS);
+  return Number.isInteger(configuredAge)
+    && configuredAge >= MIN_BROKER_RECONCILIATION_EVIDENCE_MAX_AGE_SECONDS
+    && configuredAge <= MAX_BROKER_RECONCILIATION_EVIDENCE_MAX_AGE_SECONDS
+    ? configuredAge
+    : DEFAULT_BROKER_RECONCILIATION_EVIDENCE_MAX_AGE_SECONDS;
 }
 
 export function startTradeReconciliationMonitor(storage: IStorage): void {

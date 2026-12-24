@@ -945,14 +945,23 @@ function CapitalGatingStatus() {
 function BrokerReconciliationSettings() {
   const { toast } = useToast();
   const [intervalSeconds, setIntervalSeconds] = useState("60");
+  const [evidenceMaxAgeSeconds, setEvidenceMaxAgeSeconds] = useState("60");
   const { data: setting, isLoading } = useQuery<{ key: string; value: string | null }>({
     queryKey: ["/api/settings/broker_trade_reconciliation_interval_seconds"],
+  });
+  const { data: evidenceMaxAgeSetting, isLoading: isEvidenceMaxAgeLoading } = useQuery<{ key: string; value: string | null }>({
+    queryKey: ["/api/settings/broker_trade_reconciliation_evidence_max_age_seconds"],
   });
 
   useEffect(() => {
     if (setting?.value) setIntervalSeconds(setting.value);
     else if (!isLoading) setIntervalSeconds("60");
   }, [setting, isLoading]);
+
+  useEffect(() => {
+    if (evidenceMaxAgeSetting?.value) setEvidenceMaxAgeSeconds(evidenceMaxAgeSetting.value);
+    else if (!isEvidenceMaxAgeLoading) setEvidenceMaxAgeSeconds("60");
+  }, [evidenceMaxAgeSetting, isEvidenceMaxAgeLoading]);
 
   const saveMutation = useMutation({
     mutationFn: async () => {
@@ -966,6 +975,22 @@ function BrokerReconciliationSettings() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["/api/settings/broker_trade_reconciliation_interval_seconds"] });
       toast({ title: "Saved", description: "The reconciliation interval takes effect without a server restart." });
+    },
+    onError: (error: any) => toast({ title: "Error", description: error.message, variant: "destructive" }),
+  });
+
+  const saveEvidenceMaxAgeMutation = useMutation({
+    mutationFn: async () => {
+      const seconds = Number(evidenceMaxAgeSeconds);
+      if (!Number.isInteger(seconds) || seconds < 1 || seconds > 3600) {
+        throw new Error("Enter a whole number from 1 to 3600 seconds.");
+      }
+      const response = await apiRequest("POST", "/api/settings/broker_trade_reconciliation_evidence_max_age_seconds", { value: String(seconds) });
+      return response.json();
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/settings/broker_trade_reconciliation_evidence_max_age_seconds"] });
+      toast({ title: "Saved", description: "The evidence freshness limit takes effect on the next check without a server restart." });
     },
     onError: (error: any) => toast({ title: "Error", description: error.message, variant: "destructive" }),
   });
@@ -1000,6 +1025,37 @@ function BrokerReconciliationSettings() {
         </Button>
       </div>
       <p className="text-xs text-muted-foreground">Default 60 seconds; valid range 5–3600 seconds. Saved changes take effect on the next scheduler cycle without a restart.</p>
+
+      <div className="space-y-3 border-t pt-4">
+        <div>
+          <Label>Maximum Broker Evidence Age</Label>
+          <p className="mt-1 text-sm text-muted-foreground">
+            Order Book, Trade Book, and Positions reports—and evidence entered during manual review—must be no older than this value to resolve a trade. This is separate from how often profiles are checked.
+          </p>
+        </div>
+        <div className="flex items-center gap-3 max-w-xs">
+          <Input
+            aria-label="Maximum broker evidence age in seconds"
+            data-testid="input-broker-evidence-max-age"
+            type="number"
+            min="1"
+            max="3600"
+            step="1"
+            value={evidenceMaxAgeSeconds}
+            onChange={(event) => setEvidenceMaxAgeSeconds(event.target.value)}
+            placeholder="60"
+          />
+          <span className="text-sm text-muted-foreground whitespace-nowrap">seconds</span>
+          <Button
+            data-testid="button-save-broker-evidence-max-age"
+            disabled={isEvidenceMaxAgeLoading || saveEvidenceMaxAgeMutation.isPending}
+            onClick={() => saveEvidenceMaxAgeMutation.mutate()}
+          >
+            {saveEvidenceMaxAgeMutation.isPending ? "Saving…" : "Save"}
+          </Button>
+        </div>
+        <p className="text-xs text-muted-foreground">Default 60 seconds; valid range 1–3600 seconds. The next reconciliation or manual review uses the saved value without an API restart.</p>
+      </div>
     </div>
   );
 }

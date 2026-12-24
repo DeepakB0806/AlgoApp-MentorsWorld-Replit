@@ -302,7 +302,7 @@ export function TradeRecoveryPanel({
           <DialogHeader>
             <DialogTitle>Record a manual broker review</DialogTitle>
             <DialogDescription>
-              Enter what you checked in this profile’s Order Book, Trade Book, and Positions within the last 60 seconds. Older evidence cannot resolve the trade. For a rejected exit, enter the signed remaining position and confirm no matching order is working. This is stored as user-submitted evidence, not a live API result. If an earlier EXIT exists, the server runs a fresh broker check and resumes the normal retry path only if exposure remains and no order is working.
+              Enter what you checked in this profile’s Order Book, Trade Book, and Positions within the currently configured evidence freshness window in Trade Execution (default 60 seconds). Older evidence cannot resolve the trade. For a rejected exit, enter the signed remaining position and confirm no matching order is working. This is stored as user-submitted evidence, not a live API result. If an earlier EXIT exists, the server runs a fresh broker check and resumes the normal retry path only if exposure remains and no order is working.
             </DialogDescription>
           </DialogHeader>
           {reviewTrade && (
