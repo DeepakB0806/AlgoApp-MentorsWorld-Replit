@@ -1,4 +1,4 @@
-import { pgTable, text, varchar, integer, bigint, real, boolean, timestamp, jsonb, index, uniqueIndex, unique, serial, numeric } from "drizzle-orm/pg-core";
+import { pgTable, text, varchar, integer, bigint, real, boolean, timestamp, jsonb, index, uniqueIndex, unique, serial, numeric, check } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod/v4";
@@ -222,7 +222,8 @@ export const strategyTrades = pgTable("strategy_trades", {
   legIndex: integer("leg_index").notNull().default(0),
   orderType: text("order_type"),
   productType: text("product_type"),
-  // Valid states: "pending" | "open" | "closed" | "close_failed" | "unresolved" | "rejected_order" | "cancelled"
+  // Valid states include "broker_flat" when current broker reports explicitly confirm zero exposure without fabricating a fill.
+  // Existing lifecycle states: "pending" | "open" | "closed" | "close_failed" | "unresolved" | "rejected_order" | "cancelled"
   // Rollback states: "pending_basket" | "rolling_back" | "rolled_back" | "rollback_failed"
   status: text("status").notNull().default("pending"),
   pnl: real("pnl").default(0),
@@ -495,7 +496,7 @@ export const brokerConfigs = pgTable("broker_configs", {
   id: varchar("id", { length: 36 }).primaryKey(),
   name: text("name").default("Kotak Neo Credentials"),
   brokerName: text("broker_name").notNull(), // "kotak_neo", "binance", "zerodha", "angel"
-  apiVersion: text("api_version").notNull().default("v3_current"), // Kotak compatibility profile; ignored by other brokers
+  apiVersion: text("api_version").notNull(), // Explicit provider-specific API compatibility version
   consumerKey: text("consumer_key"),
   consumerSecret: text("consumer_secret"),
   mobileNumber: text("mobile_number"),
@@ -552,6 +553,140 @@ export const brokerConfigs = pgTable("broker_configs", {
 export const insertBrokerConfigSchema = createInsertSchema(brokerConfigs).omit({ id: true });
 export type InsertBrokerConfig = z.infer<typeof insertBrokerConfigSchema>;
 export type BrokerConfig = typeof brokerConfigs.$inferSelect;
+
+// Provider-neutral trade recovery records. AlgoApp references are internal correlation
+// handles; the broker's Order ID is stored separately and never replaces them.
+export const strategyExecutionBaskets = pgTable("strategy_execution_baskets", {
+  id: varchar("id", { length: 36 }).primaryKey(),
+  basketRef: text("basket_ref").notNull().unique(),
+  planId: varchar("plan_id", { length: 36 }).notNull().references(() => strategyPlans.id, { onDelete: "restrict" }),
+  brokerConfigId: varchar("broker_config_id", { length: 36 }).notNull().references(() => brokerConfigs.id, { onDelete: "restrict" }),
+  webhookDataId: varchar("webhook_data_id", { length: 36 }).references(() => webhookData.id, { onDelete: "set null" }),
+  actorUserId: varchar("actor_user_id", { length: 36 }).references(() => users.id, { onDelete: "set null" }),
+  action: text("action").notNull(),
+  targetBlockCode: text("target_block_code"),
+  basketState: text("basket_state").notNull(),
+  startedAt: timestamp("started_at", { withTimezone: true }).notNull(),
+  completedAt: timestamp("completed_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow().$onUpdate(() => new Date()),
+}, (table) => [
+  index("idx_execution_baskets_profile_time").on(table.brokerConfigId, table.startedAt),
+  index("idx_execution_baskets_plan_time").on(table.planId, table.startedAt),
+  index("idx_execution_baskets_webhook").on(table.webhookDataId),
+]);
+export const insertStrategyExecutionBasketSchema = createInsertSchema(strategyExecutionBaskets).omit({
+  id: true,
+  createdAt: true,
+  updatedAt: true,
+});
+export type InsertStrategyExecutionBasket = z.infer<typeof insertStrategyExecutionBasketSchema>;
+export type StrategyExecutionBasket = typeof strategyExecutionBaskets.$inferSelect;
+
+export const strategyOrderAttempts = pgTable("strategy_order_attempts", {
+  id: varchar("id", { length: 36 }).primaryKey(),
+  platformOrderRef: text("platform_order_ref").notNull().unique(),
+  basketId: varchar("basket_id", { length: 36 }).notNull().references(() => strategyExecutionBaskets.id, { onDelete: "restrict" }),
+  tradeId: varchar("trade_id", { length: 36 }).references(() => strategyTrades.id, { onDelete: "restrict" }),
+  planId: varchar("plan_id", { length: 36 }).notNull().references(() => strategyPlans.id, { onDelete: "restrict" }),
+  brokerConfigId: varchar("broker_config_id", { length: 36 }).notNull().references(() => brokerConfigs.id, { onDelete: "restrict" }),
+  webhookDataId: varchar("webhook_data_id", { length: 36 }).references(() => webhookData.id, { onDelete: "set null" }),
+  brokerName: text("broker_name").notNull(),
+  brokerApiVersion: text("broker_api_version").notNull(),
+  reconciliationContractVersion: text("reconciliation_contract_version").notNull(),
+  tradeChainRef: text("trade_chain_ref").notNull(),
+  blockCode: text("block_code").notNull(),
+  legIndex: integer("leg_index").notNull(),
+  optionType: text("option_type").notNull(),
+  strikeKey: text("strike_key").notNull(),
+  purpose: text("purpose").notNull(),
+  basketAttemptSequence: integer("basket_attempt_sequence").notNull(),
+  attemptSequence: integer("attempt_sequence").notNull(),
+  tradingSymbol: text("trading_symbol").notNull(),
+  exchange: text("exchange").notNull(),
+  side: text("side").notNull(),
+  requestedQuantity: integer("requested_quantity").notNull(),
+  brokerOrderId: text("broker_order_id"),
+  submissionState: text("submission_state").notNull(),
+  brokerOrderStatus: text("broker_order_status"),
+  submittedAt: timestamp("submitted_at", { withTimezone: true }),
+  resolvedAt: timestamp("resolved_at", { withTimezone: true }),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow().$onUpdate(() => new Date()),
+}, (table) => [
+  uniqueIndex("uq_order_attempt_sequence")
+    .on(table.basketId, table.tradeChainRef, table.blockCode, table.optionType, table.strikeKey, table.purpose, table.attemptSequence),
+  uniqueIndex("uq_order_attempt_profile_broker_id")
+    .on(table.brokerConfigId, table.brokerOrderId)
+    .where(sql`${table.brokerOrderId} IS NOT NULL`),
+  index("idx_order_attempt_basket").on(table.basketId),
+  index("idx_order_attempt_profile_time").on(table.brokerConfigId, table.createdAt),
+  index("idx_order_attempt_plan_trade").on(table.planId, table.tradeId),
+  index("idx_order_attempt_webhook").on(table.webhookDataId),
+]);
+export const insertStrategyOrderAttemptSchema = createInsertSchema(strategyOrderAttempts).omit({
+  id: true,
+  createdAt: true,
+  updatedAt: true,
+});
+export type InsertStrategyOrderAttempt = z.infer<typeof insertStrategyOrderAttemptSchema>;
+export type StrategyOrderAttempt = typeof strategyOrderAttempts.$inferSelect;
+
+export const strategyTradeReconciliationEvents = pgTable("strategy_trade_reconciliation_events", {
+  id: varchar("id", { length: 36 }).primaryKey(),
+  tradeId: varchar("trade_id", { length: 36 }).references(() => strategyTrades.id, { onDelete: "restrict" }),
+  planId: varchar("plan_id", { length: 36 }).notNull().references(() => strategyPlans.id, { onDelete: "restrict" }),
+  strategyConfigId: varchar("strategy_config_id", { length: 36 }).notNull().references(() => strategyConfigs.id, { onDelete: "restrict" }),
+  brokerConfigId: varchar("broker_config_id", { length: 36 }).notNull().references(() => brokerConfigs.id, { onDelete: "restrict" }),
+  brokerName: text("broker_name").notNull(),
+  brokerApiVersion: text("broker_api_version").notNull(),
+  reconciliationContractVersion: text("reconciliation_contract_version").notNull(),
+  executionBasketId: varchar("execution_basket_id", { length: 36 }).references(() => strategyExecutionBaskets.id, { onDelete: "restrict" }),
+  ownerUserId: varchar("owner_user_id", { length: 36 }).references(() => users.id, { onDelete: "set null" }),
+  actorUserId: varchar("actor_user_id", { length: 36 }).references(() => users.id, { onDelete: "set null" }),
+  triggerSource: text("trigger_source").notNull(),
+  platformOrderRef: text("platform_order_ref").references(() => strategyOrderAttempts.platformOrderRef, { onDelete: "set null" }),
+  brokerOrderId: text("broker_order_id"),
+  resolution: text("resolution").notNull(),
+  reasonCode: text("reason_code").notNull(),
+  tradingSymbol: text("trading_symbol"),
+  exchange: text("exchange"),
+  productType: text("product_type"),
+  netPositionQuantity: numeric("net_position_quantity"),
+  matchingWorkingOrderCount: integer("matching_working_order_count"),
+  orderReportStatus: text("order_report_status"),
+  positionReportStatus: text("position_report_status"),
+  manualEvidenceSource: text("manual_evidence_source"),
+  manualEvidenceObservedAt: timestamp("manual_evidence_observed_at", { withTimezone: true }),
+  manualEvidenceSummary: text("manual_evidence_summary"),
+  retryAttempt: integer("retry_attempt").notNull().default(0),
+  notificationStatus: text("notification_status").notNull().default("not_required"),
+  notificationDedupKey: text("notification_dedup_key").unique(),
+  notificationError: text("notification_error"),
+  verifiedAt: timestamp("verified_at", { withTimezone: true }).notNull(),
+  note: text("note"),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+}, (table) => [
+  index("idx_reconcile_profile_time").on(table.brokerConfigId, table.createdAt),
+  index("idx_reconcile_strategy_profile_state_time").on(table.strategyConfigId, table.brokerConfigId, table.resolution, table.createdAt),
+  index("idx_reconcile_plan_trade_time").on(table.planId, table.tradeId, table.createdAt),
+  check("ck_reconcile_resolution", sql`${table.resolution} IN ('open', 'closed', 'broker_flat', 'rejected_order', 'cancelled', 'unresolved')`),
+  check("ck_reconcile_manual_evidence_required", sql`
+    ${table.triggerSource} <> 'manual_review'
+    OR (
+      ${table.actorUserId} IS NOT NULL
+      AND ${table.manualEvidenceSource} IS NOT NULL
+      AND ${table.manualEvidenceObservedAt} IS NOT NULL
+      AND ${table.manualEvidenceSummary} IS NOT NULL
+    )
+  `),
+]);
+export const insertStrategyTradeReconciliationEventSchema = createInsertSchema(strategyTradeReconciliationEvents).omit({
+  id: true,
+  createdAt: true,
+});
+export type InsertStrategyTradeReconciliationEvent = z.infer<typeof insertStrategyTradeReconciliationEventSchema>;
+export type StrategyTradeReconciliationEvent = typeof strategyTradeReconciliationEvents.$inferSelect;
 
 // Process Flow Logs - persisted to DB for post-restart audit
 export const processFlowLogs = pgTable("process_flow_logs", {

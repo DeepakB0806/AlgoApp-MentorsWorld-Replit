@@ -942,6 +942,68 @@ function CapitalGatingStatus() {
   );
 }
 
+function BrokerReconciliationSettings() {
+  const { toast } = useToast();
+  const [intervalSeconds, setIntervalSeconds] = useState("60");
+  const { data: setting, isLoading } = useQuery<{ key: string; value: string | null }>({
+    queryKey: ["/api/settings/broker_trade_reconciliation_interval_seconds"],
+  });
+
+  useEffect(() => {
+    if (setting?.value) setIntervalSeconds(setting.value);
+    else if (!isLoading) setIntervalSeconds("60");
+  }, [setting, isLoading]);
+
+  const saveMutation = useMutation({
+    mutationFn: async () => {
+      const seconds = Number(intervalSeconds);
+      if (!Number.isInteger(seconds) || seconds < 5 || seconds > 3600) {
+        throw new Error("Enter a whole number from 5 to 3600 seconds.");
+      }
+      const response = await apiRequest("POST", "/api/settings/broker_trade_reconciliation_interval_seconds", { value: String(seconds) });
+      return response.json();
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/settings/broker_trade_reconciliation_interval_seconds"] });
+      toast({ title: "Saved", description: "The reconciliation interval takes effect without a server restart." });
+    },
+    onError: (error: any) => toast({ title: "Error", description: error.message, variant: "destructive" }),
+  });
+
+  return (
+    <div className="space-y-3 border-t pt-4">
+      <div>
+        <Label>Broker Trade Reconciliation Interval</Label>
+        <p className="mt-1 text-sm text-muted-foreground">
+          For each active broker profile with open exposure or unresolved trades, the monitor compares its Order Book, Trade Book, and Positions once per cycle. This schedule is separate from the plan/expiry monitor.
+        </p>
+      </div>
+      <div className="flex items-center gap-3 max-w-xs">
+        <Input
+          aria-label="Broker trade reconciliation interval in seconds"
+          data-testid="input-broker-reconciliation-interval"
+          type="number"
+          min="5"
+          max="3600"
+          step="1"
+          value={intervalSeconds}
+          onChange={(event) => setIntervalSeconds(event.target.value)}
+          placeholder="60"
+        />
+        <span className="text-sm text-muted-foreground whitespace-nowrap">seconds</span>
+        <Button
+          data-testid="button-save-broker-reconciliation-interval"
+          disabled={isLoading || saveMutation.isPending}
+          onClick={() => saveMutation.mutate()}
+        >
+          {saveMutation.isPending ? "Saving…" : "Save"}
+        </Button>
+      </div>
+      <p className="text-xs text-muted-foreground">Default 60 seconds; valid range 5–3600 seconds. Saved changes take effect on the next scheduler cycle without a restart.</p>
+    </div>
+  );
+}
+
 function GeneralTradingSettings() {
   const [intervalValue, setIntervalValue] = useState<string>("");
   const [shortfallRetryCount, setShortfallRetryCount] = useState<string>("");
@@ -976,6 +1038,7 @@ function GeneralTradingSettings() {
   const { data: maxCloseRetrySetting, isLoading: maxCloseRetryLoading } = useQuery<{ key: string; value: string | null }>({
     queryKey: ["/api/settings/max_close_retry_count"],
   });
+
 
   const { data: bufferSetting, isLoading: bufferLoading } = useQuery<{ key: string; value: string | null }>({
     queryKey: ["/api/settings/limit_order_buffer_points"],
@@ -1056,6 +1119,7 @@ function GeneralTradingSettings() {
       setMaxCloseRetryCount("0");
     }
   }, [maxCloseRetrySetting, maxCloseRetryLoading]);
+
 
   useEffect(() => {
     if (bufferSetting?.value !== undefined && bufferSetting?.value !== null) {
@@ -1525,7 +1589,7 @@ function GeneralTradingSettings() {
                 Max Exit Retry Attempts
               </Label>
               <p className="text-sm text-muted-foreground">
-                Maximum times the persistent square-off loop retries a failed exit. Set to 0 for unlimited. When the cap is reached, the trade stays in 'close_failed' and the Force-Close button becomes the only resolution.
+                Maximum times the persistent signal-exit or Square Off retry path may retry after broker reports confirm the exact position is still open and no matching order is working. Set to 0 for unlimited.
               </p>
               <div className="flex items-center gap-3 max-w-xs">
                 <span className="text-xs font-semibold text-amber-600 dark:text-amber-400 whitespace-nowrap">Kotak Neo</span>
@@ -1541,7 +1605,7 @@ function GeneralTradingSettings() {
                 />
                 <span className="text-sm text-muted-foreground whitespace-nowrap">retries</span>
               </div>
-              <p className="text-xs text-muted-foreground">e.g. set to 5: loop retries 5 times then stops. Use Force-Close button to manually clear stuck trades.</p>
+              <p className="text-xs text-muted-foreground">The cap applies to both persistent exit paths; retries also recheck broker Order Book and Positions first.</p>
               <Button
                 data-testid="button-save-max-close-retry-count"
                 onClick={() => saveMaxCloseRetryMutation.mutate()}
@@ -1550,6 +1614,8 @@ function GeneralTradingSettings() {
                 {saveMaxCloseRetryMutation.isPending ? "Saving..." : "Save"}
               </Button>
             </div>
+
+            <BrokerReconciliationSettings />
 
             <div className="space-y-3 pt-2 border-t">
               <Label htmlFor="input-fill-retry-count">

@@ -14,7 +14,7 @@ import EL, {
   isKotakApiVersion,
   normalizeKotakApiVersion,
 } from "../kotak-api-adapter";
-import { recheckKotakUnresolvedBasket, startPersistentSquareOff } from "../te-kotak-neo-v3";
+import { recheckKotakUnresolvedBasket, startPersistentExit, startPersistentSquareOff } from "../te-kotak-neo-v3";
 import { unresolvedTradeWouldBeCleared } from "../kotak-order-reconciliation";
 import { refreshConfig as hsiRefreshConfig, stopConfig as stopHsiConfig } from "../hsi-kotak-neo";
 import { configureNativeFeed, getNativeFeedStatus, requestNativeFeedReconnect, stopNativeFeed } from "../kotak-native-feed";
@@ -48,6 +48,8 @@ import {
   encodeKotakIpHistoryMetadata,
 } from "../kotak-ip-history";
 import { readAppManagedKey } from "../key-settings";
+import { getDefaultBrokerApiVersion, isSupportedBrokerApiVersion } from "../broker-api-version-registry";
+import { reconcileBrokerProfile, recordManualTradeReview } from "../trade-reconciliation";
 import {
   getDashboardProfiles,
   resolveDashboardProfile,
@@ -467,16 +469,24 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
 
   app.post("/api/broker-configs", async (req, res) => {
     try {
-      const parsed = insertBrokerConfigSchema.safeParse(req.body);
+      const defaultVersion = getDefaultBrokerApiVersion(req.body?.brokerName);
+      if (!defaultVersion) {
+        return res.status(400).json({ error: "No registered broker API adapter/version is available for this provider." });
+      }
+      const candidate = {
+        ...req.body,
+        apiVersion: req.body?.apiVersion ?? defaultVersion,
+      };
+      const parsed = insertBrokerConfigSchema.safeParse(candidate);
       if (!parsed.success) {
         return res.status(400).json({ error: "Invalid broker config data", details: parsed.error });
       }
-      if (parsed.data.brokerName === "kotak_neo" && !isKotakApiVersion(parsed.data.apiVersion ?? "v3_current")) {
-        return res.status(400).json({ error: "Invalid Kotak API version" });
+      if (!isSupportedBrokerApiVersion(parsed.data.brokerName, parsed.data.apiVersion)) {
+        return res.status(400).json({ error: "This broker API version is not registered as supported." });
       }
       if (
         parsed.data.brokerName === "kotak_neo" &&
-        normalizeKotakApiVersion(parsed.data.apiVersion ?? "v3_current") === "v2_legacy" &&
+        parsed.data.apiVersion === "v2_legacy" &&
         await isLegacyV2Archived(storage)
       ) {
         return res.status(409).json({ error: "Legacy v2 is archived. Restore it before creating a Legacy v2 broker profile." });
@@ -1483,13 +1493,139 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
         plan.id,
         await storage.getStrategyTradesByPlan(plan.id),
       ] as const));
+      const [attemptRowsByPlan, reconciliationEntries] = await Promise.all([
+        Promise.all(plans.map(async (plan) => [plan.id, await storage.getOrderAttemptsByPlan(plan.id, 200)] as const)),
+        Promise.all(plans.map(async (plan) => [plan.id, await storage.getReconciliationEventsByPlan(plan.id, 100)] as const)),
+      ]);
+      const attempts = attemptRowsByPlan.flatMap(([, rows]) => rows);
+      const basketIds = [...new Set(attempts.map((attempt) => attempt.basketId))];
+      const baskets = await Promise.all(basketIds.map((basketId) => storage.getExecutionBasketById(basketId)));
+      const basketRefs = new Map(baskets.filter((basket) => basket !== undefined).map((basket) => [basket.id, basket.basketRef]));
+      const attemptEntries = attemptRowsByPlan.map(([planId, rows]) => [
+        planId,
+        rows.map((attempt) => ({
+          ...attempt,
+          basketRef: basketRefs.get(attempt.basketId) ?? null,
+        })),
+      ] as const);
       res.setHeader("Cache-Control", "private, no-store");
       res.json({
         plans,
         tradesByPlanId: Object.fromEntries(tradeEntries),
+        orderAttemptsByPlanId: Object.fromEntries(attemptEntries),
+        reconciliationEventsByPlanId: Object.fromEntries(reconciliationEntries),
+        canManuallyRecover: profile.ownerUserId === getUserFromRequest(req)?.id,
       });
     } catch {
       res.status(500).json({ error: "Failed to fetch profile trades" });
+    }
+  });
+
+  app.post("/api/dashboard/trade-reconciliation/recheck", async (req, res): Promise<void> => {
+    const parsed = z.object({
+      brokerConfigId: z.string().trim().min(1).max(36),
+      planId: z.string().trim().min(1).max(36),
+    }).safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "Select a broker profile and strategy to recheck." });
+      return;
+    }
+    const access = await getDashboardProfiles(req, storage);
+    if (access.status !== "ok") {
+      res.status(access.status === "unauthenticated" ? 401 : 403).json({ error: "Dashboard access is not allowed." });
+      return;
+    }
+    const profile = access.profiles.find((item) => item.id === parsed.data.brokerConfigId);
+    if (!profile) {
+      res.status(404).json({ error: "Broker profile not found." });
+      return;
+    }
+    if (profile.ownerUserId !== access.actor.id) {
+      res.status(403).json({ error: "Only the exact broker-profile owner can request recovery checks." });
+      return;
+    }
+    const plan = await storage.getStrategyPlan(parsed.data.planId);
+    if (!plan || plan.brokerConfigId !== profile.id) {
+      res.status(404).json({ error: "Strategy was not found for this broker profile." });
+      return;
+    }
+    const result = await reconcileBrokerProfile(storage, profile, "manual_recheck", access.actor.id);
+    res.setHeader("Cache-Control", "private, no-store");
+    res.json(result);
+  });
+
+  app.post("/api/dashboard/trade-reconciliation/manual-review", async (req, res): Promise<void> => {
+    const parsed = z.object({
+      brokerConfigId: z.string().trim().min(1).max(36),
+      planId: z.string().trim().min(1).max(36),
+      tradeId: z.string().trim().min(1).max(36),
+      outcome: z.enum(["confirmed_open", "broker_flat", "confirmed_rejected", "confirmed_cancelled", "unresolved"]),
+      observedAt: z.string().datetime(),
+      evidenceSource: z.string().trim().min(3).max(120),
+      evidenceSummary: z.string().trim().min(10).max(1200),
+      brokerOrderId: z.string().trim().max(100).nullable(),
+      tradingSymbol: z.string().trim().min(1).max(100),
+      exchange: z.string().trim().min(1).max(30),
+      productType: z.string().trim().min(1).max(30),
+      quantity: z.number().int(),
+      averagePrice: z.number().positive().nullable(),
+      brokerOrderStatus: z.string().trim().max(60).nullable(),
+      matchingWorkingOrderCount: z.number().int().min(0),
+    }).safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: "Provide the checked time, exact contract, outcome, and evidence summary." });
+      return;
+    }
+    const access = await getDashboardProfiles(req, storage);
+    if (access.status !== "ok") {
+      res.status(access.status === "unauthenticated" ? 401 : 403).json({ error: "Dashboard access is not allowed." });
+      return;
+    }
+    const profile = access.profiles.find((item) => item.id === parsed.data.brokerConfigId);
+    if (!profile) {
+      res.status(404).json({ error: "Broker profile not found." });
+      return;
+    }
+    if (profile.ownerUserId !== access.actor.id) {
+      res.status(403).json({ error: "Only the exact broker-profile owner can record manual evidence." });
+      return;
+    }
+    const plan = await storage.getStrategyPlan(parsed.data.planId);
+    const trade = await storage.getStrategyTrade(parsed.data.tradeId);
+    if (!plan || !trade || plan.brokerConfigId !== profile.id || trade.planId !== plan.id) {
+      res.status(404).json({ error: "Unresolved trade was not found for this broker profile." });
+      return;
+    }
+    try {
+      await recordManualTradeReview(storage, {
+        ...parsed.data,
+        profile,
+        plan,
+        trade,
+        actorUserId: access.actor.id,
+        observedAt: new Date(parsed.data.observedAt),
+      });
+      const attempts = (await storage.getOrderAttemptsByPlan(plan.id, 1000))
+        .filter((attempt) => attempt.tradeId === trade.id)
+        .sort((left, right) => right.createdAt.getTime() - left.createdAt.getTime());
+      const latestAttempt = attempts[0];
+      const confirmedExitFailure = ["confirmed_rejected", "confirmed_cancelled"].includes(parsed.data.outcome)
+        && latestAttempt
+        && ["SE", "SO"].includes(latestAttempt.purpose);
+      const confirmedOpenWithRecordedExit = parsed.data.outcome === "confirmed_open"
+        && attempts.some((attempt) => ["SE", "SO"].includes(attempt.purpose));
+      let exitRetryQueued = false;
+      if (confirmedExitFailure || confirmedOpenWithRecordedExit) {
+        const freshCheck = await reconcileBrokerProfile(storage, profile, "manual_recheck", access.actor.id);
+        if (freshCheck.retryEligibleTradeIds?.includes(trade.id)) {
+          startPersistentExit(storage, plan.id, trade.blockType, profile);
+          exitRetryQueued = true;
+        }
+      }
+      res.setHeader("Cache-Control", "private, no-store");
+      res.json({ success: true, exitRetryQueued });
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : "Manual evidence could not be recorded." });
     }
   });
 

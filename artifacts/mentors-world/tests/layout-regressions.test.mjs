@@ -120,6 +120,22 @@ test("Dashboard shows snapshot fetch ages and SFeed tick freshness", async () =>
   assert.match(source, /getFreshLivePrices\(livePriceTicks, clock\)/);
 });
 
+test("Dashboard trade recovery exposes Basket and Order Refs, scoped reports, and direct recovery links", async () => {
+  const panel = await readSource("components/trade-recovery-panel.tsx");
+  const dashboard = await readSource("pages/dashboard.tsx");
+  const brokerApi = await readSource("pages/broker-api.tsx");
+
+  assert.match(panel, /Basket Ref \/ Order Ref/);
+  assert.match(panel, /attempt\.basketRef/);
+  assert.match(panel, /attempt\.blockCode.*attempt\.optionType.*attempt\.strikeKey/s);
+  assert.match(panel, /Open this profile in Dashboard POS/);
+  assert.match(panel, /Open this strategy in Process Flow/);
+  assert.match(panel, /notificationStatus/);
+  assert.match(dashboard, /get\("brokerConfigId"\)/);
+  assert.match(brokerApi, /processFlowPlanId/);
+  assert.match(brokerApi, /initialPlanId=\{initialProcessFlowPlanId\}/);
+});
+
 test("Development Dashboard capture previews before upload and reports capture failures", async () => {
   const source = await readSource("pages/dashboard.tsx");
   const prepareStart = source.indexOf("const handlePrepareCapture");
@@ -260,6 +276,15 @@ test("Trading Execution keeps REST market quote retries separate from fill retri
   assert.match(source, /market_quote_rest_retry_delay_ms/);
   assert.match(source, /fill_price_rest_retry_count/);
   assert.match(source, /HSI and order-history fill confirmation/);
+});
+
+test("Trade Execution exposes the live broker reconciliation interval separately from plan monitoring", async () => {
+  const source = await readSource("pages/settings.tsx");
+  assert.match(source, /Broker Trade Reconciliation Interval/);
+  assert.match(source, /broker_trade_reconciliation_interval_seconds/);
+  assert.match(source, /Default 60 seconds/);
+  assert.match(source, /without a restart/);
+  assert.match(source, /separate from the plan\/expiry monitor/i);
 });
 
 test("Broker API health cards keep separate Kotak API version visibility", async () => {

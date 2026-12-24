@@ -11,6 +11,7 @@ import type {
   PlanTradeLeg,
   InstrumentConfig,
   IndexMarginSetting,
+  StrategyOrderAttempt,
 } from "@workspace/db";
 import { tradingCache } from "./cache";
 import EL, { normalizeKotakApiVersion } from "./kotak-api-adapter";
@@ -50,12 +51,18 @@ import {
 import { routeBrokerFailure, type ErrorRouteContext } from "./kotak-error-routing";
 import { safeErrorMessage, type KotakFailure } from "./kotak-error-policy";
 import {
+  createExecutionReferenceContext,
+  createFollowupExecutionReferenceContext,
+  createPlatformOrderAttempt,
+  makeTradeChainRef,
+} from "./platform-order-references";
+import { reconcileBrokerProfile, requestImmediateReconciliation } from "./trade-reconciliation";
+import {
   isKotakAuthFailure,
   persistUnknownKotakBasket,
   prepareKotakExitFromUnresolvedBasket,
   recheckKotakBasketWithReports,
   reconcileKotakOrderHistory,
-  shouldBlockKotakEntry,
   type KotakBasketRecheckResult,
 } from "./kotak-order-reconciliation";
 
@@ -1232,6 +1239,18 @@ async function executeLegBasket(
   }
   const maxRetries = parseInt(retrySetting.value, 10);
 
+  const executionReferences = broker === "kotak_neo"
+    ? await createExecutionReferenceContext(storage, plan, brokerConfig, {
+        webhookId: ctx.data.webhookId,
+        action: ctx.signalContext?.resolvedAction || "ENTRY",
+        blockType: ctx.resolvedBlockType,
+        webhookDataId: ctx.data.id || null,
+      })
+    : null;
+  const tradeChainsByLeg = new Map<string, string>();
+  const orderAttemptsByLeg = new Map<string, StrategyOrderAttempt>();
+  const rollbackSequenceByChain = new Map<string, number>();
+
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     const landedLegs: StrategyTrade[] = [];
     const attemptOrderIds: string[] = [];
@@ -1261,6 +1280,7 @@ async function executeLegBasket(
       let orderReason = "";
       // User-authorized #361: metadata propagation only; retain basket/rollback sequencing.
       let orderFailure: KotakFailure | undefined;
+      let platformOrderAttempt: StrategyOrderAttempt | undefined;
       let fillPrice = ctx.price;
 
       // FIX 2: Track actual filled quantity from broker confirmation
@@ -1324,6 +1344,38 @@ async function executeLegBasket(
             },
           );
         }
+        if (executionReferences) {
+          const legKey = `${blockType}:${legIndex}:${resolved.tradingSymbol}`;
+          const tradeChainRef = tradeChainsByLeg.get(legKey) || makeTradeChainRef();
+          tradeChainsByLeg.set(legKey, tradeChainRef);
+          platformOrderAttempt = await createPlatformOrderAttempt(storage, plan, brokerConfig, {
+            basketId: executionReferences.basketId,
+            webhookDataId: ctx.data.id || null,
+            blockType,
+            legIndex,
+            optionType: leg.type,
+            strikeKey: String(leg.strike),
+            purpose: "EN",
+            basketAttemptSequence: attempt + 1,
+            attemptSequence: attempt + 1,
+            tradeChainRef,
+            tradingSymbol: resolved.tradingSymbol,
+            exchange: ctx.exchange,
+            side: resolved.transactionType,
+            quantity: resolved.quantity,
+          });
+          orderAttemptsByLeg.set(legKey, platformOrderAttempt);
+          await storage.updateOrderAttempt(platformOrderAttempt.id, {
+            submissionState: "submitting",
+            submittedAt: new Date(),
+          });
+          logPFL(plan, broker, ctx.data, "info", `[ORDER REF] ${platformOrderAttempt.platformOrderRef} persisted before broker submission; it is internal and will not be sent to Kotak.`, {
+            resolvedAction: ctx.signalContext?.resolvedAction,
+            blockType,
+            ticker: resolved.tradingSymbol,
+            exchange: ctx.exchange,
+          });
+        }
         const orderResult = await EL.placeOrder(brokerConfig, {
           tradingSymbol: resolved.tradingSymbol, exchange: EL.mapExchange(ctx.exchange),
           transactionType: resolved.transactionType, quantity: String(resolved.quantity),
@@ -1336,15 +1388,43 @@ async function executeLegBasket(
           orderFailure = orderResult.failure;
           orderStatus = "REJECTED";
           orderReason = safeErrorMessage(orderResult.error || "Unknown placeOrder error");
+          if (platformOrderAttempt) {
+            await storage.updateOrderAttempt(platformOrderAttempt.id, {
+              submissionState: "response_error",
+              brokerOrderStatus: "REJECTED",
+              resolvedAt: new Date(),
+            });
+          }
         } else {
           orderId = orderResult.data?.orderNo;
           productType = resolved.productCode;
+          if (platformOrderAttempt) {
+            await storage.updateOrderAttempt(platformOrderAttempt.id, {
+              brokerOrderId: orderId || null,
+              submissionState: orderId ? "registered" : "unknown",
+            });
+          }
           if (orderId) {
             const statusObj = await getFillPrice(storage, brokerConfig, orderId, ctx.price, resolved.quantity);
             fillPrice = statusObj.fillPrice;
             orderStatus = statusObj.status;
             orderReason = statusObj.reason;
             orderFailure = statusObj.failure;
+            if (platformOrderAttempt) {
+              await storage.updateOrderAttempt(platformOrderAttempt.id, {
+                brokerOrderStatus: statusObj.status,
+                submissionState: ["COMPLETE", "COMPLETED"].includes(statusObj.status.toUpperCase())
+                  ? "filled"
+                  : ["REJECTED", "CANCELLED"].includes(statusObj.status.toUpperCase())
+                    ? "terminal"
+                    : statusObj.status === "UNKNOWN" || statusObj.status === "UNCONFIRMED"
+                      ? "unknown"
+                      : "reported",
+                ...(statusObj.status === "UNKNOWN" || statusObj.status === "UNCONFIRMED"
+                  ? {}
+                  : { resolvedAt: new Date() }),
+              });
+            }
 
             // FIX 2: Persist partial fill data when broker fills less than ordered
             if (["UNKNOWN", "REJECTED", "CANCELLED"].includes(statusObj.status)) {
@@ -1441,6 +1521,9 @@ async function executeLegBasket(
                 webhookDataId: ctx.data.id || undefined,
                 rejectedReason: orderReason || null,
               });
+          }
+          if (platformOrderAttempt && terminalTrade) {
+            await storage.updateOrderAttempt(platformOrderAttempt.id, { tradeId: terminalTrade.id });
           }
           attemptOrderIds.push(orderId);
         }
@@ -1543,6 +1626,38 @@ async function executeLegBasket(
                 { ticker: landed.tradingSymbol, exchange: ctx.exchange, price: Number(rbPrice) },
               );
             }
+            let rollbackOrderAttempt: StrategyOrderAttempt | undefined;
+            const sourceOrderAttempt = [...orderAttemptsByLeg.values()].find((orderAttempt) => orderAttempt.tradeId === landed.id);
+            if (executionReferences && sourceOrderAttempt) {
+              const rollbackSequence = (rollbackSequenceByChain.get(sourceOrderAttempt.tradeChainRef) || 0) + 1;
+              rollbackSequenceByChain.set(sourceOrderAttempt.tradeChainRef, rollbackSequence);
+              rollbackOrderAttempt = await createPlatformOrderAttempt(storage, plan, brokerConfig, {
+                basketId: executionReferences.basketId,
+                webhookDataId: ctx.data.id || null,
+                blockType: landed.blockType,
+                legIndex: landed.legIndex,
+                optionType: sourceOrderAttempt.optionType,
+                strikeKey: sourceOrderAttempt.strikeKey,
+                purpose: "RB",
+                basketAttemptSequence: attempt + 1,
+                attemptSequence: rollbackSequence,
+                tradeChainRef: sourceOrderAttempt.tradeChainRef,
+                tradingSymbol: landed.tradingSymbol,
+                exchange: landed.exchange,
+                side: mapTransactionType(reverseAction),
+                quantity: landed.quantity,
+                tradeId: landed.id,
+              });
+              await storage.updateOrderAttempt(rollbackOrderAttempt.id, {
+                submissionState: "submitting",
+                submittedAt: new Date(),
+              });
+              logPFL(plan, broker, ctx.data, "info", `[ORDER REF] ${rollbackOrderAttempt.platformOrderRef} persisted before rollback submission; it is internal and will not be sent to Kotak.`, {
+                ticker: landed.tradingSymbol,
+                exchange: landed.exchange,
+                blockType: landed.blockType,
+              });
+            }
             const rbResult = await EL.placeOrder(brokerConfig, {
               tradingSymbol: landed.tradingSymbol, exchange: EL.mapExchange(ctx.exchange),
               transactionType: mapTransactionType(reverseAction), quantity: String(landed.quantity),
@@ -1551,9 +1666,22 @@ async function executeLegBasket(
             });
 
             if (rbResult.success) {
+              if (rollbackOrderAttempt) {
+                await storage.updateOrderAttempt(rollbackOrderAttempt.id, {
+                  brokerOrderId: rbResult.data?.orderNo || null,
+                  submissionState: rbResult.data?.orderNo ? "registered" : "unknown",
+                });
+              }
               await storage.updateStrategyTrade(landed.id, { status: "rolled_back", exitedAt: ctx.now, updatedAt: ctx.now });
               logPFL(plan, broker, ctx.data, "info", `[ROLLBACK] Successfully reversed ${landed.tradingSymbol}`);
             } else {
+              if (rollbackOrderAttempt) {
+                await storage.updateOrderAttempt(rollbackOrderAttempt.id, {
+                  submissionState: "response_error",
+                  brokerOrderStatus: "REJECTED",
+                  resolvedAt: new Date(),
+                });
+              }
               await storage.updateStrategyTrade(landed.id, { status: "rollback_failed", updatedAt: ctx.now });
               logPFL(plan, broker, ctx.data, "error", `[FATAL] ROLLBACK FAILED for ${landed.tradingSymbol}. Initiating persistent background recovery.`);
               startPersistentRollback(storage, plan.id, brokerConfig);
@@ -1567,6 +1695,7 @@ async function executeLegBasket(
           if (effectiveMultiplier <= 1) {
             const msg = `Margin shortfall at minimum lot size (1x): ${orderReason}. Cannot reduce further. Aborting.`;
             logPFL(plan, broker, ctx.data, "error", `[ABORT] ${msg}`);
+            if (executionReferences) await storage.updateExecutionBasket(executionReferences.basketId, { basketState: "failed", completedAt: new Date() });
             return { trades: [], orderIds: [], error: msg };
           }
 
@@ -1574,6 +1703,7 @@ async function executeLegBasket(
         } else {
           finalError = `Order rejected: ${orderReason}`;
           const opened = await promoteKnownBasketLegs(storage, plan.id, landedLegs, ctx.now);
+          if (executionReferences) await storage.updateExecutionBasket(executionReferences.basketId, { basketState: "partial_failure", completedAt: new Date() });
           return { trades: opened, orderIds: attemptOrderIds, error: finalError };
         }
       }
@@ -1652,10 +1782,17 @@ async function executeLegBasket(
       } else {
         savedTrade = await storage.createStrategyTrade(stagedTrade as any);
       }
+      if (platformOrderAttempt) {
+        await storage.updateOrderAttempt(platformOrderAttempt.id, { tradeId: savedTrade.id });
+      }
       landedLegs.push(savedTrade);
       if (orderId) attemptOrderIds.push(orderId);
 
       if (orderStatus === "UNKNOWN") {
+        await storage.updateExecutionBasket(executionReferences!.basketId, {
+          basketState: "unresolved",
+          completedAt: new Date(),
+        });
         const failure: KotakFailure = orderFailure ?? {
           operation: orderId ? "order_history" : "place_order",
           source: "rest",
@@ -1674,6 +1811,7 @@ async function executeLegBasket(
         });
         const message = "Kotak entry outcome is unresolved. No remaining basket legs were sent; recheck with Kotak before another entry.";
         logPFL(plan, broker, ctx.data, "error", `[UNRESOLVED] ${orderId || "order ID unavailable"} → ${resolved.tradingSymbol} | requested ${resolved.quantity}, confirmed fill ${actualFilledQty}`);
+        requestImmediateReconciliation(storage, brokerConfig, plan.id, "uncertain_order");
         return {
           trades: unresolvedBasket || [savedTrade],
           orderIds: attemptOrderIds,
@@ -1682,6 +1820,7 @@ async function executeLegBasket(
       }
 
       if (orderStatus === "PARTIAL_TERMINAL") {
+        if (executionReferences) await storage.updateExecutionBasket(executionReferences.basketId, { basketState: "partial", completedAt: new Date() });
         try {
           await storage.createBrokerErrorEvent({
             brokerConfigId: brokerConfig.id,
@@ -1723,6 +1862,7 @@ async function executeLegBasket(
         subscribeMarketData(openTrade.tradingSymbol);
       }
       finalOrderIds = attemptOrderIds;
+        if (executionReferences) await storage.updateExecutionBasket(executionReferences.basketId, { basketState: "complete", completedAt: new Date() });
       return { trades: finalTrades, orderIds: finalOrderIds };
     } else if (attempt < maxRetries && finalError?.includes("Margin shortfall")) {
       const retryRow = await storage.getSetting("squareoff_retry_interval_ms");
@@ -1739,6 +1879,12 @@ async function executeLegBasket(
     }
   }
 
+  if (executionReferences) {
+    await storage.updateExecutionBasket(executionReferences.basketId, {
+      basketState: finalError ? "failed" : "complete",
+      completedAt: new Date(),
+    });
+  }
   return { trades: [], orderIds: [], error: finalError };
 }
 // 🔒 LOCKED BLOCK END
@@ -1775,16 +1921,26 @@ function buildEntryBasket(ctx: TradeContext, currentOpen: StrategyTrade[]): Bask
 // ═══════════════════════════════════════════════════════════════════════════════
 // BUY EXECUTION (HANDLES "ENTRY" SIGNALS)
 // ═══════════════════════════════════════════════════════════════════════════════
+async function getUnresolvedTradesForStrategyProfile(
+  storage: IStorage,
+  plan: StrategyPlan,
+): Promise<StrategyTrade[]> {
+  const plans = (await storage.getStrategyPlansByConfig(plan.configId))
+    .filter((candidate) => candidate.brokerConfigId === plan.brokerConfigId);
+  const tradeGroups = await Promise.all(plans.map((candidate) => storage.getUnresolvedTradesByPlan(candidate.id)));
+  return tradeGroups.flat();
+}
+
 async function executeBuySignal(
   storage: IStorage, plan: StrategyPlan, brokerConfig: BrokerConfig, ctx: TradeContext,
 ): Promise<TradeResult> {
   const broker = brokerConfig.brokerName;
-  if (broker === "kotak_neo") {
-    const unresolved = await storage.getUnresolvedTradesByPlan(plan.id);
-    if (shouldBlockKotakEntry(broker, ctx.signalContext?.resolvedAction, unresolved.length)) {
+  {
+    const unresolved = await getUnresolvedTradesForStrategyProfile(storage, plan);
+    if (ctx.signalContext?.resolvedAction !== "EXIT" && unresolved.length > 0) {
       return {
         success: false, action: "error", broker, planId: plan.id,
-        message: `${unresolved.length} Kotak order outcome(s) remain unresolved. No new entry was sent; recheck with Kotak first.`,
+        message: `${unresolved.length} order outcome(s) remain unresolved for this strategy and broker profile. No new entry was sent; reconcile this profile first.`,
         executionTimeMs: Date.now() - ctx.startTime,
       };
     }
@@ -1822,7 +1978,7 @@ async function executeBuySignal(
     const delayMs = Math.max(0, _parsedDelay);
 
     for (let ci = 0; ci < openOpposites.length; ci++) {
-      const closed = await closeTrade(storage, openOpposites[ci], ctx.price, ctx.now, brokerConfig, ctx.blockConfig?.priceMode as string | undefined);
+      const closed = await closeTrade(storage, openOpposites[ci], ctx.price, ctx.now, brokerConfig, ctx.blockConfig?.priceMode as string | undefined, ctx.data.id, "SE");
       closePnl += closed.pnl || 0;
       if (ci < openOpposites.length - 1) await new Promise(r => setTimeout(r, delayMs));
     }
@@ -1867,12 +2023,12 @@ async function executeSellSignal(
   storage: IStorage, plan: StrategyPlan, brokerConfig: BrokerConfig, ctx: TradeContext,
 ): Promise<TradeResult> {
   const broker = brokerConfig.brokerName;
-  if (broker === "kotak_neo") {
-    const unresolved = await storage.getUnresolvedTradesByPlan(plan.id);
-    if (shouldBlockKotakEntry(broker, ctx.signalContext?.resolvedAction, unresolved.length)) {
+  {
+    const unresolved = await getUnresolvedTradesForStrategyProfile(storage, plan);
+    if (ctx.signalContext?.resolvedAction !== "EXIT" && unresolved.length > 0) {
       return {
         success: false, action: "error", broker, planId: plan.id,
-        message: `${unresolved.length} Kotak order outcome(s) remain unresolved. No new entry was sent; recheck with Kotak first.`,
+        message: `${unresolved.length} order outcome(s) remain unresolved for this strategy and broker profile. No new entry was sent; reconcile this profile first.`,
         executionTimeMs: Date.now() - ctx.startTime,
       };
     }
@@ -1900,7 +2056,7 @@ async function executeSellSignal(
     const delayMs = Math.max(0, _parsedDelay);
 
     for (let ci = 0; ci < allToClose.length; ci++) {
-      const closed = await closeTrade(storage, allToClose[ci], ctx.price, ctx.now, brokerConfig, ctx.blockConfig?.priceMode as string | undefined);
+      const closed = await closeTrade(storage, allToClose[ci], ctx.price, ctx.now, brokerConfig, ctx.blockConfig?.priceMode as string | undefined, ctx.data.id, "SE");
       closePnl += closed.pnl || 0;
       if (closed.status === "close_failed") anyFailed = true;
       if (ci < allToClose.length - 1) await new Promise(r => setTimeout(r, delayMs));
@@ -1916,6 +2072,7 @@ async function executeSellSignal(
         ticker: ctx.ticker, exchange: ctx.exchange, price: ctx.price,
         executionTimeMs: Date.now() - ctx.startTime,
       });
+      if (anyFailed) requestImmediateReconciliation(storage, brokerConfig, plan.id, "signal_exit");
       return { success: true, action: "close", broker, planId: plan.id, pnl: closePnl,
         message: exitMsg,
         executionTimeMs: Date.now() - ctx.startTime };
@@ -1926,6 +2083,7 @@ async function executeSellSignal(
       ticker: ctx.ticker, exchange: ctx.exchange, price: ctx.price,
       executionTimeMs: Date.now() - ctx.startTime,
     });
+    requestImmediateReconciliation(storage, brokerConfig, plan.id, "signal_exit");
     return { success: true, action: "hold", broker, planId: plan.id, pnl: 0,
       message: "Nothing to close (Pure EXIT on empty positions).",
       executionTimeMs: Date.now() - ctx.startTime };
@@ -2006,13 +2164,22 @@ export async function recheckKotakUnresolvedBasket(
 
 // ═══════════════════════════════════════════════════════════════════════════════
 async function closeTrade(
-  storage: IStorage, trade: StrategyTrade, currentPrice: number, now: string, brokerConfig: BrokerConfig, priceMode?: string,
+  storage: IStorage,
+  trade: StrategyTrade,
+  currentPrice: number,
+  now: string,
+  brokerConfig: BrokerConfig,
+  priceMode?: string,
+  webhookDataId?: string | null,
+  orderPurpose: "SE" | "SO" = "SO",
 ): Promise<StrategyTrade> {
   if (trade.rejectedReason?.startsWith("[error_routing:manual_review]")) return trade;
   const broker = brokerConfig.brokerName;
   let exitPrice = currentPrice;
   const exitAction = trade.action === "BUY" ? "SELL" : "BUY";
   const transactionType = mapTransactionType(exitAction);
+  let platformOrderAttempt: StrategyOrderAttempt | undefined;
+  let platformBasketId: string | undefined;
   console.log(`[TRADE] Closing leg: symbol=${trade.tradingSymbol} action=${exitAction} transactionType=${transactionType}`);
 
   if (broker === "kotak_neo" && (!brokerConfig.isConnected || !brokerConfig.accessToken || !brokerConfig.sessionId || !brokerConfig.baseUrl)) {
@@ -2170,30 +2337,148 @@ async function closeTrade(
       afterMarket: "NO",
     };
 
+    if (brokerConfig.apiVersion === "v3_current") {
+      try {
+        const plan = await storage.getStrategyPlan(trade.planId);
+        if (!plan || plan.brokerConfigId !== brokerConfig.id) {
+          throw new Error("Trade plan is not linked to the exact broker profile.");
+        }
+        const planAttempts = await storage.getOrderAttemptsByPlan(plan.id, 1000);
+        const sourceAttempt = planAttempts
+          .filter((attempt) => attempt.tradeId === trade.id)
+          .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0];
+        const sourceDataId = webhookDataId || trade.webhookDataId || null;
+        const sourceData = sourceDataId ? await storage.getWebhookDataById(sourceDataId) : undefined;
+        const leg = selectLegs(parseTradeParams(plan), trade.blockType)[trade.legIndex];
+        const symbolContract = trade.tradingSymbol.match(/(\d+(?:\.\d+)?)(CE|PE)$/i);
+        const optionType = sourceAttempt?.optionType || leg?.type || symbolContract?.[2] || "EQ";
+        const strikeKey = sourceAttempt?.strikeKey || String(leg?.strike ?? symbolContract?.[1] ?? trade.tradingSymbol);
+        const followup = await createFollowupExecutionReferenceContext(storage, plan, brokerConfig, {
+          webhookDataId: sourceDataId,
+          webhookId: sourceData?.webhookId,
+          action: orderPurpose === "SE" ? "EXIT" : "SQUARE_OFF",
+          blockType: trade.blockType,
+          purpose: orderPurpose,
+          tradeId: trade.id,
+          optionType,
+          strikeKey,
+        });
+        platformBasketId = followup.basketId;
+        platformOrderAttempt = await createPlatformOrderAttempt(storage, plan, brokerConfig, {
+          basketId: followup.basketId,
+          webhookDataId: sourceDataId,
+          blockType: trade.blockType,
+          legIndex: trade.legIndex,
+          optionType,
+          strikeKey,
+          purpose: orderPurpose,
+          basketAttemptSequence: followup.basketAttemptSequence,
+          attemptSequence: followup.attemptSequence,
+          tradeChainRef: followup.tradeChainRef,
+          tradingSymbol: trade.tradingSymbol,
+          exchange: trade.exchange,
+          side: transactionType,
+          quantity: trade.quantity,
+          tradeId: trade.id,
+        });
+        await storage.updateOrderAttempt(platformOrderAttempt.id, {
+          submissionState: "submitting",
+          submittedAt: new Date(),
+        });
+        addProcessFlowLog({
+          planId: plan.id,
+          planName: plan.name,
+          signalType: "SYSTEM",
+          alert: "PLATFORM_ORDER_REFERENCE",
+          resolvedAction: orderPurpose === "SE" ? "EXIT" : "SQUARE_OFF",
+          blockType: trade.blockType,
+          actionTaken: "info",
+          message: `[ORDER REF] ${platformOrderAttempt.platformOrderRef} persisted before broker submission; it is internal and will not be sent to Kotak.`,
+          broker,
+          ticker: trade.tradingSymbol,
+          exchange: trade.exchange,
+          orderId: trade.orderId || undefined,
+          webhookDataId: sourceDataId,
+          tradeId: trade.id,
+        });
+      } catch (referenceError) {
+        const message = `AlgoApp order reference could not be persisted; no exit order was sent. ${referenceError instanceof Error ? referenceError.message : String(referenceError)}`;
+        addProcessFlowLog({
+          planId: trade.planId,
+          planName: "Order Reference Guard",
+          signalType: "SYSTEM",
+          alert: "PLATFORM_ORDER_REFERENCE_FAILED",
+          resolvedAction: orderPurpose === "SE" ? "EXIT" : "SQUARE_OFF",
+          blockType: trade.blockType,
+          actionTaken: "error",
+          message,
+          broker,
+          ticker: trade.tradingSymbol,
+          exchange: trade.exchange,
+          tradeId: trade.id,
+          failureStage: "platform_order_reference",
+        });
+        const failedUpdate = await storage.updateStrategyTrade(trade.id, { status: "close_failed", ltp: exitPrice, updatedAt: now });
+        return failedUpdate || trade;
+      }
+    }
+
     const orderResult = await EL.placeOrder(brokerConfig, universalPayload);
     if (!orderResult.success) {
       console.error(`[TE] Failed to close Kotak trade: ${orderResult.error}`);
+      if (platformOrderAttempt && platformBasketId) {
+        await storage.updateOrderAttempt(platformOrderAttempt.id, {
+          submissionState: "response_error",
+          brokerOrderStatus: "REJECTED",
+          resolvedAt: new Date(),
+        });
+        await storage.updateExecutionBasket(platformBasketId, { basketState: "response_error", completedAt: new Date() });
+      }
 
       // ── Centralised Error Routing Switchboard ────────────────────────────────
       await handleBrokerError(storage, orderResult.error || "", {
         trade, planId: trade.planId, now, exitAction, brokerConfigId: brokerConfig.id, failure: orderResult.failure,
       });
+      requestImmediateReconciliation(storage, brokerConfig, trade.planId, "uncertain_order");
       // The routing decision never establishes a close. A concurrent confirmed
       // HSI close is retained by the guarded write; do not overwrite it here.
       return await storage.getStrategyTrade(trade.id) || { ...trade, status: "close_failed" };
     }
 
     const closeOrderId = orderResult.data?.orderNo;
+    if (platformOrderAttempt) {
+      await storage.updateOrderAttempt(platformOrderAttempt.id, {
+        brokerOrderId: closeOrderId || null,
+        submissionState: closeOrderId ? "registered" : "unknown",
+      });
+    }
     if (closeOrderId) {
       // Build #253: register exit order in HSI registry BEFORE awaiting getFillPrice,
       // so HSI can close the trade proactively even if this call path is interrupted.
       registerExitOrderForConfig(brokerConfig, closeOrderId, trade.id);
       const fillResult = await getFillPrice(storage, brokerConfig, closeOrderId, exitPrice);
+      if (platformOrderAttempt && platformBasketId) {
+        await storage.updateOrderAttempt(platformOrderAttempt.id, {
+          brokerOrderStatus: fillResult.status,
+          submissionState: ["COMPLETE", "COMPLETED"].includes(fillResult.status.toUpperCase())
+            ? "filled"
+            : ["REJECTED", "CANCELLED"].includes(fillResult.status.toUpperCase())
+              ? "terminal"
+              : fillResult.status === "UNKNOWN" || fillResult.status === "UNCONFIRMED"
+                ? "unknown"
+                : "reported",
+          ...(fillResult.status === "UNKNOWN" || fillResult.status === "UNCONFIRMED"
+            ? {}
+            : { resolvedAt: new Date() }),
+        });
+      }
       if (!(fillResult.fillPrice > 0 && ["COMPLETE", "COMPLETED"].includes(fillResult.status.toUpperCase()))) {
         // Accepted is not executed. Do not resubmit an ambiguous/rejected exit.
         await handleBrokerError(storage, fillResult.reason || "Exit execution unconfirmed", {
           trade, planId: trade.planId, brokerConfigId: brokerConfig.id, now, exitAction,
         });
+        if (platformBasketId) await storage.updateExecutionBasket(platformBasketId, { basketState: "unresolved", completedAt: new Date() });
+        requestImmediateReconciliation(storage, brokerConfig, trade.planId, "uncertain_order");
         return await storage.getStrategyTrade(trade.id) || { ...trade, status: "close_failed" };
       }
       exitPrice = fillResult.fillPrice;
@@ -2201,6 +2486,8 @@ async function closeTrade(
       await handleBrokerError(storage, "Exit accepted without order identifier; execution unconfirmed", {
         trade, planId: trade.planId, brokerConfigId: brokerConfig.id, now, exitAction,
       });
+      if (platformBasketId) await storage.updateExecutionBasket(platformBasketId, { basketState: "unresolved", completedAt: new Date() });
+      requestImmediateReconciliation(storage, brokerConfig, trade.planId, "uncertain_order");
       return await storage.getStrategyTrade(trade.id) || { ...trade, status: "close_failed" };
     }
   }
@@ -2246,6 +2533,7 @@ async function closeTrade(
     if (plan?.configId) tradingCache.invalidatePlans(plan.configId);
   }
 
+  if (platformBasketId) await storage.updateExecutionBasket(platformBasketId, { basketState: "complete", completedAt: new Date() });
   return updated || trade;
 }
 
@@ -2253,8 +2541,11 @@ export async function squareOffPlan(
   storage: IStorage,
   planId: string,
   brokerConfig: BrokerConfig,
+  allowedTradeIds?: string[],
 ): Promise<{ closed: number; failed: number; errors: string[] }> {
-  const openTrades = await storage.getUnclosedTradesByPlan(planId);
+  const allUnclosedTrades = await storage.getUnclosedTradesByPlan(planId);
+  const allowed = allowedTradeIds ? new Set(allowedTradeIds) : null;
+  const openTrades = allowed ? allUnclosedTrades.filter((trade) => allowed.has(trade.id)) : allUnclosedTrades;
   // MARGIN SAFETY: Close short positions (SELL-opened) first to free margin before closing longs
   openTrades.sort((a, b) => {
     const aFirst = a.action === "SELL";
@@ -2283,7 +2574,7 @@ export async function squareOffPlan(
   for (const trade of openTrades) {
     try {
       const currentPrice = trade.ltp || trade.price || 0;
-      const result = await closeTrade(storage, trade, currentPrice, now, brokerConfig, "MKT");
+      const result = await closeTrade(storage, trade, currentPrice, now, brokerConfig, "MKT", null, "SO");
       if (result.status === "closed") {
         closed++;
         const pnl = result.pnl || 0;
@@ -2384,6 +2675,13 @@ export function startPersistentSquareOff(
       return;
     }
 
+    const reconciliation = await reconcileBrokerProfile(storage, brokerConfig, "square_off");
+    const safeTradeIds = reconciliation.safeOpenTradeIds || [];
+    if (safeTradeIds.length === 0) {
+      console.warn(`[TE] PersistentSquareOff paused for plan ${planId}: broker reports did not prove an attributable open position with no working order.`);
+      persistentSquareOffActive.delete(planId);
+      return;
+    }
     // Max retry cap — if configured, stop retrying after N attempts and leave for Force-Close
     const maxRetrySetting = await storage.getSetting("max_close_retry_count");
     const maxRetries = parseInt(maxRetrySetting?.value || "0", 10);
@@ -2395,7 +2693,7 @@ export function startPersistentSquareOff(
     retryAttempt++;
 
     console.log(`[TE] PersistentSquareOff — ${unclosed.length} unclosed leg(s) for plan ${planId}, attempt ${retryAttempt}${maxRetries > 0 ? `/${maxRetries}` : ""}...`);
-    await squareOffPlan(storage, planId, brokerConfig);
+    await squareOffPlan(storage, planId, brokerConfig, safeTradeIds);
     const settingRow = await storage.getSetting("squareoff_retry_interval_ms");
     if (!settingRow?.value && settingRow?.value !== "0") {
       const abortMsg = "ABORT: squareoff_retry_interval_ms is missing from app_settings.";
@@ -2427,6 +2725,7 @@ export function startPersistentExit(
     return;
   }
   persistentExitActive.add(key);
+  let retryAttempt = 0;
 
   async function attempt() {
     // --- TASK #116: WAKE-UP GUARD ---
@@ -2439,11 +2738,38 @@ export function startPersistentExit(
       persistentExitActive.delete(key);
       return;
     }
-    console.log(`[TE] PersistentExit — ${toRetry.length} unclosed ${blockType} leg(s) for plan ${planId}, retrying...`);
+    const plan = await storage.getStrategyPlan(planId);
+    if (!plan?.brokerConfigId || plan.brokerConfigId !== brokerConfig.id) {
+      console.error(`[TE] PersistentExit stopped: plan ${planId} no longer belongs to broker profile ${brokerConfig.id}.`);
+      persistentExitActive.delete(key);
+      return;
+    }
+    const reconciliation = await reconcileBrokerProfile(storage, brokerConfig, "scheduled");
+    const eligibleIds = new Set(reconciliation.retryEligibleTradeIds || []);
+    const safelyRetryable = toRetry.filter((trade) => eligibleIds.has(trade.id));
+    if (safelyRetryable.length === 0) {
+      console.warn(`[TE] PersistentExit paused for plan ${planId} block ${blockType}: broker reports did not prove attributable exposure and no working order.`);
+      persistentExitActive.delete(key);
+      return;
+    }
+    const maxRetrySetting = await storage.getSetting("max_close_retry_count");
+    const maxRetries = Number(maxRetrySetting?.value ?? "0");
+    if (!Number.isInteger(maxRetries) || maxRetries < 0) {
+      console.error(`[TE] PersistentExit stopped: max_close_retry_count is invalid.`);
+      persistentExitActive.delete(key);
+      return;
+    }
+    if (maxRetries > 0 && retryAttempt >= maxRetries) {
+      console.error(`[TE] PersistentExit cap reached (${maxRetries} attempts) for plan ${planId} block ${blockType}.`);
+      persistentExitActive.delete(key);
+      return;
+    }
+    retryAttempt++;
+    console.log(`[TE] PersistentExit — ${safelyRetryable.length} broker-confirmed open ${blockType} leg(s) for plan ${planId}, attempt ${retryAttempt}${maxRetries > 0 ? `/${maxRetries}` : ""}...`);
     const now = new Date().toISOString();
-    for (const trade of toRetry) {
+    for (const trade of safelyRetryable) {
       const currentPrice = trade.ltp || trade.price || 0;
-      await closeTrade(storage, trade, currentPrice, now, brokerConfig, priceMode)
+      await closeTrade(storage, trade, currentPrice, now, brokerConfig, priceMode, null, "SE")
         .catch(err => console.error(`[TE] PersistentExit closeTrade error:`, err?.message || err));
     }
     tradingCache.invalidateOpenTrades(planId);
@@ -2691,7 +3017,7 @@ export async function closeTradeById(storage: IStorage, tradeId: string): Promis
 
     const now = new Date().toISOString();
     const currentPrice = trade.ltp || trade.price || 0;
-    await closeTrade(storage, trade, currentPrice, now, brokerConfig, "MKT");
+    await closeTrade(storage, trade, currentPrice, now, brokerConfig, "MKT", null, "SO");
   } catch (err) {
     console.error(`[TE] closeTradeById error for trade ${tradeId}:`, err);
   }

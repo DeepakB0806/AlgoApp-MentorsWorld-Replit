@@ -257,6 +257,13 @@ export function registerAdminRoutes(app: Express, storage: IStorage) {
         res.status(400).json({ error: scripMasterRetryValidation.error });
         return;
       }
+      if (req.params.key === "broker_trade_reconciliation_interval_seconds") {
+        const seconds = Number(value);
+        if (!Number.isInteger(seconds) || seconds < 5 || seconds > 3600) {
+          res.status(400).json({ error: "Broker trade reconciliation interval must be a whole number from 5 to 3600 seconds." });
+          return;
+        }
+      }
       const savedValue = quoteRetryValidation.kind === "valid"
         ? quoteRetryValidation.value
         : scripMasterRetryValidation.kind === "valid"

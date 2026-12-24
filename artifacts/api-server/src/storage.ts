@@ -7,6 +7,7 @@ import {
   brokerTestLogs, brokerSessionLogs, strategyConfigs, strategyPlans, strategyTrades, strategyDailyPnl,
   broker_field_mappings, universal_fields, instrumentConfigs, broker_exchange_maps, processFlowLogs, errorRouting, brokerErrorEvents,
   exchangeSettings, indexExpirySettings, indexMarginSettings, marketHolidays, brokerCapitalSnapshots, dailyStrategyFit,
+  strategyExecutionBaskets, strategyOrderAttempts, strategyTradeReconciliationEvents,
   type DailyStrategyFit, type InsertDailyStrategyFit,
   type Strategy, type InsertStrategy,
   type Webhook, type InsertWebhook,
@@ -34,6 +35,9 @@ import {
   type IndexMarginSetting, type InsertIndexMarginSetting,
   type MarketHoliday, type InsertMarketHoliday,
   type BrokerCapitalSnapshot, type InsertBrokerCapitalSnapshot,
+  type StrategyExecutionBasket, type InsertStrategyExecutionBasket,
+  type StrategyOrderAttempt, type InsertStrategyOrderAttempt,
+  type StrategyTradeReconciliationEvent, type InsertStrategyTradeReconciliationEvent,
   type Position, type Order, type Holding, type PortfolioSummary
 } from "@workspace/db";
 import { authAuditEvents, authMfaRecoveryEvents } from "./models/auth";
@@ -100,6 +104,7 @@ export interface IStorage {
 
   // Webhook Data - stores incoming JSON data for strategy access
   getWebhookData(limit?: number): Promise<WebhookData[]>;
+  getWebhookDataById(id: string): Promise<WebhookData | undefined>;
   getWebhookDataByWebhook(webhookId: string): Promise<WebhookData[]>;
   getWebhookDataByStrategy(strategyId: string): Promise<WebhookData[]>;
   getLatestWebhookData(webhookId: string): Promise<WebhookData | undefined>;
@@ -192,6 +197,22 @@ export interface IStorage {
   markTradesPnlCalculated(ids: string[]): Promise<void>;
   getOpenTradesWithTsl(): Promise<StrategyTrade[]>;
   getTradeByOrderId(orderId: string): Promise<StrategyTrade | undefined>;
+
+  // Durable platform-order references and recovery evidence
+  createExecutionBasket(basket: InsertStrategyExecutionBasket): Promise<StrategyExecutionBasket>;
+  updateExecutionBasket(id: string, patch: Partial<InsertStrategyExecutionBasket>): Promise<StrategyExecutionBasket | undefined>;
+  getExecutionBasketsByProfile(brokerConfigId: string, limit?: number): Promise<StrategyExecutionBasket[]>;
+  getExecutionBasketById(id: string): Promise<StrategyExecutionBasket | undefined>;
+  createOrderAttempt(attempt: InsertStrategyOrderAttempt): Promise<StrategyOrderAttempt>;
+  updateOrderAttempt(id: string, patch: Partial<InsertStrategyOrderAttempt>): Promise<StrategyOrderAttempt | undefined>;
+  getOrderAttemptsByProfile(brokerConfigId: string, limit?: number): Promise<StrategyOrderAttempt[]>;
+  getOrderAttemptsByPlan(planId: string, limit?: number): Promise<StrategyOrderAttempt[]>;
+  getOrderAttemptByPlatformRef(platformOrderRef: string): Promise<StrategyOrderAttempt | undefined>;
+  createTradeReconciliationEvent(event: InsertStrategyTradeReconciliationEvent): Promise<StrategyTradeReconciliationEvent>;
+  updateTradeReconciliationEvent(id: string, patch: Partial<InsertStrategyTradeReconciliationEvent>): Promise<StrategyTradeReconciliationEvent | undefined>;
+  getReconciliationEventByDedupKey(key: string): Promise<StrategyTradeReconciliationEvent | undefined>;
+  getReconciliationEventsByProfile(brokerConfigId: string, limit?: number): Promise<StrategyTradeReconciliationEvent[]>;
+  getReconciliationEventsByPlan(planId: string, limit?: number): Promise<StrategyTradeReconciliationEvent[]>;
 
   // Strategy Daily P&L - daily P&L log entries
   getStrategyDailyPnl(planId: string): Promise<StrategyDailyPnl[]>;
@@ -639,6 +660,11 @@ export class DatabaseStorage implements IStorage {
     return await query;
   }
 
+  async getWebhookDataById(id: string): Promise<WebhookData | undefined> {
+    const [row] = await db.select().from(webhookData).where(eq(webhookData.id, id)).limit(1);
+    return row;
+  }
+
   async getWebhookDataByWebhook(webhookId: string): Promise<WebhookData[]> {
     return await db.select().from(webhookData)
       .where(eq(webhookData.webhookId, webhookId))
@@ -818,7 +844,7 @@ export class DatabaseStorage implements IStorage {
     const [config] = await db.insert(brokerConfigs).values({
       id,
       brokerName: insertConfig.brokerName,
-      apiVersion: insertConfig.apiVersion ?? "v3_current",
+      apiVersion: insertConfig.apiVersion,
       consumerKey: insertConfig.consumerKey ?? null,
       consumerSecret: insertConfig.consumerSecret ?? null,
       mobileNumber: insertConfig.mobileNumber ?? null,
@@ -1182,6 +1208,133 @@ export class DatabaseStorage implements IStorage {
       .where(eq(strategyTrades.orderId, orderId))
       .limit(1);
     return result;
+  }
+
+  async createExecutionBasket(basket: InsertStrategyExecutionBasket): Promise<StrategyExecutionBasket> {
+    const [row] = await db.insert(strategyExecutionBaskets)
+      .values({ ...basket, id: randomUUID() })
+      .returning();
+    return row;
+  }
+
+  async updateExecutionBasket(
+    id: string,
+    patch: Partial<InsertStrategyExecutionBasket>,
+  ): Promise<StrategyExecutionBasket | undefined> {
+    const [row] = await db.update(strategyExecutionBaskets)
+      .set({ ...patch, updatedAt: new Date() })
+      .where(eq(strategyExecutionBaskets.id, id))
+      .returning();
+    return row;
+  }
+
+  async getExecutionBasketsByProfile(brokerConfigId: string, limit = 100): Promise<StrategyExecutionBasket[]> {
+    return db.select().from(strategyExecutionBaskets)
+      .where(eq(strategyExecutionBaskets.brokerConfigId, brokerConfigId))
+      .orderBy(desc(strategyExecutionBaskets.startedAt))
+      .limit(Math.max(1, Math.min(500, Math.floor(limit))));
+  }
+
+  async getExecutionBasketById(id: string): Promise<StrategyExecutionBasket | undefined> {
+    const [row] = await db.select().from(strategyExecutionBaskets)
+      .where(eq(strategyExecutionBaskets.id, id))
+      .limit(1);
+    return row;
+  }
+
+  async createOrderAttempt(attempt: InsertStrategyOrderAttempt): Promise<StrategyOrderAttempt> {
+    const [row] = await db.insert(strategyOrderAttempts)
+      .values({ ...attempt, id: randomUUID() })
+      .returning();
+    return row;
+  }
+
+  async updateOrderAttempt(
+    id: string,
+    patch: Partial<InsertStrategyOrderAttempt>,
+  ): Promise<StrategyOrderAttempt | undefined> {
+    const [row] = await db.update(strategyOrderAttempts)
+      .set({ ...patch, updatedAt: new Date() })
+      .where(eq(strategyOrderAttempts.id, id))
+      .returning();
+    return row;
+  }
+
+  async getOrderAttemptsByProfile(brokerConfigId: string, limit = 200): Promise<StrategyOrderAttempt[]> {
+    return db.select().from(strategyOrderAttempts)
+      .where(eq(strategyOrderAttempts.brokerConfigId, brokerConfigId))
+      .orderBy(desc(strategyOrderAttempts.createdAt))
+      .limit(Math.max(1, Math.min(1000, Math.floor(limit))));
+  }
+
+  async getOrderAttemptsByPlan(planId: string, limit = 200): Promise<StrategyOrderAttempt[]> {
+    return db.select().from(strategyOrderAttempts)
+      .where(eq(strategyOrderAttempts.planId, planId))
+      .orderBy(desc(strategyOrderAttempts.createdAt))
+      .limit(Math.max(1, Math.min(1000, Math.floor(limit))));
+  }
+
+  async getOrderAttemptByPlatformRef(platformOrderRef: string): Promise<StrategyOrderAttempt | undefined> {
+    const [row] = await db.select().from(strategyOrderAttempts)
+      .where(eq(strategyOrderAttempts.platformOrderRef, platformOrderRef))
+      .limit(1);
+    return row;
+  }
+
+  async createTradeReconciliationEvent(
+    event: InsertStrategyTradeReconciliationEvent,
+  ): Promise<StrategyTradeReconciliationEvent> {
+    const [inserted] = await db.insert(strategyTradeReconciliationEvents)
+      .values({ ...event, id: randomUUID() })
+      .onConflictDoNothing()
+      .returning();
+    if (inserted) return inserted;
+
+    if (event.notificationDedupKey) {
+      const [existing] = await db.select().from(strategyTradeReconciliationEvents)
+        .where(eq(strategyTradeReconciliationEvents.notificationDedupKey, event.notificationDedupKey))
+        .limit(1);
+      if (existing) return existing;
+    }
+    throw new Error("Reconciliation event insert conflicted without a matching notification deduplication key");
+  }
+
+  async updateTradeReconciliationEvent(
+    id: string,
+    patch: Partial<InsertStrategyTradeReconciliationEvent>,
+  ): Promise<StrategyTradeReconciliationEvent | undefined> {
+    const [row] = await db.update(strategyTradeReconciliationEvents)
+      .set(patch)
+      .where(eq(strategyTradeReconciliationEvents.id, id))
+      .returning();
+    return row;
+  }
+
+  async getReconciliationEventByDedupKey(key: string): Promise<StrategyTradeReconciliationEvent | undefined> {
+    const [row] = await db.select().from(strategyTradeReconciliationEvents)
+      .where(eq(strategyTradeReconciliationEvents.notificationDedupKey, key))
+      .limit(1);
+    return row;
+  }
+
+  async getReconciliationEventsByProfile(
+    brokerConfigId: string,
+    limit = 200,
+  ): Promise<StrategyTradeReconciliationEvent[]> {
+    return db.select().from(strategyTradeReconciliationEvents)
+      .where(eq(strategyTradeReconciliationEvents.brokerConfigId, brokerConfigId))
+      .orderBy(desc(strategyTradeReconciliationEvents.createdAt))
+      .limit(Math.max(1, Math.min(1000, Math.floor(limit))));
+  }
+
+  async getReconciliationEventsByPlan(
+    planId: string,
+    limit = 200,
+  ): Promise<StrategyTradeReconciliationEvent[]> {
+    return db.select().from(strategyTradeReconciliationEvents)
+      .where(eq(strategyTradeReconciliationEvents.planId, planId))
+      .orderBy(desc(strategyTradeReconciliationEvents.createdAt))
+      .limit(Math.max(1, Math.min(1000, Math.floor(limit))));
   }
 
   async createStrategyTrade(trade: InsertStrategyTrade): Promise<StrategyTrade> {

@@ -2483,17 +2483,21 @@ interface PFLPlan {
 function ProcessFlowLogSheet({
   isOpen,
   setIsOpen,
+  initialPlanId,
+  profileName,
   audits,
   auditLoading,
   auditError,
 }: {
   isOpen: boolean;
   setIsOpen: (v: boolean) => void;
+  initialPlanId: string | null;
+  profileName: string | null;
   audits: PFLEntry[];
   auditLoading: boolean;
   auditError: boolean;
 }) {
-  const [selectedPlan, setSelectedPlan] = useState<string>("all");
+  const [selectedPlan, setSelectedPlan] = useState<string>(initialPlanId || "all");
   const [expandedView, setExpandedView] = useState(false);
   const { toast } = useToast();
 
@@ -2620,6 +2624,7 @@ function ProcessFlowLogSheet({
               </SheetTitle>
               <SheetDescription>
                 Persisted execution steps and correlated trade-failure audits
+                {profileName ? ` · Broker profile: ${profileName}` : ""}
               </SheetDescription>
             </div>
             <div className="flex items-center gap-2 shrink-0">
@@ -4112,7 +4117,7 @@ function BrokerConfigCard({ config, onDeleted, legacyV2Unavailable = false }: { 
   const [formData, setFormData] = useState<Partial<InsertBrokerConfig>>({
     name: config?.name || defaultName,
     brokerName: brokerName,
-    apiVersion: config?.apiVersion || "v3_current",
+    apiVersion: config?.apiVersion || (isBinance ? "binance_spot_v1" : isPaperTrade ? "paper_v1" : "v3_current"),
     consumerKey: "",
     consumerSecret: "",
     mobileNumber: "",
@@ -4178,7 +4183,7 @@ function BrokerConfigCard({ config, onDeleted, legacyV2Unavailable = false }: { 
       setFormData({
         name: config.name || defaultName,
         brokerName: config.brokerName || "kotak_neo",
-        apiVersion: config.apiVersion || "v3_current",
+        apiVersion: config.apiVersion,
         consumerKey: "",
         consumerSecret: "",
         mobileNumber: "",
@@ -4391,7 +4396,7 @@ function BrokerConfigCard({ config, onDeleted, legacyV2Unavailable = false }: { 
     if (!config || !isKotakNeo) return;
     try {
       await apiRequest("PATCH", `/api/broker-configs/${config.id}`, {
-        apiVersion: formData.apiVersion || "v3_current",
+        apiVersion: formData.apiVersion,
       });
       setTotp("");
       queryClient.invalidateQueries({ queryKey: ["/api/broker-configs"] });
@@ -5740,7 +5745,9 @@ function DashboardOwnerAssignments({ brokerConfigs }: { brokerConfigs: BrokerCon
 
 export default function BrokerApi() {
   const [showSetupGuide, setShowSetupGuide] = useState(false);
-  const [isPflSheetOpen, setIsPflSheetOpen] = useState(false);
+  const initialProcessFlowPlanId = new URLSearchParams(window.location.search).get("processFlowPlanId");
+  const initialBrokerConfigId = new URLSearchParams(window.location.search).get("brokerConfigId");
+  const [isPflSheetOpen, setIsPflSheetOpen] = useState(!!initialProcessFlowPlanId);
   const { user } = useAuth();
   const isSuperAdmin = (user as any)?.role === "super_admin" || (user as any)?.isSuperAdmin === true;
 
@@ -5758,6 +5765,7 @@ export default function BrokerApi() {
   const activeBrokerConfigs = brokerConfigs.filter((config) =>
     !config.isArchived && !(legacyV2Unavailable && config.brokerName === "kotak_neo" && config.apiVersion !== "v3_current"),
   );
+  const processFlowProfileName = brokerConfigs.find((config) => config.id === initialBrokerConfigId)?.name ?? null;
   const hasArchivedBrokerConfigs = brokerConfigs.some((config) => config.isArchived);
 
   const { data: pflTotal = 0 } = useQuery({
@@ -5992,6 +6000,8 @@ export default function BrokerApi() {
           <ProcessFlowLogSheet
             isOpen={isPflSheetOpen}
             setIsOpen={setIsPflSheetOpen}
+            initialPlanId={initialProcessFlowPlanId}
+            profileName={processFlowProfileName}
             audits={auditEntries}
             auditLoading={auditQuery.isLoading}
             auditError={isSuperAdmin && auditQuery.isError}

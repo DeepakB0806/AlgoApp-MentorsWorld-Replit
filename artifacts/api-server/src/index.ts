@@ -26,6 +26,7 @@ import { sql } from "drizzle-orm";
 import { setupAuth, registerAuthRoutes } from "./replit_integrations/auth";
 import { backfillLegacyBackupCodes } from "./replit_integrations/auth/mfa";
 import { loadAppManagedKeysIntoEnvironment } from "./key-settings";
+import { startTradeReconciliationMonitor } from "./trade-reconciliation";
 
 process.on("uncaughtException", (err) => {
   console.error("UNCAUGHT EXCEPTION:", (err as any).stack || (err as any).message || err);
@@ -283,8 +284,16 @@ app.get("/api/health", (_req, res) => {
     if (!existingScripMasterFallbackRetryCount) await storage.setSetting("scrip_master_fallback_retry_count", "3");
     const existingScripMasterFallbackRetryDelay = await storage.getSetting("scrip_master_fallback_retry_delay_ms");
     if (!existingScripMasterFallbackRetryDelay) await storage.setSetting("scrip_master_fallback_retry_delay_ms", "50");
+    const existingTradeReconciliationInterval = await storage.getSetting("broker_trade_reconciliation_interval_seconds");
+    if (!existingTradeReconciliationInterval) await storage.setSetting("broker_trade_reconciliation_interval_seconds", "60");
   } catch (err) {
     log(`[STARTUP] Default settings seed warning: ${err}`);
+  }
+  try {
+    startTradeReconciliationMonitor(storage);
+    log("Broker trade reconciliation monitor started");
+  } catch (err) {
+    log(`[STARTUP] Broker trade reconciliation monitor warning: ${err}`);
   }
 
   // #264: one-time backfill — promote SL/PT/TSL from trade_params JSON to schema columns

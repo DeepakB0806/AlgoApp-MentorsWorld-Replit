@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useMemo } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -36,6 +36,11 @@ import {
   type TimestampedLivePrice,
 } from "@/lib/dashboard-metrics";
 import { toast } from "sonner";
+import {
+  TradeRecoveryPanel,
+  type DashboardOrderAttempt,
+  type DashboardReconciliationEvent,
+} from "@/components/trade-recovery-panel";
 
 const AGENT_CAPTURE_MAX_BYTES = 4 * 1024 * 1024;
 
@@ -55,6 +60,9 @@ interface DashboardBrokerProfile {
 interface DashboardLiveTrades {
   plans: StrategyPlan[];
   tradesByPlanId: Record<string, StrategyTrade[]>;
+  orderAttemptsByPlanId?: Record<string, DashboardOrderAttempt[]>;
+  reconciliationEventsByPlanId?: Record<string, DashboardReconciliationEvent[]>;
+  canManuallyRecover?: boolean;
 }
 
 async function fetchDashboardData<T>(path: string, brokerConfigId: string): Promise<T> {
@@ -72,7 +80,10 @@ export default function Dashboard() {
   const [searchPositions, setSearchPositions] = useState("");
   const [searchHoldings, setSearchHoldings] = useState("");
   const { user } = useAuth();
-  const [selectedBrokerConfigId, setSelectedBrokerConfigId] = useState("");
+  const requestedBrokerConfigId = new URLSearchParams(window.location.search).get("brokerConfigId");
+  const [selectedBrokerConfigId, setSelectedBrokerConfigId] = useState(
+    () => requestedBrokerConfigId ?? "",
+  );
   const captureRootRef = useRef<HTMLDivElement>(null);
   const [captureDialogOpen, setCaptureDialogOpen] = useState(false);
   const [capturePreviewUrl, setCapturePreviewUrl] = useState<string | null>(null);
@@ -146,8 +157,8 @@ export default function Dashboard() {
   };
 
   useEffect(() => {
-    setSelectedBrokerConfigId("");
-  }, [user?.id]);
+    setSelectedBrokerConfigId(requestedBrokerConfigId ?? "");
+  }, [user?.id, requestedBrokerConfigId]);
 
   const profilesQuery = useQuery<DashboardBrokerProfile[]>({
     queryKey: ["/api/dashboard/broker-profiles", user?.id ?? "anonymous"],
@@ -1046,6 +1057,7 @@ export default function Dashboard() {
           <TabsContent value="live-trades">
             <LiveTradesPanel
               data={liveTrades}
+              brokerConfigId={selectedBrokerConfigId}
               nfoPositions={nfoPositions}
               livePrices={livePrices}
               brokerProfileName={selectedProfile?.name || selectedProfile?.brokerName || "Selected profile"}
@@ -1108,6 +1120,10 @@ const DEPLOY_STATUS_MAP: Record<string, { label: string; color: string; icon: ty
 function DashboardTradeCard({
   plan,
   trades,
+  orderAttempts,
+  reconciliationEvents,
+  brokerConfigId,
+  canManuallyRecover,
   nfoPositions,
   livePrices,
   brokerProfileName,
@@ -1117,6 +1133,10 @@ function DashboardTradeCard({
 }: {
   plan: StrategyPlan;
   trades: StrategyTrade[];
+  orderAttempts: DashboardOrderAttempt[];
+  reconciliationEvents: DashboardReconciliationEvent[];
+  brokerConfigId: string;
+  canManuallyRecover: boolean;
   nfoPositions: Position[];
   livePrices: Map<string, number>;
   brokerProfileName: string;
@@ -1165,8 +1185,9 @@ function DashboardTradeCard({
           </div>
         </div>
       </CardHeader>
-      {!tableCollapsed && (
       <CardContent className="pt-0">
+        {!tableCollapsed && (
+        <>
         {isLoading ? (
           <p className="text-xs text-muted-foreground py-4 text-center">Loading…</p>
         ) : strategyPositions.length === 0 ? (
@@ -1257,14 +1278,25 @@ function DashboardTradeCard({
             </Table>
           </div>
         )}
+        </>
+        )}
+        <TradeRecoveryPanel
+          plan={plan}
+          trades={trades}
+          orderAttempts={orderAttempts}
+          reconciliationEvents={reconciliationEvents}
+          brokerConfigId={brokerConfigId}
+          canManuallyRecover={canManuallyRecover}
+          onUpdated={onRefresh}
+        />
       </CardContent>
-      )}
     </Card>
   );
 }
 
 function LiveTradesPanel({
   data,
+  brokerConfigId,
   nfoPositions,
   livePrices,
   brokerProfileName,
@@ -1273,6 +1305,7 @@ function LiveTradesPanel({
   onRefresh,
 }: {
   data: DashboardLiveTrades;
+  brokerConfigId: string;
   nfoPositions: Position[];
   livePrices: Map<string, number>;
   brokerProfileName: string;
@@ -1310,6 +1343,10 @@ function LiveTradesPanel({
               key={plan.id}
               plan={plan}
               trades={data.tradesByPlanId?.[plan.id] ?? []}
+              orderAttempts={data.orderAttemptsByPlanId?.[plan.id] ?? []}
+              reconciliationEvents={data.reconciliationEventsByPlanId?.[plan.id] ?? []}
+              brokerConfigId={brokerConfigId}
+              canManuallyRecover={data.canManuallyRecover ?? false}
               nfoPositions={nfoPositions}
               livePrices={livePrices}
               brokerProfileName={brokerProfileName}
