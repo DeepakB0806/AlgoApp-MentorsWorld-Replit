@@ -25,6 +25,10 @@ import {
   type ReconciliationOrder,
   type ReconciliationPosition,
 } from "./broker-reconciliation-adapters";
+import {
+  BROKER_RECONCILIATION_EVIDENCE_MAX_AGE_SETTING,
+  resolveBrokerReconciliationEvidenceMaxAgeSeconds,
+} from "./broker-reconciliation-settings";
 
 const ACTIVE_OR_UNRESOLVED_STATUSES = [
   "open",
@@ -35,10 +39,6 @@ const ACTIVE_OR_UNRESOLVED_STATUSES = [
   "rolling_back",
   "rollback_failed",
 ];
-export const DEFAULT_BROKER_RECONCILIATION_EVIDENCE_MAX_AGE_SECONDS = 60;
-export const BROKER_RECONCILIATION_EVIDENCE_MAX_AGE_SETTING = "broker_trade_reconciliation_evidence_max_age_seconds";
-const MIN_BROKER_RECONCILIATION_EVIDENCE_MAX_AGE_SECONDS = 1;
-const MAX_BROKER_RECONCILIATION_EVIDENCE_MAX_AGE_SECONDS = 3600;
 const inFlightProfiles = new Set<string>();
 let monitorTimer: ReturnType<typeof setTimeout> | undefined;
 let monitorStarted = false;
@@ -1005,15 +1005,6 @@ export function resolveBrokerTradeReconciliationIntervalSeconds(value: string | 
   return Number.isInteger(configuredInterval) && configuredInterval >= 5 && configuredInterval <= 3600
     ? configuredInterval
     : 60;
-}
-
-export function resolveBrokerReconciliationEvidenceMaxAgeSeconds(value: string | undefined): number {
-  const configuredAge = Number(value ?? DEFAULT_BROKER_RECONCILIATION_EVIDENCE_MAX_AGE_SECONDS);
-  return Number.isInteger(configuredAge)
-    && configuredAge >= MIN_BROKER_RECONCILIATION_EVIDENCE_MAX_AGE_SECONDS
-    && configuredAge <= MAX_BROKER_RECONCILIATION_EVIDENCE_MAX_AGE_SECONDS
-    ? configuredAge
-    : DEFAULT_BROKER_RECONCILIATION_EVIDENCE_MAX_AGE_SECONDS;
 }
 
 export function startTradeReconciliationMonitor(storage: IStorage): void {

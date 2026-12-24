@@ -6,11 +6,14 @@ import {
   notifyOwnerIfNeeded,
   recordManualTradeReviewUnlocked,
   reconcileBrokerProfile,
-  resolveBrokerReconciliationEvidenceMaxAgeSeconds,
   resolveBrokerTradeReconciliationIntervalSeconds,
   resolveTradeEvidence,
   runReconciliationCycle,
 } from "../src/trade-reconciliation";
+import {
+  parseBrokerReconciliationEvidenceMaxAgeSeconds,
+  resolveBrokerReconciliationEvidenceMaxAgeSeconds,
+} from "../src/broker-reconciliation-settings";
 
 const profile = { id: "profile-1", brokerName: "kotak_neo", apiVersion: "v3_current" } as any;
 profile.ownerUserId = "owner-1";
@@ -670,12 +673,13 @@ test("broker reconciliation interval defaults to sixty seconds and validates the
 
 test("broker evidence freshness defaults to sixty seconds and validates the saved range", () => {
   assert.equal(resolveBrokerReconciliationEvidenceMaxAgeSeconds(undefined), 60);
-  assert.equal(resolveBrokerReconciliationEvidenceMaxAgeSeconds("60"), 60);
-  assert.equal(resolveBrokerReconciliationEvidenceMaxAgeSeconds("1"), 1);
-  assert.equal(resolveBrokerReconciliationEvidenceMaxAgeSeconds("3600"), 3600);
-  assert.equal(resolveBrokerReconciliationEvidenceMaxAgeSeconds("0"), 60);
-  assert.equal(resolveBrokerReconciliationEvidenceMaxAgeSeconds("3601"), 60);
-  assert.equal(resolveBrokerReconciliationEvidenceMaxAgeSeconds("1.5"), 60);
+  assert.equal(parseBrokerReconciliationEvidenceMaxAgeSeconds("60"), 60);
+  assert.equal(parseBrokerReconciliationEvidenceMaxAgeSeconds("1"), 1);
+  assert.equal(parseBrokerReconciliationEvidenceMaxAgeSeconds("3600"), 3600);
+  assert.equal(parseBrokerReconciliationEvidenceMaxAgeSeconds("0"), undefined);
+  assert.equal(parseBrokerReconciliationEvidenceMaxAgeSeconds("3601"), undefined);
+  assert.equal(parseBrokerReconciliationEvidenceMaxAgeSeconds("1.5"), undefined);
+  assert.equal(resolveBrokerReconciliationEvidenceMaxAgeSeconds("invalid"), 60);
 });
 
 test("the entry hold spans sibling plans for the same strategy/profile but not other profiles", async () => {

@@ -44,6 +44,7 @@ import {
 } from "../kotak-market-price";
 import { startNativeFeed } from "../kotak-native-feed";
 import { sanitizeTradeFailureMessage } from "../webhook-trade-audit";
+import { parseBrokerReconciliationEvidenceMaxAgeSeconds } from "../broker-reconciliation-settings";
 
 const errorRouteInput = insertErrorRoutingSchema.extend({
   errorPattern: z.string().trim().max(500),
@@ -265,8 +266,7 @@ export function registerAdminRoutes(app: Express, storage: IStorage) {
         }
       }
       if (req.params.key === "broker_trade_reconciliation_evidence_max_age_seconds") {
-        const seconds = Number(value);
-        if (!Number.isInteger(seconds) || seconds < 1 || seconds > 3600) {
+        if (parseBrokerReconciliationEvidenceMaxAgeSeconds(value) === undefined) {
           res.status(400).json({ error: "Maximum broker evidence age must be a whole number from 1 to 3600 seconds." });
           return;
         }

@@ -1500,3 +1500,36 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 **Evidence:** Task #435 and the user-authorized #438 scope, current `replit.md`, Current v3 source diff, 97 Kotak tests, API bundle build, regression gates, and `git diff --check`.
 **Deviations:** None. No schema fields, migrations, public API changes, or Production operations were introduced.
 **Unresolved blockers:** None for the implementation. API-wide TypeScript diagnostics remain in untouched files; the repository's `replit.md` allows these legacy errors within task scope.
+
+### [MILESTONE] Reconcile strategy trades by broker profile — verified 2026-12-24
+
+**Task:** #439 — Reconcile Strategy Trades Per UCC
+
+**What changed:** Added per-broker-profile reconciliation for active and unresolved strategy trades, exact-profile owner alerts, manual evidence review, scoped entry holds, and auditable Basket/Order references. Trade Execution now includes separate controls for the reconciliation cadence and the maximum age of broker/manual-review evidence; both default to 60 seconds, persist in `app_settings`, and apply without an API restart.
+
+**Key files:**
+- `lib/db/src/schema/schema.ts` — defines durable basket, order-attempt, and reconciliation-event records, including manual-evidence provenance.
+- `artifacts/api-server/src/broker-reconciliation-adapters.ts` — normalizes active provider reports and enforces the explicit provider/API-version adapter boundary.
+- `artifacts/api-server/src/broker-reconciliation-settings.ts` — validates the configurable evidence-age setting and its 60-second default.
+- `artifacts/api-server/src/trade-reconciliation.ts` — reconciles exact Order Book, Trade Book, and Positions evidence; applies configured freshness; records manual review, alerts, retries, and scoped recovery.
+- `artifacts/api-server/src/te-kotak-neo-v3.ts` and `artifacts/api-server/src/platform-order-references.ts` — create and link internal basket/order references around the authorized existing order flow without sending them to Kotak.
+- `artifacts/api-server/src/routes/admin-routes.ts` and `artifacts/api-server/src/index.ts` — validate settings and seed defaults in the existing settings table.
+- `artifacts/mentors-world/src/pages/settings.tsx`, `artifacts/mentors-world/src/pages/dashboard.tsx`, and `artifacts/mentors-world/src/components/trade-recovery-panel.tsx` — expose settings and profile-scoped trade status/recovery in Trade Execution and Dashboard.
+- `artifacts/api-server/tests/trade-reconciliation-service.test.ts`, `artifacts/api-server/tests/trade-reconciliation-contract.test.ts`, and `artifacts/mentors-world/tests/layout-regressions.test.mjs` — cover lifecycle evidence, configurable freshness, owner recovery, settings visibility, and layout contracts.
+- `docs/architecture/algorithm-trading.md` — documents the adapter boundary, unresolved lifecycle rules, and separate reconciliation/freshness settings.
+
+**How it works:** The monitor checks only eligible broker profiles, and it never pools UCC data. Order Book, Trade Book, Live Trades, and exact-profile Positions provide distinct evidence; an Order ID proves registration, not fill. Missing, stale, contradictory, unsupported, or unattributable evidence remains unresolved and keeps only the affected strategy/profile entry hold. The exact profile owner can request a fresh recheck or append a clearly labeled manual review; manual review cannot place or alter orders. The maximum evidence age is read from `app_settings` for each reconciliation/review, independently of the scheduler cadence. The user clarified during implementation that this age must be configurable in Trade Execution, schema-backed, and default to 60 seconds; that approved scope addition is also recorded in the task completion drift reason.
+
+**Diagnostic — if this breaks, check:**
+1. Confirm `app_settings.broker_trade_reconciliation_interval_seconds` and `app_settings.broker_trade_reconciliation_evidence_max_age_seconds`; the Development evidence-age row was verified at `60`. The evidence-age setting uses the existing key/value table, so it adds no new column.
+2. Run `pnpm run test:regression-gates`; all configured checks passed, including 134 Kotak tests, 15 broker-audit tests, 33 UI layout source tests, and the connected settings/dashboard test suites. Four optional database-backed auth tests were skipped by their documented opt-in flags.
+3. The frontend typecheck and configured production build passed; the API bundle and `pnpm run typecheck:libs` passed. API-wide typecheck still reports existing unrelated errors in legacy files (including `app.ts`, Binance, auth, and other route handlers); no diagnostics were reported for the changed reconciliation/settings code.
+4. The authenticated Settings page was not visually verified because the preview showed Sign In and no disposable SuperAdmin browser state was available. Do not bypass authentication to test it.
+5. The Development API restarted successfully. Its normal startup performed read-only broker/Scrip Master checks for a saved profile named “Kotak Neo - Production”; SFeed authenticated through the relay, HSI attempted Current v3 authentication and disconnected, and no trade order was sent. No Production database write, Production migration, or publish occurred.
+
+**Architecture Audit:** PASS
+**Plan conformance:** PARTIAL — the user explicitly clarified that maximum evidence age must be a configurable, schema-backed Trade Execution setting with a 60-second default; this approved scope addition is recorded in the task completion drift reason.
+**Architecture conformance:** MATCH
+**Evidence:** Accepted Task #439 scope, current `replit.md`, `docs/architecture/algorithm-trading.md`, schema and reconciliation implementations, all configured regression gates, reconciliation tests, frontend typecheck/build, API bundle build, library typecheck, Development `app_settings` query, Development API startup logs, and `git diff --check`.
+**Deviations:** The clarified maximum-evidence-age control extends the originally accepted settings scope; the user approved it in chat and the task completion drift reason records it. No other deviations.
+**Unresolved blockers:** None for the approved implementation. Production schema/data changes and publishing remain for the user's release flow; authenticated browser verification remains unavailable without a disposable session state.
