@@ -10,7 +10,7 @@ Use this skill with the same Agent Task executor at two gates: before a task is 
 ## Before formally proposing an Agent Task
 
 1. Re-read the current `replit.md` immediately before proposing. Do not rely only on earlier conversation context or a copied excerpt.
-2. Read the relevant sections of `replit.md`, the feature's existing implementation, and any applicable project skills. Check whether the capability already exists and identify the actual gap.
+2. Read the relevant sections of `replit.md`, the relevant sections of `docs/architecture/algorithm-trading.md`, the feature's existing implementation, and any applicable project skills. Check whether the capability already exists and identify the actual gap. Treat the guide's evidence labels literally: user-mandated rules, code-verified behavior, Kotak protocol, and unresolved gaps are different categories.
 3. Compare the proposed outcome, scope, data flow, and risks with the platform's architecture decisions, safety boundaries, and established conventions. For database work, also complete `.agents/skills/database-first-task-planning/SKILL.md`; do not replace its persistence audit.
 4. Check whether the plan would change protected behavior, public interfaces, ownership boundaries, broker behavior, or production data beyond the user's request. Do not treat a task plan as permission for those changes.
 5. If a material conflict or missing architectural decision remains, do not formally propose the task as written. Revise it within the user's scope or ask the user to decide. Do not invent an architecture rule to force a pass.
@@ -22,7 +22,7 @@ The project task system has no separate skill-attachment field. Make the require
 
 ## Before completing an assigned Agent Task
 
-1. Re-read the accepted task description and current `replit.md`. Use the accepted plan as the scope reference; do not silently reinterpret or broaden it.
+1. Re-read the accepted task description and current `replit.md`, then consult the relevant sections of `docs/architecture/algorithm-trading.md`. Use the accepted plan as the scope reference; do not silently reinterpret or broaden it. If the approved implementation changes a documented architecture boundary, update the relevant guide section within the accepted scope.
 2. Inspect the complete task diff and the relevant surrounding code, data/schema changes, and tests. Compare each observable acceptance criterion and architecture constraint with the actual result.
 3. Verify the claimed behavior with the task's required checks. A passing test is evidence for that check only; it does not prove unrelated architecture requirements.
 4. Check for unplanned files, behavior, dependencies, API changes, data writes, production changes, and modifications to protected areas. If a material deviation cannot be corrected within the accepted scope, stop and request user direction or a revised task.

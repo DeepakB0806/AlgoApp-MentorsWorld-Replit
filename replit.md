@@ -39,11 +39,16 @@ An automated algorithmic trading platform integrating with Kotak Neo broker API.
 - Tailwind v3 used (not v4) — PostCSS config + tailwind.config.ts in frontend artifact
 - wouter Router wraps App with `base={import.meta.env.BASE_URL}` for path-based proxy routing
 
+## Canonical algorithm architecture
+
+- Use [`docs/architecture/algorithm-trading.md`](docs/architecture/algorithm-trading.md) as the source-backed map of the signal-to-order-to-exit flow. Agent Architecture Audits must read the relevant sections before proposing and completing tasks, distinguish user policy from current code and broker protocol, and update the guide when an approved change alters a documented boundary.
+
 ## Before creating project tasks
 
 - Before creating or proposing any project task, read and apply `.agents/skills/database-first-task-planning/SKILL.md`.
 - Before formally proposing each Agent Task, reread the current `replit.md` and apply `.agents/skills/agent-architecture-audit/SKILL.md`; include an `## Architecture Audit` section with the skill path, relevant decisions, evidence, and a `READY` or `BLOCKED` result.
 - Before completing an assigned Agent Task, the same executor must use `.agents/skills/agent-architecture-audit/SKILL.md` to compare the actual changes with the accepted plan and current architecture, then report the result, conformance, evidence, deviations, and blockers before marking the task complete.
+- Every Agent Task description must name `.agents/skills/agent-architecture-audit/SKILL.md` and link the relevant section of `docs/architecture/algorithm-trading.md` (or state that no relevant guide section exists); do not claim a skill was attached automatically.
 - Before proposing any task or follow-up, inspect the existing feature path and relevant schema; confirm whether the capability already exists and propose only a specific, evidenced gap. For broker-dependent work, inspect the applicable broker flow and complete the required broker-reference preflight before defining scope.
 - Each task proposal must identify existing database fields/tables, state any new schema work explicitly, and include migration plus verification scope when persistence changes. If no schema change is needed, say why.
 - Every user-requested task and proposed follow-up must be framed as an Agent Task intended for task-agent execution. Its description must explicitly say `Agent Task created: YES` (or `NO` with a reason), identify whether it came from a user request or follow-up, and state that it is proposed—not assigned—until the user accepts and chooses the executor. Do not claim an Agent Task is assigned before that happens.
