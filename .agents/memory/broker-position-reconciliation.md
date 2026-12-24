@@ -9,6 +9,8 @@ A broker POS row is account-level net quantity, not inherently strategy-level at
 
 If POS confirms flat exposure but no platform EXIT webhook was recorded, report the broker-flat state and the missing platform exit signal. Do not claim the user personally closed the position unless broker records establish that actor or source.
 
+The user confirms that Legacy v2 did not block new entries because of an unresolved local trade state. They also recall that Square Off could close the trade in AlgoApp after it had already been closed manually in Kotak. Treat this as historical Legacy v2 behavior, distinct from Current v3's explicit unresolved-entry gate.
+
 **Why:** The user asked for POS-based validation of ongoing and closed trades and raised the need to support multiple UCCs without leaving unresolved strategy state untreated.
 
-**How to apply:** On unresolved entries/exits, failed EXIT signals, Square Off, and scheduled live-trade checks, fetch current reports using the plan's own broker profile. Preserve the unresolved block and alert the owner whenever position ownership, report completeness, or working-order status is ambiguous.
+**How to apply:** On unresolved entries/exits, failed EXIT signals, Square Off, and scheduled live-trade checks, fetch current reports using the plan's own broker profile. Preserve the Current v3 unresolved-entry block and alert the owner whenever position ownership, report completeness, or working-order status is ambiguous; do not attribute this behavior to Legacy v2.
