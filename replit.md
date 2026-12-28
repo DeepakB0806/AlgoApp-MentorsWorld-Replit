@@ -1609,3 +1609,34 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 **Evidence:** Accepted Task #442 requirements; current `replit.md` and `docs/architecture/algorithm-trading.md`; reviewed source/schema diff; 47 focused reconciliation tests; UI layout suite and frontend typecheck; all configured regression gates; `pnpm run typecheck:libs`; successful API build/restart; and `git diff --check`.
 **Deviations:** None. Existing schema-backed storage was reused; no Production data, broker order, protected Current v3 invariant, or publication was changed.
 **Unresolved blockers:** None for the task scope. Authenticated visual browser verification remains unavailable without a disposable session state; API-wide typecheck retains the documented legacy diagnostics.
+
+### [MILESTONE] Show the unresolved timeout deadline in both recovery views — verified 2026-12-28
+
+**Task:** #445 — Show unresolved timeout deadline
+
+**What changed:** Broker Linking strategy details and Dashboard Live Trades now show each unresolved episode's start, active timeout duration, exact IST deadline, and remaining time. When the deadline passes before the server persists its timeout transition, the UI keeps the trade visibly unresolved and states that the entry hold remains active.
+
+**Key files:**
+- `artifacts/api-server/src/trade-reconciliation.ts` — shares the episode-start fallback and deadline calculation while keeping display reads read-only; only the reconciliation runtime persists a first-observation timestamp.
+- `artifacts/api-server/src/routes/broker-routes.ts` — adds profile-scoped server-computed timeout metadata to the existing Live Trades response; a metadata failure does not fabricate a deadline or hide Live Trades.
+- `artifacts/mentors-world/src/components/unresolved-timeout-display.tsx` — formats server deadline data in IST and updates the countdown locally without broker requests or per-second polling.
+- `artifacts/mentors-world/src/components/broker-linking.tsx`, `src/components/trade-recovery-panel.tsx`, and `src/pages/dashboard.tsx` — pass the same timeout metadata into both requested recovery surfaces.
+- `artifacts/api-server/tests/dashboard-live-trades.test.ts` and `artifacts/api-server/tests/trade-reconciliation-service.test.ts` — cover server deadline data, profile isolation, setting failures, timestamp fallback, and no timer mutation from a display read.
+- `artifacts/mentors-world/tests/unresolved-timeout-display.test.ts` and `artifacts/mentors-world/tests/layout-regressions.test.mjs` — cover countdown/pending behavior and both UI integrations.
+- `artifacts/api-server/package.json` and `artifacts/mentors-world/package.json` — include the new focused tests in the existing test commands.
+
+**How it works:** The API reads the saved timeout setting on the existing profile-authorized Live Trades request and uses the same persisted episode marker, event-history, creation-time, and execution-time fallback as reconciliation. A dashboard read never starts an episode timer; when no reliable start or setting is available, the UI says the deadline is unavailable and keeps the hold message. The browser countdown uses the server timestamp and monotonic local elapsed time. It never changes trade status; only the server's persisted timeout transition can change the visible state.
+
+**Diagnostic — if this breaks, check:**
+1. Run `pnpm --filter @workspace/api-server run test:dashboard` (12 passing) and `pnpm --filter @workspace/api-server run test:reconciliation` (49 passing).
+2. Run `pnpm --filter @workspace/mentors-world run test:ui-layout` and `pnpm --filter @workspace/mentors-world run typecheck`; all UI checks and typecheck passed. The optional authenticated browser checks were skipped because no disposable signed-in session state was available.
+3. Run `PORT=18772 BASE_PATH=/ pnpm --filter @workspace/mentors-world run build`; the production frontend build passed. The API workflow also rebuilt and restarted successfully.
+4. API-wide typecheck still reports 98 legacy diagnostics in existing code; none point to the changed timeout helper, live-trades handler, or added API tests.
+5. The Development API restart ran its existing read-only startup checks for the configured profile labeled “Kotak Neo - Production”; no order was sent and no Production data was changed. No publish occurred.
+
+**Architecture Audit:** PASS
+**Plan conformance:** MATCH
+**Architecture conformance:** MATCH
+**Evidence:** Accepted Task #445; reread `replit.md` and `docs/architecture/algorithm-trading.md` sections 5-7; reviewed the complete task diff; 12 Dashboard tests, 49 reconciliation tests, UI layout/countdown tests, frontend typecheck/build, successful Development API rebuild/restart, and `git diff --check`.
+**Deviations:** None. The existing schema-backed timeout setting and episode records were reused; no schema, lifecycle, order, adapter, or Production behavior changed.
+**Unresolved blockers:** None for the task scope. Signed-in visual verification was unavailable without a disposable session; API-wide typecheck retains the documented legacy diagnostics.

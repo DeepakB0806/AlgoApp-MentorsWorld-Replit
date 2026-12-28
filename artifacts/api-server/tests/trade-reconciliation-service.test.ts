@@ -175,6 +175,25 @@ test("effective unresolved deadline shares the episode-start fallback and active
   assert.equal(timestampWrites, 0, "displaying the deadline does not start or persist a timer");
 });
 
+test("deadline display stays unavailable rather than starting a legacy episode timer", async () => {
+  const trade = makeTrade({
+    unresolvedSince: null,
+    createdAt: null,
+    executedAt: null,
+  });
+  let timestampWrites = 0;
+  const storage = {
+    getUnresolvedEpisodeStart: async () => undefined,
+    updateUnresolvedStrategyTrade: async () => {
+      timestampWrites++;
+      return trade;
+    },
+  } as any;
+
+  assert.equal(await getUnresolvedTimeoutWindow(storage, trade, 24), undefined);
+  assert.equal(timestampWrites, 0);
+});
+
 test("auto-timeout starts at the saved episode time, preserves facts, and stops future checks", async () => {
   const episodeStart = new Date("2026-01-01T00:00:00.000Z");
   const trade = makeTrade({

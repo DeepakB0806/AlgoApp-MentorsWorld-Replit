@@ -1577,19 +1577,33 @@ export function registerBrokerRoutes(
       }> = {};
       if (unresolvedTrades.length > 0) {
         const serverNow = new Date();
-        const timeoutRow = await storage.getSetting(BROKER_TRADE_UNRESOLVED_AUTO_RESOLVE_TIMEOUT_SETTING);
-        const timeoutHours = resolveBrokerTradeUnresolvedAutoResolveTimeoutHours(timeoutRow?.value);
-        const timeoutWindows = await Promise.all(unresolvedTrades.map(async (trade) => {
-          const window = await getUnresolvedTimeoutWindow(storage, trade, timeoutHours);
-          return window ? [trade.id, {
-            episodeStartedAt: window.episodeStartedAt.toISOString(),
-            timeoutHours: window.timeoutHours,
-            deadlineAt: window.deadlineAt.toISOString(),
-            serverNow: serverNow.toISOString(),
-          }] as const : null;
-        }));
-        for (const item of timeoutWindows) {
-          if (item) unresolvedTimeoutsByTradeId[item[0]] = item[1];
+        let timeoutHours: number | undefined;
+        try {
+          const timeoutRow = await storage.getSetting(BROKER_TRADE_UNRESOLVED_AUTO_RESOLVE_TIMEOUT_SETTING);
+          timeoutHours = resolveBrokerTradeUnresolvedAutoResolveTimeoutHours(timeoutRow?.value);
+        } catch {
+          // Deadline enrichment is optional to loading Live Trades. The UI
+          // explicitly reports an unavailable deadline and leaves status
+          // changes to the reconciliation runtime.
+        }
+        const configuredTimeoutHours = timeoutHours;
+        if (configuredTimeoutHours !== undefined) {
+          const timeoutWindows = await Promise.all(unresolvedTrades.map(async (trade) => {
+            try {
+              const window = await getUnresolvedTimeoutWindow(storage, trade, configuredTimeoutHours);
+              return window ? [trade.id, {
+                episodeStartedAt: window.episodeStartedAt.toISOString(),
+                timeoutHours: window.timeoutHours,
+                deadlineAt: window.deadlineAt.toISOString(),
+                serverNow: serverNow.toISOString(),
+              }] as const : null;
+            } catch {
+              return null;
+            }
+          }));
+          for (const item of timeoutWindows) {
+            if (item) unresolvedTimeoutsByTradeId[item[0]] = item[1];
+          }
         }
       }
       const [attemptRowsByPlan, reconciliationEntries] = await Promise.all([

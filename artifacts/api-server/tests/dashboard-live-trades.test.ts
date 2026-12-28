@@ -61,7 +61,7 @@ const unresolvedTrade = {
   tradingSymbol: "NIFTY26D2225200PE",
 } as any;
 
-function registerLiveTradesHandler() {
+function registerLiveTradesHandler({ failTimeoutSetting = false } = {}) {
   const { app, handlers } = makeRouteApp();
   const storage = {
     getBrokerConfigsByOwnerUserId: async (ownerUserId: string) =>
@@ -75,10 +75,14 @@ function registerLiveTradesHandler() {
       Object.assign(unresolvedTrade, patch),
     getOrderAttemptsByPlan: async () => [],
     getReconciliationEventsByPlan: async () => [],
-    getSetting: async (key: string) =>
-      key === "broker_trade_unresolved_auto_resolve_timeout_hours"
+    getSetting: async (key: string) => {
+      if (failTimeoutSetting && key === "broker_trade_unresolved_auto_resolve_timeout_hours") {
+        throw new Error("temporary setting read failure");
+      }
+      return key === "broker_trade_unresolved_auto_resolve_timeout_hours"
         ? { key, value: "36" }
-        : undefined,
+        : undefined;
+    },
   } as any;
   registerBrokerRoutes(app, storage);
   const handler = handlers.get("get /api/dashboard/live-trades");
@@ -129,4 +133,22 @@ test("customer cannot receive another profile's live-trade timeout data", async 
 
   assert.equal(response.statusCode, 404);
   assert.deepEqual(response.body, { error: "Broker profile not found" });
+});
+
+test("timeout metadata failures do not hide Live Trades or fabricate a default deadline", async () => {
+  const handler = registerLiveTradesHandler({ failTimeoutSetting: true });
+  const response = makeResponse();
+
+  await handler({
+    query: { brokerConfigId: profileA.id },
+    teamUser: { id: "owner-a", role: "customer" },
+  }, response);
+
+  assert.equal(response.statusCode, 200);
+  const payload = response.body as {
+    plans: unknown[];
+    unresolvedTimeoutsByTradeId: Record<string, unknown>;
+  };
+  assert.equal(payload.plans.length, 1);
+  assert.deepEqual(payload.unresolvedTimeoutsByTradeId, {});
 });

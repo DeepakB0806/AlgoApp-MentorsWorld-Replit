@@ -17,6 +17,11 @@ test("timeout presentation uses server time and counts down without changing tra
   assert.equal(state.kind, "remaining");
   if (state.kind !== "remaining") return;
   assert.equal(state.remainingMs, 12 * 60 * 60 * 1000);
+  const updated = getUnresolvedTimeoutDisplayState(timeout, 30 * 60 * 1000);
+  assert.equal(updated.kind, "remaining");
+  if (updated.kind === "remaining") {
+    assert.equal(updated.remainingMs, 11.5 * 60 * 60 * 1000);
+  }
 });
 
 test("past deadline stays unresolved until the server changes persisted status", () => {
