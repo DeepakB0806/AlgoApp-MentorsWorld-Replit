@@ -55,6 +55,39 @@ An automated algorithmic trading platform integrating with Kotak Neo broker API.
 - `auto_resolved_timeout` is an administrative timeout—not broker-flat, rejected, cancelled, or closed. Preserve broker IDs and all fill, quantity, price, and P&L facts. Tell the owner that broker state remains unverified and that a real position may still be open while new entries are allowed. Never place, cancel, or replay an order as part of timeout.
 - The current lifecycle is code-verified for Kotak Current v3 only. Any other active or future broker/version must pass adapter conformance and the same profile-isolation, timeout, and lifecycle tests before activation; do not infer conformance from this broker-neutral policy.
 
+### Broker-neutral trade recovery flow
+
+This diagram applies to the shared strategy lifecycle for supported active broker/API adapters. The adapter must return normalized, fresh evidence for the exact broker profile/UCC. The current runtime is verified for Kotak Current v3; future adapters must pass the shared conformance gate before activation.
+
+```mermaid
+flowchart TD
+  START["Scheduled profile check or an uncertain entry/exit, EXIT without confirmed close, or Square Off"] --> PROFILE["Select exact broker profile/UCC, strategy, trade, and contract"]
+  PROFILE --> REPORTS["Read normalized Order Book, Trade Book, and live Positions; check report freshness"]
+  REPORTS --> COMPLETE{"Required reports available, fresh, and for the selected profile?"}
+  COMPLETE -- "No" --> UNRESOLVED
+  COMPLETE -- "Yes" --> ATTRIBUTION{"Can evidence be attributed to this exact strategy trade and contract?"}
+  ATTRIBUTION -- "No" --> UNRESOLVED
+  ATTRIBUTION -- "Yes" --> EXPOSURE{"Does the exact contract show attributable non-zero exposure?"}
+  EXPOSURE -- "Yes" --> IN_TRADE["Resolved — In Trade; preserve exit lifecycle and prevent duplicate entry"]
+  EXPOSURE -- "No / zero" --> WORKING{"Does a matching working order remain?"}
+  WORKING -- "Yes" --> UNRESOLVED
+  WORKING -- "No" --> CONSISTENT{"Are Trade Book and order evidence consistent with no unmatched quantity?"}
+  CONSISTENT -- "Yes" --> FLAT["Broker-flat / closed from current evidence; do not invent fill or P&L"]
+  CONSISTENT -- "No / unknown" --> UNRESOLVED
+  UNRESOLVED["UNRESOLVED — alert the exact owner; hold only new entries for this strategy/UCC; keep exits and user Square Off available; start or continue the same episode timer"]
+  UNRESOLVED --> DEADLINE{"Has the configured 24/36/48/60/72-hour deadline elapsed?"}
+  DEADLINE -- "No" --> WAIT["Remain unresolved; retain alert and entry hold; wait for the next saved reconciliation interval (60 seconds by default); accept fresh owner evidence"]
+  WAIT --> REPORTS
+  DEADLINE -- "Yes" --> FINAL["Run the normal final fresh report check; evidence-supported open or flat outcomes take precedence"]
+  FINAL --> FINAL_RESULT{"Did that check conclusively resolve the episode?"}
+  FINAL_RESULT -- "Open exposure" --> IN_TRADE
+  FINAL_RESULT -- "Flat / terminal status with no working order" --> FLAT
+  FINAL_RESULT -- "No; reports still unavailable, conflicting, or unattributable" --> TIMEOUT["AUTO-RESOLVED BY TIMEOUT — release only this episode's entry hold; stop checks; preserve history; broker state remains unverified"]
+  TIMEOUT --> LATER["Later entries use ordinary plan/platform gates. A later distinct unresolved episode starts a new timer."]
+```
+
+Known `open`, `partially_closed`, and `close_failed` exposure does not enter the timeout branch. Timeout is not broker-flat or trade-closed evidence and must never send, cancel, or replay an order. See the [printable recovery flow](docs/architecture/broker-neutral-trade-recovery-flow.pdf).
+
 ## Before creating project tasks
 
 - Before creating or proposing any project task, read and apply `.agents/skills/database-first-task-planning/SKILL.md`.

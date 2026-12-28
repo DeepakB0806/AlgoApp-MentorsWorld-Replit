@@ -77,3 +77,17 @@ mtime_ms = 1798447940342
 storage_uri = "gcs://replit-rams-assets-pike/rams/assets/repl:6c51663f-a3ae-44b5-ad50-685912196dd4/43101bc0-5e13-4854-ba0d-56d7492d1c55/48d2507b-7023-4ef2-8758-999c3c09ea3d"
 storage_version_token = "1798448007130888"
 content_type = "application/pdf"
+
+[[outputs]]
+id = "GuSvsSNi2LvF0iWDob6Q9"
+uri = "file://docs/architecture/broker-neutral-trade-recovery-flow.pdf"
+type = "pdf"
+title = "Broker-neutral trade recovery flow"
+description = "Two-page recovery chart showing profile-scoped broker checks, the unresolved timer, the final evidence check, and the broker-unverified timeout outcome."
+logical_id = "3e4a1571-0204-4ce4-938a-5f663725d1d5"
+content_hash = "sha256:85e01a69373887257c4eaa78db8f36918080d5bee766931c5d75b5570d3c8ca6"
+size = 48605
+mtime_ms = 1798463119132
+storage_uri = "gcs://replit-rams-assets-pike/rams/assets/repl:6c51663f-a3ae-44b5-ad50-685912196dd4/3e4a1571-0204-4ce4-938a-5f663725d1d5/60702d17-8f47-43c7-b15e-dda2e0241037"
+storage_version_token = "1798463430503141"
+content_type = "application/pdf"
