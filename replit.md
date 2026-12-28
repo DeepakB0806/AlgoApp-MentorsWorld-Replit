@@ -42,6 +42,7 @@ An automated algorithmic trading platform integrating with Kotak Neo broker API.
 ## Canonical algorithm architecture
 
 - Use [`docs/architecture/algorithm-trading.md`](docs/architecture/algorithm-trading.md) as the source-backed map of the signal-to-order-to-exit flow. Agent Architecture Audits must read the relevant sections before proposing and completing tasks, distinguish user policy from current code and broker protocol, and update the guide when an approved change alters a documented boundary.
+- If a user has already squared off a strategy outside AlgoApp, the authenticated Strategy Close action may finalize that plan's active/unresolved local trade rows only after explicit confirmation. Record the actor and user-attested evidence; do not contact the broker, submit an order, or invent fill/P&L facts. Mark those trade IDs terminal `closed`, not broker-verified, and prevent them from becoming unresolved again.
 
 ## Before creating project tasks
 

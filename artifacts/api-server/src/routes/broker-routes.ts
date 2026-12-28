@@ -49,7 +49,11 @@ import {
 } from "../kotak-ip-history";
 import { readAppManagedKey } from "../key-settings";
 import { getDefaultBrokerApiVersion, isSupportedBrokerApiVersion } from "../broker-api-version-registry";
-import { reconcileBrokerProfile, recordManualTradeReview } from "../trade-reconciliation";
+import {
+  finalizeStrategyPlanAfterManualSquareOff,
+  reconcileBrokerProfile,
+  recordManualTradeReview,
+} from "../trade-reconciliation";
 import {
   getDashboardProfiles,
   resolveDashboardProfile,
@@ -1016,17 +1020,19 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
     }
   });
 
-  app.patch("/api/strategy-plans/:id/deployment", async (req, res) => {
+  app.patch("/api/strategy-plans/:id/deployment", async (req, res): Promise<void> => {
     try {
       const { id } = req.params;
       const { deploymentStatus } = req.body;
       const validStatuses = ["draft", "deployed", "active", "paused", "squared_off", "closed", "archived"];
       if (!validStatuses.includes(deploymentStatus)) {
-        return res.status(400).json({ error: `Invalid deployment status. Must be one of: ${validStatuses.join(", ")}` });
+        res.status(400).json({ error: `Invalid deployment status. Must be one of: ${validStatuses.join(", ")}` });
+        return;
       }
       const plan = await storage.getStrategyPlan(id);
       if (!plan) {
-        return res.status(404).json({ error: "Strategy plan not found" });
+        res.status(404).json({ error: "Strategy plan not found" });
+        return;
       }
       const allowedTransitions: Record<string, string[]> = {
         draft: ["deployed"],
@@ -1040,7 +1046,42 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
       const currentStatus = plan.deploymentStatus || "draft";
       const allowed = allowedTransitions[currentStatus] || [];
       if (!allowed.includes(deploymentStatus)) {
-        return res.status(400).json({ error: `Cannot transition from '${currentStatus}' to '${deploymentStatus}'. Allowed: ${allowed.join(", ")}` });
+        res.status(400).json({ error: `Cannot transition from '${currentStatus}' to '${deploymentStatus}'. Allowed: ${allowed.join(", ")}` });
+        return;
+      }
+      if (deploymentStatus === "closed") {
+        const actor = getUserFromRequest(req);
+        if (!actor) {
+          res.status(401).json({ error: "Authentication required to record a user-confirmed strategy close." });
+          return;
+        }
+        if (!["customer", "team_member", "super_admin"].includes(actor.role)) {
+          res.status(403).json({ error: "This account cannot close strategy trade records." });
+          return;
+        }
+        if (actor.role === "customer") {
+          const profile = plan.brokerConfigId ? await storage.getBrokerConfig(plan.brokerConfigId) : undefined;
+          if (!profile || profile.ownerUserId !== actor.id) {
+            res.status(403).json({ error: "Only the assigned broker-profile owner can confirm an external Square Off." });
+            return;
+          }
+        }
+        if (req.body.confirmExternalSquareOff !== true) {
+          res.status(409).json({
+            code: "EXTERNAL_SQUARE_OFF_CONFIRMATION_REQUIRED",
+            error: "Confirm that all positions for this strategy were already squared off in the broker. AlgoApp will only close its local records and will not contact the broker or place an order.",
+          });
+          return;
+        }
+        const closed = await finalizeStrategyPlanAfterManualSquareOff(storage, id, currentStatus, actor.id);
+        if (!closed) {
+          res.status(409).json({ error: "The strategy state changed during close. Refresh and try again." });
+          return;
+        }
+        tradingCache.invalidateOpenTrades(id);
+        tradingCache.invalidatePlans(closed.plan.configId);
+        res.json(closed.plan);
+        return;
       }
       const updateData: Record<string, unknown> = { deploymentStatus, updatedAt: new Date().toISOString() };
       if (deploymentStatus === "squared_off") {

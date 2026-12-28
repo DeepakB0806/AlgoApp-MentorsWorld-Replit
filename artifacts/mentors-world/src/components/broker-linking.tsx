@@ -781,6 +781,7 @@ export function BrokerLinking() {
 
   const [localState, setLocalState] = useState<Record<string, { brokerConfigId: string }>>({});
   const [confirmAction, setConfirmAction] = useState<{ planId: string; action: string } | null>(null);
+  const [externalSquareOffConfirmed, setExternalSquareOffConfirmed] = useState(false);
   const [deployConfig, setDeployConfig] = useState<Record<string, {
     lotMultiplier: number;
     stoploss: number; profitTarget: number;
@@ -823,18 +824,26 @@ export function BrokerLinking() {
   });
 
   const deploymentMutation = useMutation({
-    mutationFn: async ({ id, deploymentStatus, lotMultiplier, deployStoploss, deployProfitTarget, brokerConfigId }: { id: string; deploymentStatus: string; lotMultiplier?: number; deployStoploss?: number; deployProfitTarget?: number; brokerConfigId?: string }) => {
+    mutationFn: async ({ id, deploymentStatus, lotMultiplier, deployStoploss, deployProfitTarget, brokerConfigId, confirmExternalSquareOff }: { id: string; deploymentStatus: string; lotMultiplier?: number; deployStoploss?: number; deployProfitTarget?: number; brokerConfigId?: string; confirmExternalSquareOff?: boolean }) => {
       const body: Record<string, unknown> = { deploymentStatus };
       if (lotMultiplier !== undefined) body.lotMultiplier = lotMultiplier;
       if (deployStoploss !== undefined) body.deployStoploss = deployStoploss;
       if (deployProfitTarget !== undefined) body.deployProfitTarget = deployProfitTarget;
       if (brokerConfigId !== undefined) body.brokerConfigId = brokerConfigId;
+      if (confirmExternalSquareOff !== undefined) body.confirmExternalSquareOff = confirmExternalSquareOff;
       return apiRequest("PATCH", `/api/strategy-plans/${id}/deployment`, body);
     },
-    onSuccess: () => {
+    onSuccess: (_data, variables) => {
       queryClient.invalidateQueries({ queryKey: ["/api/strategy-plans"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/dashboard/live-trades"] });
       setConfirmAction(null);
-      toast({ title: "Strategy deployment status updated" });
+      setExternalSquareOffConfirmed(false);
+      toast({
+        title: variables.deploymentStatus === "closed" ? "Strategy closed" : "Strategy deployment status updated",
+        description: variables.deploymentStatus === "closed"
+          ? "AlgoApp marked eligible local trade records closed using your confirmation. No broker check or order was made."
+          : undefined,
+      });
     },
     onError: () => {
       toast({ title: "Failed to update deployment status", variant: "destructive" });
@@ -944,11 +953,13 @@ export function BrokerLinking() {
   };
 
   const handleDeploymentAction = (planId: string, action: string) => {
+    setExternalSquareOffConfirmed(false);
     setConfirmAction({ planId, action });
   };
 
   const executeDeploymentAction = () => {
     if (!confirmAction) return;
+    if (confirmAction.action === "closed" && !externalSquareOffConfirmed) return;
     const cfg = deployConfig[confirmAction.planId];
     if (confirmAction.action === "deployed" && cfg) {
       deploymentMutation.mutate({
@@ -960,7 +971,11 @@ export function BrokerLinking() {
         brokerConfigId: cfg.brokerConfigId || undefined,
       });
     } else {
-      deploymentMutation.mutate({ id: confirmAction.planId, deploymentStatus: confirmAction.action });
+      deploymentMutation.mutate({
+        id: confirmAction.planId,
+        deploymentStatus: confirmAction.action,
+        ...(confirmAction.action === "closed" ? { confirmExternalSquareOff: true } : {}),
+      });
     }
   };
 
@@ -1701,7 +1716,7 @@ export function BrokerLinking() {
         </div>
       )}
 
-      <Dialog open={!!confirmAction} onOpenChange={() => setConfirmAction(null)}>
+      <Dialog open={!!confirmAction} onOpenChange={() => { setConfirmAction(null); setExternalSquareOffConfirmed(false); }}>
         <DialogContent aria-describedby="deployment-confirm-desc">
           <DialogHeader>
             <DialogTitle>Confirm Action</DialogTitle>
@@ -1714,9 +1729,23 @@ export function BrokerLinking() {
                 {confirmAction.action === "active" && "Are you sure you want to activate this strategy? It will begin executing trades based on incoming signals."}
                 {confirmAction.action === "paused" && "Are you sure you want to pause this strategy? Open positions will remain, but no new trades will be executed."}
                 {confirmAction.action === "squared_off" && "Are you sure you want to square off? This will close all open positions for this strategy."}
-                {confirmAction.action === "closed" && "Are you sure you want to close this strategy? This will deactivate it completely. You can archive or re-deploy it later."}
+                {confirmAction.action === "closed" && "Closing this strategy marks its open, failed, and unresolved local trade records as closed. This does not verify the broker position or send an order. You can archive or re-deploy the strategy later."}
                 {confirmAction.action === "archived" && "Are you sure you want to archive this strategy? Your P&L history will be preserved. You can re-deploy it later to use updated features."}
               </p>
+              {confirmAction.action === "closed" && (
+                <label className="flex items-start gap-3 rounded-md border border-destructive/40 p-3 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={externalSquareOffConfirmed}
+                    onChange={(event) => setExternalSquareOffConfirmed(event.target.checked)}
+                    className="mt-1"
+                    data-testid="checkbox-confirm-external-square-off"
+                  />
+                  <span>
+                    I already squared off all positions for this strategy in the broker. Mark the remaining AlgoApp trade records closed without contacting the broker.
+                  </span>
+                </label>
+              )}
               <div className="flex gap-2 justify-end">
                 <Button variant="outline" onClick={() => setConfirmAction(null)} data-testid="button-cancel-deployment">
                   Cancel
@@ -1724,7 +1753,7 @@ export function BrokerLinking() {
                 <Button
                   variant={confirmAction.action === "squared_off" || confirmAction.action === "closed" ? "destructive" : "default"}
                   onClick={executeDeploymentAction}
-                  disabled={deploymentMutation.isPending}
+                  disabled={deploymentMutation.isPending || (confirmAction.action === "closed" && !externalSquareOffConfirmed)}
                   data-testid="button-confirm-deployment"
                 >
                   {deploymentMutation.isPending && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}

@@ -222,7 +222,7 @@ export const strategyTrades = pgTable("strategy_trades", {
   legIndex: integer("leg_index").notNull().default(0),
   orderType: text("order_type"),
   productType: text("product_type"),
-  // Valid states include "broker_flat" when current broker reports explicitly confirm zero exposure without fabricating a fill.
+  // "closed" can reflect either broker-confirmed closure or a separately audited user attestation after external Square Off; the latter is not broker proof.
   // Existing lifecycle states: "pending" | "open" | "closed" | "close_failed" | "unresolved" | "rejected_order" | "cancelled"
   // Rollback states: "pending_basket" | "rolling_back" | "rolled_back" | "rollback_failed"
   status: text("status").notNull().default("pending"),

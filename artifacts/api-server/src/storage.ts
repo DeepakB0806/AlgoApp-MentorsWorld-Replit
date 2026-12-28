@@ -165,6 +165,12 @@ export interface IStorage {
   getStrategyPlan(id: string): Promise<StrategyPlan | undefined>;
   createStrategyPlan(plan: InsertStrategyPlan): Promise<StrategyPlan>;
   updateStrategyPlan(id: string, plan: Partial<InsertStrategyPlan>): Promise<StrategyPlan | undefined>;
+  closeStrategyPlanAfterManualSquareOff(
+    planId: string,
+    expectedDeploymentStatus: string,
+    actorUserId: string,
+    observedAt: Date,
+  ): Promise<{ plan: StrategyPlan; closedTrades: StrategyTrade[] } | undefined>;
   deleteStrategyPlan(id: string): Promise<boolean>;
   // #209 Auto-pause guardrail (insufficient funds)
   incrementConsecutiveCapitalSkips(planId: string): Promise<number>;
@@ -1089,6 +1095,139 @@ export class DatabaseStorage implements IStorage {
     return plan || undefined;
   }
 
+  async closeStrategyPlanAfterManualSquareOff(
+    planId: string,
+    expectedDeploymentStatus: string,
+    actorUserId: string,
+    observedAt: Date,
+  ): Promise<{ plan: StrategyPlan; closedTrades: StrategyTrade[] } | undefined> {
+    const now = observedAt.toISOString();
+    const planUpdatedAt = now.replace("T", " ").slice(0, 19);
+    const finalizableTradeStatuses = [
+      "open",
+      "partially_closed",
+      "closing",
+      "close_failed",
+      "unresolved",
+      "pending_basket",
+      "rolling_back",
+      "rollback_failed",
+    ];
+
+    return db.transaction(async (tx) => {
+      const [lockedPlan] = await tx.select().from(strategyPlans)
+        .where(eq(strategyPlans.id, planId))
+        .for("update");
+      if (!lockedPlan || (lockedPlan.deploymentStatus || "draft") !== expectedDeploymentStatus) {
+        return undefined;
+      }
+
+      const [profile] = lockedPlan.brokerConfigId
+        ? await tx.select().from(brokerConfigs).where(eq(brokerConfigs.id, lockedPlan.brokerConfigId)).limit(1)
+        : [];
+      if (lockedPlan.brokerConfigId && !profile) {
+        throw new Error("Cannot audit a manual strategy close because its broker profile is missing.");
+      }
+
+      const closedTrades = await tx.update(strategyTrades)
+        .set({
+          status: "closed",
+          exitedAt: now,
+          updatedAt: now,
+        })
+        .where(and(
+          eq(strategyTrades.planId, planId),
+          inArray(strategyTrades.status, finalizableTradeStatuses),
+        ))
+        .returning();
+
+      if (profile) {
+        const attempts = closedTrades.length > 0
+          ? await tx.select().from(strategyOrderAttempts)
+            .where(inArray(strategyOrderAttempts.tradeId, closedTrades.map((trade) => trade.id)))
+            .orderBy(desc(strategyOrderAttempts.createdAt))
+          : [];
+        const latestAttemptByTradeId = new Map<string, typeof attempts[number]>();
+        for (const attempt of attempts) {
+          if (attempt.tradeId && !latestAttemptByTradeId.has(attempt.tradeId)) {
+            latestAttemptByTradeId.set(attempt.tradeId, attempt);
+          }
+        }
+        for (const trade of closedTrades) {
+          const attempt = latestAttemptByTradeId.get(trade.id);
+          await tx.insert(strategyTradeReconciliationEvents).values({
+            id: randomUUID(),
+            tradeId: trade.id,
+            planId: lockedPlan.id,
+            strategyConfigId: lockedPlan.configId,
+            brokerConfigId: profile.id,
+            brokerName: profile.brokerName,
+            brokerApiVersion: profile.apiVersion,
+            reconciliationContractVersion: "user-confirmed-close-v1",
+            executionBasketId: attempt?.basketId ?? null,
+            ownerUserId: profile.ownerUserId,
+            actorUserId,
+            triggerSource: "manual_review",
+            platformOrderRef: attempt?.platformOrderRef ?? null,
+            brokerOrderId: attempt?.brokerOrderId ?? trade.orderId,
+            resolution: "closed",
+            reasonCode: "user_confirmed_external_square_off",
+            tradingSymbol: trade.tradingSymbol,
+            exchange: trade.exchange,
+            productType: trade.productType,
+            netPositionQuantity: null,
+            matchingWorkingOrderCount: null,
+            orderReportStatus: "not_checked",
+            positionReportStatus: "not_checked",
+            manualEvidenceSource: "strategy_close_confirmation",
+            manualEvidenceObservedAt: observedAt,
+            manualEvidenceSummary: "The authenticated user confirmed the broker position had already been manually squared off before closing this strategy. This is user attestation, not broker verification.",
+            retryAttempt: 0,
+            notificationStatus: "not_required",
+            notificationDedupKey: null,
+            notificationError: null,
+            verifiedAt: observedAt,
+            note: "AlgoApp did not contact the broker or submit an order. Existing order IDs, quantities, prices, and P&L were not rewritten.",
+          });
+        }
+      }
+
+      await tx.insert(processFlowLogs).values({
+        id: randomUUID(),
+        planId: lockedPlan.id,
+        planName: lockedPlan.name,
+        signalType: "MANUAL_CLOSE",
+        alert: "User confirmed prior external Square Off",
+        resolvedAction: "CLOSE",
+        blockType: "strategy",
+        actionTaken: "user_confirmed_closed",
+        message: `Strategy closed by authenticated user confirmation. ${closedTrades.length} local trade record(s) were marked closed. This is not broker-verified; no broker request or order was sent.`,
+        broker: profile?.brokerName ?? "not_connected",
+        ticker: null,
+        exchange: null,
+        price: null,
+        orderId: null,
+        webhookDataId: null,
+        tradeId: closedTrades.length === 1 ? closedTrades[0].id : null,
+        failureStage: null,
+        executionTimeMs: null,
+        timestamp: now,
+      });
+
+      const [updatedPlan] = await tx.update(strategyPlans)
+        .set({
+          deploymentStatus: "closed",
+          tradedStatus: "not_traded",
+          awaitingCleanEntry: true,
+          updatedAt: planUpdatedAt,
+        })
+        .where(eq(strategyPlans.id, planId))
+        .returning();
+      if (!updatedPlan) throw new Error("Strategy disappeared while finalizing the manual close.");
+      return { plan: updatedPlan, closedTrades };
+    });
+  }
+
   async deleteStrategyPlan(id: string): Promise<boolean> {
     const result = await db.delete(strategyPlans).where(eq(strategyPlans.id, id));
     return (result.rowCount ?? 0) > 0;
@@ -1344,40 +1483,69 @@ export class DatabaseStorage implements IStorage {
   }
 
   async createOrGetUnresolvedStrategyTrade(trade: InsertStrategyTrade): Promise<StrategyTrade> {
-    if (!trade.orderId && trade.webhookDataId) {
-      const [pendingWithoutOrderId] = await db.select().from(strategyTrades)
-        .where(and(
-          eq(strategyTrades.planId, trade.planId),
-          eq(strategyTrades.webhookDataId, trade.webhookDataId),
-          eq(strategyTrades.legIndex, trade.legIndex ?? 0),
-          isNull(strategyTrades.orderId),
-          eq(strategyTrades.status, "pending_basket"),
-        ))
-        .limit(1);
-      if (pendingWithoutOrderId) {
-        const [updated] = await db.update(strategyTrades)
-          .set({
-            status: "unresolved",
-            requestedQuantity: trade.requestedQuantity,
-            quantity: trade.quantity,
-            price: trade.price,
-            rejectedReason: trade.rejectedReason,
-            updatedAt: trade.updatedAt,
-          })
-          .where(and(eq(strategyTrades.id, pendingWithoutOrderId.id), eq(strategyTrades.status, "pending_basket")))
-          .returning();
-        if (updated) return updated;
-      }
-    }
-    const [inserted] = await db.insert(strategyTrades)
-      .values({ ...trade, id: randomUUID(), status: "unresolved" })
-      .onConflictDoNothing()
-      .returning();
-    if (inserted) return inserted;
+    return db.transaction(async (tx) => {
+      const [plan] = await tx.select({ deploymentStatus: strategyPlans.deploymentStatus })
+        .from(strategyPlans)
+        .where(eq(strategyPlans.id, trade.planId))
+        .for("update");
+      if (!plan) throw new Error("Cannot persist an unresolved trade for a missing strategy plan");
 
-    const lookup = trade.orderId
-      ? and(eq(strategyTrades.planId, trade.planId), eq(strategyTrades.orderId, trade.orderId))
-      : trade.webhookDataId
+      if (trade.webhookDataId) {
+        const [closedForSignal] = await tx.select().from(strategyTrades)
+          .where(and(
+            eq(strategyTrades.planId, trade.planId),
+            eq(strategyTrades.webhookDataId, trade.webhookDataId),
+            eq(strategyTrades.legIndex, trade.legIndex ?? 0),
+            eq(strategyTrades.status, "closed"),
+          ))
+          .limit(1);
+        if (closedForSignal) return closedForSignal;
+      }
+
+      const orderLookup = trade.orderId
+        ? and(eq(strategyTrades.planId, trade.planId), eq(strategyTrades.orderId, trade.orderId))
+        : undefined;
+      if (orderLookup) {
+        const [closedByOrderId] = await tx.select().from(strategyTrades).where(orderLookup).limit(1);
+        if (closedByOrderId?.status === "closed") return closedByOrderId;
+      }
+      if (plan.deploymentStatus === "closed") {
+        throw new Error("A closed strategy cannot create a new unresolved trade record.");
+      }
+
+      if (!trade.orderId && trade.webhookDataId) {
+        const [pendingWithoutOrderId] = await tx.select().from(strategyTrades)
+          .where(and(
+            eq(strategyTrades.planId, trade.planId),
+            eq(strategyTrades.webhookDataId, trade.webhookDataId),
+            eq(strategyTrades.legIndex, trade.legIndex ?? 0),
+            isNull(strategyTrades.orderId),
+            eq(strategyTrades.status, "pending_basket"),
+          ))
+          .limit(1);
+        if (pendingWithoutOrderId) {
+          const [updated] = await tx.update(strategyTrades)
+            .set({
+              status: "unresolved",
+              requestedQuantity: trade.requestedQuantity,
+              quantity: trade.quantity,
+              price: trade.price,
+              rejectedReason: trade.rejectedReason,
+              updatedAt: trade.updatedAt,
+            })
+            .where(and(eq(strategyTrades.id, pendingWithoutOrderId.id), eq(strategyTrades.status, "pending_basket")))
+            .returning();
+          if (updated) return updated;
+        }
+      }
+
+      const [inserted] = await tx.insert(strategyTrades)
+        .values({ ...trade, id: randomUUID(), status: "unresolved" })
+        .onConflictDoNothing()
+        .returning();
+      if (inserted) return inserted;
+
+      const lookup = orderLookup ?? (trade.webhookDataId
         ? and(
             eq(strategyTrades.planId, trade.planId),
             eq(strategyTrades.webhookDataId, trade.webhookDataId),
@@ -1385,28 +1553,29 @@ export class DatabaseStorage implements IStorage {
             isNull(strategyTrades.orderId),
             eq(strategyTrades.status, "unresolved"),
           )
-        : undefined;
-    if (!lookup) throw new Error("Cannot make an unresolved order idempotent without an order or signal ID");
+        : undefined);
+      if (!lookup) throw new Error("Cannot make an unresolved order idempotent without an order or signal ID");
 
-    const [existing] = await db.select().from(strategyTrades).where(lookup).limit(1);
-    if (!existing) throw new Error("Unresolved order insert conflicted but its existing row could not be found");
-    if (!["unresolved", "pending_basket"].includes(existing.status)) return existing;
+      const [existing] = await tx.select().from(strategyTrades).where(lookup).limit(1);
+      if (!existing) throw new Error("Unresolved order insert conflicted but its existing row could not be found");
+      if (!["unresolved", "pending_basket"].includes(existing.status)) return existing;
 
-    const [updated] = await db.update(strategyTrades)
-      .set({
-        status: "unresolved",
-        requestedQuantity: trade.requestedQuantity,
-        quantity: trade.quantity,
-        price: trade.price,
-        rejectedReason: trade.rejectedReason,
-        updatedAt: trade.updatedAt,
-      })
-      .where(and(
-        eq(strategyTrades.id, existing.id),
-        inArray(strategyTrades.status, ["unresolved", "pending_basket"]),
-      ))
-      .returning();
-    return updated || existing;
+      const [updated] = await tx.update(strategyTrades)
+        .set({
+          status: "unresolved",
+          requestedQuantity: trade.requestedQuantity,
+          quantity: trade.quantity,
+          price: trade.price,
+          rejectedReason: trade.rejectedReason,
+          updatedAt: trade.updatedAt,
+        })
+        .where(and(
+          eq(strategyTrades.id, existing.id),
+          inArray(strategyTrades.status, ["unresolved", "pending_basket"]),
+        ))
+        .returning();
+      return updated || existing;
+    });
   }
 
   async updateUnresolvedStrategyTrade(id: string, patch: Partial<InsertStrategyTrade>): Promise<StrategyTrade | undefined> {
@@ -1442,7 +1611,10 @@ export class DatabaseStorage implements IStorage {
   }
 
   async updateStrategyTrade(id: string, trade: Partial<InsertStrategyTrade>): Promise<StrategyTrade | undefined> {
-    const [result] = await db.update(strategyTrades).set(trade).where(eq(strategyTrades.id, id)).returning();
+    const where = trade.status && trade.status !== "closed"
+      ? and(eq(strategyTrades.id, id), ne(strategyTrades.status, "closed"))
+      : eq(strategyTrades.id, id);
+    const [result] = await db.update(strategyTrades).set(trade).where(where).returning();
     return result;
   }
 

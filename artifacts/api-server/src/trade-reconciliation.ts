@@ -45,6 +45,44 @@ let monitorStarted = false;
 
 type ReconcileTrigger = "scheduled" | "uncertain_order" | "signal_exit" | "square_off" | "manual_recheck" | "manual_review";
 
+export function isTradeEligibleForReconciliation(status: string): boolean {
+  return ACTIVE_OR_UNRESOLVED_STATUSES.includes(status);
+}
+
+export async function finalizeStrategyPlanAfterManualSquareOff(
+  storage: IStorage,
+  planId: string,
+  expectedDeploymentStatus: string,
+  actorUserId: string,
+): Promise<{ plan: StrategyPlan; closedTrades: StrategyTrade[] } | undefined> {
+  const plan = await storage.getStrategyPlan(planId);
+  if (!plan) return undefined;
+
+  let lockClient: PoolClient | undefined;
+  let profileLockAcquired = false;
+  const lockKey = plan.brokerConfigId ? `trade-reconciliation:${plan.brokerConfigId}` : undefined;
+  try {
+    if (lockKey) {
+      lockClient = await pool.connect();
+      await lockClient.query("SELECT pg_advisory_lock(hashtextextended($1, 0))", [lockKey]);
+      profileLockAcquired = true;
+    }
+    return await storage.closeStrategyPlanAfterManualSquareOff(
+      planId,
+      expectedDeploymentStatus,
+      actorUserId,
+      new Date(),
+    );
+  } finally {
+    if (lockClient) {
+      if (profileLockAcquired && lockKey) {
+        await lockClient.query("SELECT pg_advisory_unlock(hashtextextended($1, 0))", [lockKey]).catch(() => undefined);
+      }
+      lockClient.release();
+    }
+  }
+}
+
 function upper(value: unknown): string {
   return String(value ?? "").trim().toUpperCase();
 }
@@ -561,7 +599,7 @@ export async function reconcileBrokerProfile(
       trades: await storage.getStrategyTradesByPlan(plan.id),
     })));
     const candidates = planTrades.flatMap(({ plan, trades }) =>
-      trades.filter((trade) => ACTIVE_OR_UNRESOLVED_STATUSES.includes(trade.status)).map((trade) => ({ plan, trade })));
+      trades.filter((trade) => isTradeEligibleForReconciliation(trade.status)).map((trade) => ({ plan, trade })));
     if (candidates.length === 0) return { checked: 0, resolved: 0, unresolved: 0, safeOpenTradeIds: [], retryEligibleTradeIds: [] };
     const attempts = await storage.getOrderAttemptsByProfile(profile.id, 1000);
     const adapter = resolveBrokerReconciliationAdapter(profile);

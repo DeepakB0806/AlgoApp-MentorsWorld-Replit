@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   createEvent,
   getUnresolvedTradesForStrategyProfile,
+  isTradeEligibleForReconciliation,
   notifyOwnerIfNeeded,
   recordManualTradeReviewUnlocked,
   reconcileBrokerProfile,
@@ -18,6 +19,14 @@ import {
 const profile = { id: "profile-1", brokerName: "kotak_neo", apiVersion: "v3_current" } as any;
 profile.ownerUserId = "owner-1";
 const plan = { id: "plan-1", name: "NIFTY test", brokerConfigId: profile.id, configId: "config-1" } as any;
+
+test("user-confirmed closed trades are terminal and excluded from broker reconciliation", () => {
+  assert.equal(isTradeEligibleForReconciliation("unresolved"), true);
+  assert.equal(isTradeEligibleForReconciliation("open"), true);
+  assert.equal(isTradeEligibleForReconciliation("closed"), false);
+  assert.equal(isTradeEligibleForReconciliation("rolled_back"), false);
+  assert.equal(isTradeEligibleForReconciliation("rejected_order"), false);
+});
 
 function makeTrade(overrides: Record<string, unknown> = {}) {
   return {
