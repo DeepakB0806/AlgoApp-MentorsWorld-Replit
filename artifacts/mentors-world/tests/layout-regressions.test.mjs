@@ -131,6 +131,8 @@ test("Dashboard trade recovery exposes Basket and Order Refs, scoped reports, an
   assert.match(panel, /Open this profile in Dashboard POS/);
   assert.match(panel, /Open this strategy in Process Flow/);
   assert.match(panel, /notificationStatus/);
+  assert.match(panel, /One-hour timeout reminder email/);
+  assert.match(panel, /event\.triggerSource !== "timeout_warning"/);
   assert.match(panel, /Auto-resolved by timeout — broker state unverified/);
   assert.match(panel, /automated reconciliation stopped for this episode/i);
   assert.match(panel, /UnresolvedTimeoutDisplay/);
@@ -168,6 +170,8 @@ test("strategy trade recovery remains available without a broker Order ID or req
   assert.match(section, /latestAttempt\?\.platformOrderRef/);
   assert.match(section, /Last broker check/);
   assert.match(section, /latestEvent\?\.notificationStatus/);
+  assert.match(section, /One-hour timeout reminder/);
+  assert.match(section, /event\.triggerSource !== "timeout_warning"/);
   assert.match(source, /UnresolvedTimeoutDisplay/);
   assert.match(source, /unresolvedTimeoutsByTradeId\?\.\[t\.id\]/);
   assert.match(source, /\/api\/dashboard\/trade-reconciliation\/recheck/);

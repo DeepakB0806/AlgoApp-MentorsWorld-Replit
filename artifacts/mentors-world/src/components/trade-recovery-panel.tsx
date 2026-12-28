@@ -36,6 +36,7 @@ export interface DashboardOrderAttempt {
 export interface DashboardReconciliationEvent {
   id: string;
   tradeId: string | null;
+  triggerSource?: string;
   resolution: string;
   reasonCode: string;
   manualEvidenceSource: string | null;
@@ -102,7 +103,10 @@ export function TradeRecoveryPanel({
   const isExitReview = reviewTrade
     ? ["SE", "SO"].includes(attemptsFor(reviewTrade)[0]?.purpose ?? "") || Boolean(reviewTrade.exitAction)
     : false;
-  const latestEventFor = (trade: StrategyTrade) => reconciliationEvents.find((event) => event.tradeId === trade.id);
+  const latestEventFor = (trade: StrategyTrade) => reconciliationEvents.find((event) =>
+    event.tradeId === trade.id && event.triggerSource !== "timeout_warning");
+  const latestTimeoutWarningFor = (trade: StrategyTrade) => reconciliationEvents.find((event) =>
+    event.tradeId === trade.id && event.triggerSource === "timeout_warning");
   const exitAttemptsFor = (trade: StrategyTrade) => attemptsFor(trade)
     .filter((attempt) => ["SE", "SO"].includes(attempt.purpose));
 
@@ -198,6 +202,7 @@ export function TradeRecoveryPanel({
 
       {unresolvedTrades.map((trade) => {
         const event = latestEventFor(trade);
+        const timeoutWarning = latestTimeoutWarningFor(trade);
         return (
           <Alert key={trade.id} variant="destructive" data-testid={`alert-unresolved-${trade.id}`}>
             <AlertDescription className="flex flex-col gap-2">
@@ -239,6 +244,15 @@ export function TradeRecoveryPanel({
                 Owner alert email: {event?.notificationStatus || "status unavailable"}
                 {event?.notificationError ? `: ${event.notificationError}` : ""}
               </span>
+              {timeoutWarning && (
+                <span
+                  data-testid={`status-timeout-warning-email-${trade.id}`}
+                  className={`text-xs font-medium ${timeoutWarning.notificationStatus === "failed" ? "text-destructive" : ""}`}
+                >
+                  One-hour timeout reminder email: {timeoutWarning.notificationStatus}
+                  {timeoutWarning.notificationError ? `: ${timeoutWarning.notificationError}` : ""}
+                </span>
+              )}
               {event?.notificationStatus === "failed" && !event.notificationError && (
                 <span className="text-xs text-destructive">
                   Check the alert in this Dashboard.
@@ -259,6 +273,7 @@ export function TradeRecoveryPanel({
 
       {timedOutTrades.map((trade) => {
         const event = latestEventFor(trade);
+        const timeoutWarning = latestTimeoutWarningFor(trade);
         const attempt = attemptsFor(trade)[0];
         return (
           <Alert key={trade.id} data-testid={`alert-auto-resolved-timeout-${trade.id}`} className="border-orange-500/50 bg-orange-500/5">
@@ -281,6 +296,15 @@ export function TradeRecoveryPanel({
                 Owner alert email: {event?.notificationStatus || "status unavailable"}
                 {event?.notificationError ? `: ${event.notificationError}` : ""}
               </span>
+              {timeoutWarning && (
+                <span
+                  data-testid={`status-timeout-warning-email-${trade.id}`}
+                  className={`text-xs font-medium ${timeoutWarning.notificationStatus === "failed" ? "text-destructive" : ""}`}
+                >
+                  One-hour timeout reminder email: {timeoutWarning.notificationStatus}
+                  {timeoutWarning.notificationError ? `: ${timeoutWarning.notificationError}` : ""}
+                </span>
+              )}
               {event?.notificationStatus === "failed" && !event.notificationError && (
                 <span className="text-xs text-destructive">
                   Check the alert in this Dashboard.

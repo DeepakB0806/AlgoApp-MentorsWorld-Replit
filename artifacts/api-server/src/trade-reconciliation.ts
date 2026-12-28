@@ -121,6 +121,15 @@ function messageForAlert(
   profile: BrokerConfig,
   reason: string,
 ): string {
+  if (event.triggerSource === "timeout_warning") {
+    return [
+      `AlgoApp still cannot confirm the final status of the trade for ${trade.tradingSymbol} under ${plan.name} on your ${profile.name || profile.brokerName} profile.`,
+      reason,
+      "If the trade remains unresolved at that deadline, AlgoApp will release this episode's new-entry hold and stop its checks. Broker state will remain unverified, so this does not mean the broker is flat and exposure may still be open.",
+      "Until then, do not resubmit the old entry. Check Dashboard Live Trades, Dashboard POS for this profile, and the broker Order Book and Trade Book; use Recheck or record a manual review if you have fresh evidence.",
+      "This reminder does not send, cancel, or replay an order.",
+    ].join(" ");
+  }
   if (event.resolution === "auto_resolved_timeout") {
     return [
       `AlgoApp auto-resolved the unresolved timeout for ${trade.tradingSymbol} under ${plan.name} on your ${profile.name || profile.brokerName} profile.`,
@@ -149,10 +158,7 @@ export async function notifyOwnerIfNeeded(
   plan: StrategyPlan,
   profile: BrokerConfig,
   reason: string,
-  dependencies: {
-    getOwner: (ownerUserId: string) => Promise<{ email: string | null; firstName: string | null; lastName: string | null } | undefined>;
-    send: typeof sendEmail;
-  } = {
+  dependencies: OwnerNotificationDependencies = {
     getOwner: async (ownerUserId) => {
       const [owner] = await db.select({ email: users.email, firstName: users.firstName, lastName: users.lastName })
         .from(users)
@@ -183,9 +189,11 @@ export async function notifyOwnerIfNeeded(
     sent = await dependencies.send({
       to: owner.email,
       toName: [owner.firstName, owner.lastName].filter(Boolean).join(" ") || owner.email,
-      subject: event.resolution === "auto_resolved_timeout"
-        ? `Trade timeout — broker state unverified: ${plan.name}`
-        : `Trade status needs review: ${plan.name}`,
+      subject: event.triggerSource === "timeout_warning"
+        ? `Unresolved trade timeout approaching: ${plan.name}`
+        : event.resolution === "auto_resolved_timeout"
+          ? `Trade timeout — broker state unverified: ${plan.name}`
+          : `Trade status needs review: ${plan.name}`,
       textContent: body,
       htmlContent: `<p>${body.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")}</p>`,
     });
@@ -197,6 +205,11 @@ export async function notifyOwnerIfNeeded(
     notificationError: sent ? null : "Email delivery failed; check configured mail service",
   });
 }
+
+export type OwnerNotificationDependencies = {
+  getOwner: (ownerUserId: string) => Promise<{ email: string | null; firstName: string | null; lastName: string | null } | undefined>;
+  send: typeof sendEmail;
+};
 
 function addPfl(
   plan: StrategyPlan,
@@ -293,6 +306,106 @@ export async function getUnresolvedTimeoutWindow(
   return getUnresolvedTimeoutWindowFromStart(episodeStartedAt, timeoutHours);
 }
 
+function formatIstDeadline(deadlineAt: Date): string {
+  const formatted = new Intl.DateTimeFormat("en-IN", {
+    timeZone: "Asia/Kolkata",
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: true,
+  }).format(deadlineAt);
+  return `${formatted} IST`;
+}
+
+async function maybeNotifyOwnerBeforeUnresolvedTimeout(
+  storage: IStorage,
+  profile: BrokerConfig,
+  plan: StrategyPlan,
+  trade: StrategyTrade,
+  attempts: StrategyOrderAttempt[],
+  episodeStartedAt: Date,
+  deadlineAt: Date,
+  timeoutHours: number,
+  now: Date,
+  dependencies?: OwnerNotificationDependencies,
+): Promise<void> {
+  const remainingMs = deadlineAt.getTime() - now.getTime();
+  const warningWindowMs = 60 * 60 * 1000;
+  if (!profile.ownerUserId || remainingMs <= 0 || remainingMs > warningWindowMs) return;
+
+  const dedupKey = `trade-timeout-warning:${profile.id}:${trade.id}:${episodeStartedAt.toISOString()}`;
+  let event = await storage.getReconciliationEventByDedupKey(dedupKey);
+  if (!event) {
+    const attempt = pickAttempt(trade, attempts);
+    event = await storage.createTradeReconciliationEvent({
+      tradeId: trade.id,
+      planId: plan.id,
+      strategyConfigId: plan.configId,
+      brokerConfigId: profile.id,
+      brokerName: profile.brokerName,
+      brokerApiVersion: profile.apiVersion || "unsupported",
+      reconciliationContractVersion: "timeout-warning-no-broker-verification",
+      executionBasketId: attempt?.basketId ?? null,
+      ownerUserId: profile.ownerUserId,
+      actorUserId: null,
+      triggerSource: "timeout_warning",
+      platformOrderRef: attempt?.platformOrderRef ?? null,
+      brokerOrderId: attempt?.brokerOrderId || trade.orderId || null,
+      resolution: "unresolved",
+      reasonCode: "unresolved_timeout_approaching",
+      tradingSymbol: trade.tradingSymbol,
+      exchange: trade.exchange,
+      productType: trade.productType,
+      netPositionQuantity: null,
+      matchingWorkingOrderCount: null,
+      orderReportStatus: "not_checked_for_timeout_warning",
+      positionReportStatus: "not_checked_for_timeout_warning",
+      manualEvidenceSource: null,
+      manualEvidenceObservedAt: null,
+      manualEvidenceSummary: null,
+      retryAttempt: 0,
+      notificationStatus: "pending",
+      notificationDedupKey: dedupKey,
+      notificationError: null,
+      verifiedAt: now,
+      note: `One-time owner reminder for the ${timeoutHours}-hour unresolved timeout. Episode began ${episodeStartedAt.toISOString()} and is scheduled to expire at ${deadlineAt.toISOString()}. This reminder did not fetch broker reports or change trade state.`,
+    });
+  }
+
+  // A pending event can be resumed if the process stopped after recording it.
+  // "sending", "sent", and "failed" are terminal for this one-time warning.
+  if (event.notificationStatus !== "pending") return;
+  try {
+    await notifyOwnerIfNeeded(
+      storage,
+      event,
+      trade,
+      plan,
+      profile,
+      `The configured ${timeoutHours}-hour auto-resolve deadline for this episode is ${formatIstDeadline(deadlineAt)}.`,
+      dependencies,
+    );
+  } catch (error) {
+    console.error(`[TRADE-RECONCILIATION] Could not send one-time timeout warning for trade ${trade.id}:`, error);
+    await storage.updateTradeReconciliationEvent(event.id, {
+      notificationStatus: "failed",
+      notificationError: "Timeout reminder processing failed; check application logs",
+    }).catch(() => undefined);
+  }
+  const deliveredEvent = await storage.getReconciliationEventByDedupKey(dedupKey).catch(() => undefined);
+  if (!deliveredEvent || !["sent", "failed"].includes(deliveredEvent.notificationStatus)) return;
+  const delivered = deliveredEvent.notificationStatus === "sent";
+  addPfl(
+    plan,
+    profile,
+    trade,
+    delivered ? "warning" : "error",
+    `[RECONCILIATION] One-time owner timeout reminder email ${delivered ? "sent" : "failed"}; the configured deadline is ${formatIstDeadline(deadlineAt)}. This reminder did not change the entry hold or send a broker order.`,
+  );
+}
+
 export async function timeOutUnresolvedEpisodes(
   storage: IStorage,
   profile: BrokerConfig,
@@ -300,6 +413,7 @@ export async function timeOutUnresolvedEpisodes(
   attempts: StrategyOrderAttempt[],
   timeoutHours: number,
   now: Date,
+  notificationDependencies?: OwnerNotificationDependencies,
 ): Promise<number> {
   let timedOut = 0;
   for (const { plan, trades } of planTrades) {
@@ -309,6 +423,18 @@ export async function timeOutUnresolvedEpisodes(
       if (!episodeStartedAt) continue;
       const timeoutWindow = getUnresolvedTimeoutWindowFromStart(episodeStartedAt, timeoutHours);
       const { deadlineAt } = timeoutWindow;
+      await maybeNotifyOwnerBeforeUnresolvedTimeout(
+        storage,
+        profile,
+        plan,
+        trade,
+        attempts,
+        episodeStartedAt,
+        deadlineAt,
+        timeoutHours,
+        now,
+        notificationDependencies,
+      );
       if (now.getTime() < deadlineAt.getTime()) continue;
 
       const attempt = pickAttempt(trade, attempts);
@@ -371,6 +497,7 @@ export async function timeOutUnresolvedEpisodes(
         plan,
         profile,
         "The configured unresolved timeout elapsed without broker confirmation.",
+        notificationDependencies,
       );
     }
   }

@@ -264,6 +264,143 @@ test("auto-timeout starts at the saved episode time, preserves facts, and stops 
   }
 });
 
+test("one-hour timeout reminder is emailed once per unresolved episode without releasing the hold", async () => {
+  const episodeStart = new Date("2026-01-01T00:00:00.000Z");
+  const trade = makeTrade({ unresolvedSince: episodeStart, updatedAt: new Date(episodeStart.getTime() + 22 * 60 * 60 * 1000) });
+  const events: any[] = [];
+  const emails: any[] = [];
+  let timeoutWrites = 0;
+  const storage = {
+    getReconciliationEventByDedupKey: async (key: string) => events.find((event) => event.notificationDedupKey === key),
+    createTradeReconciliationEvent: async (event: Record<string, unknown>) => {
+      const existing = events.find((saved) => saved.notificationDedupKey === event.notificationDedupKey);
+      if (existing) return existing;
+      const saved = { id: `warning-${events.length + 1}`, ...event };
+      events.push(saved);
+      return saved;
+    },
+    updateTradeReconciliationEvent: async (eventId: string, patch: Record<string, unknown>) => {
+      const event = events.find((saved) => saved.id === eventId);
+      if (event) Object.assign(event, patch);
+      return event;
+    },
+    updateUnresolvedStrategyTrade: async (_id: string, patch: Record<string, unknown>) => Object.assign(trade, patch),
+    timeoutUnresolvedStrategyTradeWithEvent: async () => { timeoutWrites++; },
+  } as any;
+  const dependencies = {
+    getOwner: async (ownerUserId: string) => ({ email: `${ownerUserId}@example.test`, firstName: "Profile", lastName: "Owner" }),
+    send: async (message: any) => {
+      emails.push(message);
+      return true;
+    },
+  } as any;
+  const pflWrites: any[] = [];
+  const originalPflWriter = applicationStorage.addProcessFlowLogToDB;
+  applicationStorage.addProcessFlowLogToDB = async (entry: any) => {
+    pflWrites.push(entry);
+    return {} as any;
+  };
+
+  try {
+    const tooEarly = new Date(episodeStart.getTime() + 22 * 60 * 60 * 1000 + 59 * 60 * 1000);
+    await timeOutUnresolvedEpisodes(storage, profile, [{ plan, trades: [trade] }], [], 24, tooEarly, dependencies);
+    assert.equal(events.length, 0);
+    assert.equal(emails.length, 0);
+
+    const closedTrade = makeTrade({ id: "closed-trade", status: "closed", unresolvedSince: episodeStart });
+    await timeOutUnresolvedEpisodes(storage, profile, [{ plan, trades: [closedTrade] }], [], 24, tooEarly, dependencies);
+    assert.equal(events.length, 0);
+    assert.equal(emails.length, 0);
+
+    const insideWarningWindow = new Date(episodeStart.getTime() + 23 * 60 * 60 * 1000);
+    await timeOutUnresolvedEpisodes(storage, profile, [{ plan, trades: [trade] }], [], 24, insideWarningWindow, dependencies);
+    trade.updatedAt = new Date(insideWarningWindow.getTime() + 10 * 60 * 1000); // a retry/update does not reset the episode timer
+    await timeOutUnresolvedEpisodes(storage, profile, [{ plan, trades: [trade] }], [], 24, new Date(insideWarningWindow.getTime() + 10 * 60 * 1000), dependencies);
+
+    assert.equal(events.length, 1);
+    assert.equal(events[0]?.triggerSource, "timeout_warning");
+    assert.equal(events[0]?.resolution, "unresolved");
+    assert.equal(events[0]?.notificationStatus, "sent");
+    assert.match(String(events[0]?.notificationDedupKey), /trade-timeout-warning:profile-1:trade-1:/);
+    assert.equal(events[0]?.orderReportStatus, "not_checked_for_timeout_warning");
+    assert.equal(emails.length, 1);
+    assert.equal(emails[0]?.to, "owner-1@example.test");
+    assert.match(String(emails[0]?.subject), /timeout approaching/i);
+    assert.match(String(emails[0]?.textContent), /deadline.*IST/i);
+    assert.match(String(emails[0]?.textContent), /broker state will remain unverified/i);
+    assert.match(String(emails[0]?.textContent), /does not send, cancel, or replay an order/i);
+    assert.equal(trade.status, "unresolved");
+    assert.equal(timeoutWrites, 0);
+    assert.equal(pflWrites.length, 1);
+    assert.match(String(pflWrites[0]?.message), /One-time owner timeout reminder email sent/i);
+  } finally {
+    applicationStorage.addProcessFlowLogToDB = originalPflWriter;
+  }
+});
+
+test("a failed one-hour reminder is not resent on later cycles and does not block timeout", async () => {
+  const episodeStart = new Date("2026-01-01T00:00:00.000Z");
+  const trade = makeTrade({ unresolvedSince: episodeStart });
+  const events: any[] = [];
+  const sentSubjects: string[] = [];
+  const storage = {
+    getReconciliationEventByDedupKey: async (key: string) => events.find((event) => event.notificationDedupKey === key),
+    createTradeReconciliationEvent: async (event: Record<string, unknown>) => {
+      const saved = { id: `event-${events.length + 1}`, ...event };
+      events.push(saved);
+      return saved;
+    },
+    updateTradeReconciliationEvent: async (eventId: string, patch: Record<string, unknown>) => {
+      const event = events.find((saved) => saved.id === eventId);
+      if (event) Object.assign(event, patch);
+      return event;
+    },
+    updateUnresolvedStrategyTrade: async (_id: string, patch: Record<string, unknown>) => Object.assign(trade, patch),
+    timeoutUnresolvedStrategyTradeWithEvent: async (_id: string, deadlineAt: Date, timedOutAt: Date, input: Record<string, unknown>) => {
+      if (trade.status !== "unresolved" || deadlineAt.getTime() > timedOutAt.getTime()) return undefined;
+      Object.assign(trade, { status: "auto_resolved_timeout", unresolvedSince: null, updatedAt: timedOutAt.toISOString() });
+      const event = { id: `event-${events.length + 1}`, ...input };
+      events.push(event);
+      return { trade, event };
+    },
+    getStrategyTradesByPlan: async () => [trade],
+    updateStrategyPlan: async () => undefined,
+  } as any;
+  const dependencies = {
+    getOwner: async () => ({ email: "owner@example.test", firstName: null, lastName: null }),
+    send: async (message: any) => {
+      sentSubjects.push(message.subject);
+      return false;
+    },
+  } as any;
+  const originalPflWriter = applicationStorage.addProcessFlowLogToDB;
+  applicationStorage.addProcessFlowLogToDB = async () => ({} as any);
+
+  try {
+    const oneHourLeft = new Date(episodeStart.getTime() + 23 * 60 * 60 * 1000);
+    await timeOutUnresolvedEpisodes(storage, profile, [{ plan, trades: [trade] }], [], 24, oneHourLeft, dependencies);
+    await timeOutUnresolvedEpisodes(storage, profile, [{ plan, trades: [trade] }], [], 24, new Date(oneHourLeft.getTime() + 15 * 60 * 1000), dependencies);
+    assert.equal(events.filter((event) => event.triggerSource === "timeout_warning").length, 1);
+    assert.equal(events.find((event) => event.triggerSource === "timeout_warning")?.notificationStatus, "failed");
+    assert.equal(sentSubjects.filter((subject) => /timeout approaching/i.test(subject)).length, 1);
+    assert.equal(trade.status, "unresolved");
+
+    const elapsed = await timeOutUnresolvedEpisodes(
+      storage,
+      profile,
+      [{ plan, trades: [trade] }],
+      [],
+      24,
+      new Date(episodeStart.getTime() + 24 * 60 * 60 * 1000),
+      dependencies,
+    );
+    assert.equal(elapsed, 1);
+    assert.equal(trade.status, "auto_resolved_timeout");
+  } finally {
+    applicationStorage.addProcessFlowLogToDB = originalPflWriter;
+  }
+});
+
 test("known open or close-failed exposure is never auto-timed-out", async () => {
   const overdue = new Date("2026-01-01T00:00:00.000Z");
   const knownExposure = ["open", "partially_closed", "close_failed"].map((status, index) =>

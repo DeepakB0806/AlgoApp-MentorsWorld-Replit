@@ -169,6 +169,7 @@ function DailyPnlLogSheet({
     }>>;
     reconciliationEventsByPlanId?: Record<string, Array<{
       tradeId: string | null;
+      triggerSource?: string;
       reasonCode: string;
       verifiedAt: string;
       notificationStatus: string;
@@ -518,8 +519,11 @@ function DailyPnlLogSheet({
                             const attempts = recoveryContext?.orderAttemptsByPlanId?.[plan.id]
                               ?.filter((attempt) => attempt.tradeId === t.id || (!!t.orderId && attempt.brokerOrderId === t.orderId))
                               .sort((left, right) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime()) ?? [];
-                            const latestEvent = recoveryContext?.reconciliationEventsByPlanId?.[plan.id]
-                              ?.find((event) => event.tradeId === t.id);
+                            const tradeEvents = recoveryContext?.reconciliationEventsByPlanId?.[plan.id] ?? [];
+                            const latestEvent = tradeEvents.find((event) =>
+                              event.tradeId === t.id && event.triggerSource !== "timeout_warning");
+                            const timeoutWarning = tradeEvents.find((event) =>
+                              event.tradeId === t.id && event.triggerSource === "timeout_warning");
                             const latestAttempt = attempts[0];
                             return (
                               <>
@@ -531,6 +535,7 @@ function DailyPnlLogSheet({
                             <div><span className="text-muted-foreground">Last broker check</span><div className="mt-0.5">{latestEvent?.verifiedAt ? new Date(latestEvent.verifiedAt).toLocaleString() : "Not checked"}</div></div>
                             <div><span className="text-muted-foreground">Unresolved since</span><div className="mt-0.5">{t.unresolvedSince ? new Date(t.unresolvedSince).toLocaleString() : "Timer begins when recorded"}</div></div>
                             <div className="min-w-0"><span className="text-muted-foreground">Reason · alert</span><div className="mt-0.5 break-words">{t.rejectedReason || latestEvent?.reasonCode?.replaceAll("_", " ") || "Broker outcome could not be confirmed"} · {latestEvent?.notificationStatus || "alert status unavailable"}{latestEvent?.notificationError ? `: ${latestEvent.notificationError}` : ""}</div></div>
+                            <div className="min-w-0" data-testid={`status-timeout-warning-email-${t.id}`}><span className="text-muted-foreground">One-hour timeout reminder</span><div className="mt-0.5 break-words">{timeoutWarning?.notificationStatus || "Not due"}{timeoutWarning?.notificationError ? `: ${timeoutWarning.notificationError}` : ""}</div></div>
                           </div>
                           <UnresolvedTimeoutDisplay
                             tradeId={t.id}
