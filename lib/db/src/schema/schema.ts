@@ -223,7 +223,7 @@ export const strategyTrades = pgTable("strategy_trades", {
   orderType: text("order_type"),
   productType: text("product_type"),
   // "closed" can reflect either broker-confirmed closure or a separately audited user attestation after external Square Off; the latter is not broker proof.
-  // Existing lifecycle states: "pending" | "open" | "closed" | "close_failed" | "unresolved" | "rejected_order" | "cancelled"
+  // Existing lifecycle states: "pending" | "open" | "closed" | "close_failed" | "unresolved" | "auto_resolved_timeout" | "rejected_order" | "cancelled"
   // Rollback states: "pending_basket" | "rolling_back" | "rolled_back" | "rollback_failed"
   status: text("status").notNull().default("pending"),
   pnl: real("pnl").default(0),
@@ -234,6 +234,7 @@ export const strategyTrades = pgTable("strategy_trades", {
   executedAt: text("executed_at"),
   createdAt: text("created_at"),
   updatedAt: text("updated_at"),
+  unresolvedSince: timestamp("unresolved_since", { withTimezone: true }),
   timeUnix: bigint("time_unix", { mode: "number" }),
   ticker: text("ticker"),
   indicator: text("indicator"),
@@ -670,7 +671,7 @@ export const strategyTradeReconciliationEvents = pgTable("strategy_trade_reconci
   index("idx_reconcile_profile_time").on(table.brokerConfigId, table.createdAt),
   index("idx_reconcile_strategy_profile_state_time").on(table.strategyConfigId, table.brokerConfigId, table.resolution, table.createdAt),
   index("idx_reconcile_plan_trade_time").on(table.planId, table.tradeId, table.createdAt),
-  check("ck_reconcile_resolution", sql`${table.resolution} IN ('open', 'closed', 'broker_flat', 'rejected_order', 'cancelled', 'unresolved')`),
+  check("ck_reconcile_resolution", sql`${table.resolution} IN ('open', 'closed', 'broker_flat', 'rejected_order', 'cancelled', 'unresolved', 'auto_resolved_timeout')`),
   check("ck_reconcile_manual_evidence_required", sql`
     ${table.triggerSource} <> 'manual_review'
     OR (
