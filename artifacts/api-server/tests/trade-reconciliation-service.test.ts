@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   createEvent,
+  getUnresolvedTimeoutWindow,
   getUnresolvedTradesForStrategyProfile,
   isTradeEligibleForReconciliation,
   notifyOwnerIfNeeded,
@@ -141,6 +142,38 @@ function makeStorage(settings: Record<string, string> = {}) {
   } as any;
   return { storage, patches };
 }
+
+test("effective unresolved deadline shares the episode-start fallback and active timeout", async () => {
+  const episodeStart = new Date("2026-12-28T00:00:00.000Z");
+  const trade = makeTrade({ unresolvedSince: null });
+  let timestampWrites = 0;
+  const storage = {
+    getUnresolvedEpisodeStart: async () => episodeStart,
+    updateUnresolvedStrategyTrade: async (_id: string, patch: Record<string, unknown>) => {
+      timestampWrites++;
+      Object.assign(trade, patch);
+      return trade;
+    },
+  } as any;
+
+  const firstWindow = await getUnresolvedTimeoutWindow(
+    storage,
+    trade,
+    24,
+  );
+  assert.equal(firstWindow?.episodeStartedAt.getTime(), episodeStart.getTime());
+  assert.equal(firstWindow?.deadlineAt.toISOString(), "2026-12-29T00:00:00.000Z");
+
+  const updatedWindow = await getUnresolvedTimeoutWindow(
+    storage,
+    trade,
+    36,
+  );
+  assert.equal(updatedWindow?.episodeStartedAt.getTime(), episodeStart.getTime());
+  assert.equal(updatedWindow?.timeoutHours, 36);
+  assert.equal(updatedWindow?.deadlineAt.toISOString(), "2026-12-29T12:00:00.000Z");
+  assert.equal(timestampWrites, 0, "displaying the deadline does not start or persist a timer");
+});
 
 test("auto-timeout starts at the saved episode time, preserves facts, and stops future checks", async () => {
   const episodeStart = new Date("2026-01-01T00:00:00.000Z");

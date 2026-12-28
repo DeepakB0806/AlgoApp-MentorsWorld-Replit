@@ -236,6 +236,16 @@ function validDate(value: unknown): Date | undefined {
   return date && Number.isFinite(date.getTime()) ? date : undefined;
 }
 
+async function getExistingUnresolvedEpisodeStart(
+  storage: IStorage,
+  trade: StrategyTrade,
+): Promise<Date | undefined> {
+  return validDate(trade.unresolvedSince)
+    || validDate(await storage.getUnresolvedEpisodeStart(trade.id))
+    || validDate(trade.createdAt)
+    || validDate(trade.executedAt);
+}
+
 async function ensureUnresolvedEpisodeStart(
   storage: IStorage,
   trade: StrategyTrade,
@@ -247,14 +257,40 @@ async function ensureUnresolvedEpisodeStart(
   // For legacy rows without episode events, use the trade record's activation
   // time—not its mutable retry/update timestamp. Use "now" only when no
   // trustworthy trade timestamp exists at all.
-  const episodeStart = validDate(await storage.getUnresolvedEpisodeStart(trade.id))
-    || validDate(trade.createdAt)
-    || validDate(trade.executedAt)
-    || now;
+  const episodeStart = await getExistingUnresolvedEpisodeStart(storage, trade) || now;
   const updated = await storage.updateUnresolvedStrategyTrade(trade.id, { unresolvedSince: episodeStart });
   if (!updated) return undefined;
   trade.unresolvedSince = updated.unresolvedSince;
   return validDate(updated.unresolvedSince);
+}
+
+export interface UnresolvedTimeoutWindow {
+  episodeStartedAt: Date;
+  timeoutHours: number;
+  deadlineAt: Date;
+}
+
+function getUnresolvedTimeoutWindowFromStart(
+  episodeStartedAt: Date,
+  timeoutHours: number,
+): UnresolvedTimeoutWindow {
+  return {
+    episodeStartedAt,
+    timeoutHours,
+    deadlineAt: new Date(episodeStartedAt.getTime() + timeoutHours * 60 * 60 * 1000),
+  };
+}
+
+export async function getUnresolvedTimeoutWindow(
+  storage: IStorage,
+  trade: StrategyTrade,
+  timeoutHours: number,
+): Promise<UnresolvedTimeoutWindow | undefined> {
+  // Read-only for display endpoints: let the scheduled reconciler persist a
+  // first-observation timestamp if this legacy row has no usable timestamp.
+  const episodeStartedAt = await getExistingUnresolvedEpisodeStart(storage, trade);
+  if (!episodeStartedAt) return undefined;
+  return getUnresolvedTimeoutWindowFromStart(episodeStartedAt, timeoutHours);
 }
 
 export async function timeOutUnresolvedEpisodes(
@@ -269,10 +305,11 @@ export async function timeOutUnresolvedEpisodes(
   for (const { plan, trades } of planTrades) {
     for (const trade of trades) {
       if (!["unresolved", "pending_basket"].includes(trade.status)) continue;
-      const episodeStart = await ensureUnresolvedEpisodeStart(storage, trade, now);
-      if (!episodeStart) continue;
-      const deadline = new Date(episodeStart.getTime() + timeoutHours * 60 * 60 * 1000);
-      if (now.getTime() < deadline.getTime()) continue;
+      const episodeStartedAt = await ensureUnresolvedEpisodeStart(storage, trade, now);
+      if (!episodeStartedAt) continue;
+      const timeoutWindow = getUnresolvedTimeoutWindowFromStart(episodeStartedAt, timeoutHours);
+      const { deadlineAt } = timeoutWindow;
+      if (now.getTime() < deadlineAt.getTime()) continue;
 
       const attempt = pickAttempt(trade, attempts);
       const ownerAssigned = Boolean(profile.ownerUserId);
@@ -304,14 +341,14 @@ export async function timeOutUnresolvedEpisodes(
         manualEvidenceSummary: null,
         retryAttempt: 0,
         notificationStatus: ownerAssigned ? "pending" : "failed",
-        notificationDedupKey: `trade-timeout:${profile.id}:${trade.id}:${episodeStart.toISOString()}`,
+        notificationDedupKey: `trade-timeout:${profile.id}:${trade.id}:${episodeStartedAt.toISOString()}`,
         notificationError: ownerAssigned ? null : "No owner is assigned to this broker profile",
         verifiedAt: now,
-        note: `Configured ${timeoutHours}-hour unresolved timeout elapsed; episode began ${episodeStart.toISOString()}. Broker reports were not used to establish flat status.`,
+        note: `Configured ${timeoutHours}-hour unresolved timeout elapsed; episode began ${episodeStartedAt.toISOString()}. Broker reports were not used to establish flat status.`,
       };
       const saved = await storage.timeoutUnresolvedStrategyTradeWithEvent(
         trade.id,
-        deadline,
+        deadlineAt,
         now,
         eventInput,
       );

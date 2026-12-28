@@ -51,9 +51,14 @@ import { readAppManagedKey } from "../key-settings";
 import { getDefaultBrokerApiVersion, isSupportedBrokerApiVersion } from "../broker-api-version-registry";
 import {
   finalizeStrategyPlanAfterManualSquareOff,
+  getUnresolvedTimeoutWindow,
   reconcileBrokerProfile,
   recordManualTradeReview,
 } from "../trade-reconciliation";
+import {
+  BROKER_TRADE_UNRESOLVED_AUTO_RESOLVE_TIMEOUT_SETTING,
+  resolveBrokerTradeUnresolvedAutoResolveTimeoutHours,
+} from "../broker-reconciliation-settings";
 import {
   getDashboardProfiles,
   resolveDashboardProfile,
@@ -1562,6 +1567,31 @@ export function registerBrokerRoutes(
         plan.id,
         await storage.getStrategyTradesByPlan(plan.id),
       ] as const));
+      const unresolvedTrades = tradeEntries.flatMap(([, trades]) =>
+        trades.filter((trade) => ["unresolved", "pending_basket"].includes(trade.status)));
+      const unresolvedTimeoutsByTradeId: Record<string, {
+        episodeStartedAt: string;
+        timeoutHours: number;
+        deadlineAt: string;
+        serverNow: string;
+      }> = {};
+      if (unresolvedTrades.length > 0) {
+        const serverNow = new Date();
+        const timeoutRow = await storage.getSetting(BROKER_TRADE_UNRESOLVED_AUTO_RESOLVE_TIMEOUT_SETTING);
+        const timeoutHours = resolveBrokerTradeUnresolvedAutoResolveTimeoutHours(timeoutRow?.value);
+        const timeoutWindows = await Promise.all(unresolvedTrades.map(async (trade) => {
+          const window = await getUnresolvedTimeoutWindow(storage, trade, timeoutHours);
+          return window ? [trade.id, {
+            episodeStartedAt: window.episodeStartedAt.toISOString(),
+            timeoutHours: window.timeoutHours,
+            deadlineAt: window.deadlineAt.toISOString(),
+            serverNow: serverNow.toISOString(),
+          }] as const : null;
+        }));
+        for (const item of timeoutWindows) {
+          if (item) unresolvedTimeoutsByTradeId[item[0]] = item[1];
+        }
+      }
       const [attemptRowsByPlan, reconciliationEntries] = await Promise.all([
         Promise.all(plans.map(async (plan) => [plan.id, await storage.getOrderAttemptsByPlan(plan.id, 200)] as const)),
         Promise.all(plans.map(async (plan) => [plan.id, await storage.getReconciliationEventsByPlan(plan.id, 100)] as const)),
@@ -1591,6 +1621,7 @@ export function registerBrokerRoutes(
         tradesByPlanId: Object.fromEntries(tradeEntries),
         orderAttemptsByPlanId: Object.fromEntries(attemptEntries),
         reconciliationEventsByPlanId: Object.fromEntries(reconciliationEntries),
+        unresolvedTimeoutsByTradeId,
         canManuallyRecover: profile.ownerUserId === getUserFromRequest(req)?.id,
         exitRetryPolicy: profile.ownerUserId === getUserFromRequest(req)?.id
           ? {

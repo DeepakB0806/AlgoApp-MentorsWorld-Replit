@@ -13,6 +13,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { RefreshCw } from "lucide-react";
 import { toast } from "sonner";
 import { Link } from "wouter";
+import { UnresolvedTimeoutDisplay, type UnresolvedTimeoutInfo } from "@/components/unresolved-timeout-display";
 
 export interface DashboardOrderAttempt {
   id: string;
@@ -67,6 +68,7 @@ export function TradeRecoveryPanel({
   trades,
   orderAttempts,
   reconciliationEvents,
+  unresolvedTimeoutsByTradeId,
   brokerConfigId,
   canManuallyRecover,
   exitRetryPolicy,
@@ -76,6 +78,7 @@ export function TradeRecoveryPanel({
   trades: StrategyTrade[];
   orderAttempts: DashboardOrderAttempt[];
   reconciliationEvents: DashboardReconciliationEvent[];
+  unresolvedTimeoutsByTradeId: Record<string, UnresolvedTimeoutInfo>;
   brokerConfigId: string;
   canManuallyRecover: boolean;
   exitRetryPolicy: DashboardExitRetryPolicy | null;
@@ -202,6 +205,10 @@ export function TradeRecoveryPanel({
                 Outcome unresolved for <strong>{trade.tradingSymbol}</strong>. Do not resubmit the entry. Check Live Trades, Dashboard POS for this profile, and the broker Order Book and Trade Book.
                 {event?.reasonCode ? ` Latest check: ${event.reasonCode.replaceAll("_", " ")}.` : ""}
               </span>
+              <UnresolvedTimeoutDisplay
+                tradeId={trade.id}
+                timeout={unresolvedTimeoutsByTradeId[trade.id]}
+              />
               <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs font-medium">
                 <Link className="underline underline-offset-2" href={`/dashboard?brokerConfigId=${encodeURIComponent(brokerConfigId)}`}>
                   Open this profile in Dashboard POS

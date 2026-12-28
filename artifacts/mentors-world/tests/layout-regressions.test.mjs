@@ -133,12 +133,15 @@ test("Dashboard trade recovery exposes Basket and Order Refs, scoped reports, an
   assert.match(panel, /notificationStatus/);
   assert.match(panel, /Auto-resolved by timeout — broker state unverified/);
   assert.match(panel, /automated reconciliation stopped for this episode/i);
+  assert.match(panel, /UnresolvedTimeoutDisplay/);
+  assert.match(panel, /unresolvedTimeoutsByTradeId\[trade\.id\]/);
   assert.match(panel, /Resolved — In Trade/);
   assert.match(panel, /Resolved — Ready/);
   assert.match(panel, /Exit order attempts/);
   assert.match(panel, /configured cap/);
   assert.match(panel, /within the currently configured evidence freshness window in Trade Execution \(default 60 seconds\)/);
   assert.match(dashboard, /exitRetryPolicy/);
+  assert.match(dashboard, /unresolvedTimeoutsByTradeId=\{data\.unresolvedTimeoutsByTradeId \?\? \{\}\}/);
   assert.match(dashboard, /get\("brokerConfigId"\)/);
   assert.match(brokerApi, /processFlowPlanId/);
   assert.match(brokerApi, /initialPlanId=\{initialProcessFlowPlanId\}/);
@@ -165,6 +168,8 @@ test("strategy trade recovery remains available without a broker Order ID or req
   assert.match(section, /latestAttempt\?\.platformOrderRef/);
   assert.match(section, /Last broker check/);
   assert.match(section, /latestEvent\?\.notificationStatus/);
+  assert.match(source, /UnresolvedTimeoutDisplay/);
+  assert.match(source, /unresolvedTimeoutsByTradeId\?\.\[t\.id\]/);
   assert.match(source, /\/api\/dashboard\/trade-reconciliation\/recheck/);
   assert.match(source, /profileOwnerUserId=\{brokerConfigs\.find/);
 });

@@ -42,6 +42,7 @@ import {
   type DashboardOrderAttempt,
   type DashboardReconciliationEvent,
 } from "@/components/trade-recovery-panel";
+import type { UnresolvedTimeoutInfo } from "@/components/unresolved-timeout-display";
 
 const AGENT_CAPTURE_MAX_BYTES = 4 * 1024 * 1024;
 
@@ -63,6 +64,7 @@ interface DashboardLiveTrades {
   tradesByPlanId: Record<string, StrategyTrade[]>;
   orderAttemptsByPlanId?: Record<string, DashboardOrderAttempt[]>;
   reconciliationEventsByPlanId?: Record<string, DashboardReconciliationEvent[]>;
+  unresolvedTimeoutsByTradeId?: Record<string, UnresolvedTimeoutInfo>;
   canManuallyRecover?: boolean;
   exitRetryPolicy?: DashboardExitRetryPolicy | null;
 }
@@ -1124,6 +1126,7 @@ function DashboardTradeCard({
   trades,
   orderAttempts,
   reconciliationEvents,
+  unresolvedTimeoutsByTradeId,
   brokerConfigId,
   canManuallyRecover,
   exitRetryPolicy,
@@ -1138,6 +1141,7 @@ function DashboardTradeCard({
   trades: StrategyTrade[];
   orderAttempts: DashboardOrderAttempt[];
   reconciliationEvents: DashboardReconciliationEvent[];
+  unresolvedTimeoutsByTradeId: Record<string, UnresolvedTimeoutInfo>;
   brokerConfigId: string;
   canManuallyRecover: boolean;
   exitRetryPolicy: DashboardExitRetryPolicy | null;
@@ -1289,6 +1293,7 @@ function DashboardTradeCard({
           trades={trades}
           orderAttempts={orderAttempts}
           reconciliationEvents={reconciliationEvents}
+          unresolvedTimeoutsByTradeId={unresolvedTimeoutsByTradeId}
           brokerConfigId={brokerConfigId}
           canManuallyRecover={canManuallyRecover}
           exitRetryPolicy={exitRetryPolicy}
@@ -1350,6 +1355,7 @@ function LiveTradesPanel({
               trades={data.tradesByPlanId?.[plan.id] ?? []}
               orderAttempts={data.orderAttemptsByPlanId?.[plan.id] ?? []}
               reconciliationEvents={data.reconciliationEventsByPlanId?.[plan.id] ?? []}
+              unresolvedTimeoutsByTradeId={data.unresolvedTimeoutsByTradeId ?? {}}
               brokerConfigId={brokerConfigId}
               canManuallyRecover={data.canManuallyRecover ?? false}
               exitRetryPolicy={data.exitRetryPolicy ?? null}

@@ -20,6 +20,7 @@ import type { StrategyConfig, StrategyPlan, StrategyTrade, StrategyDailyPnl, Pos
 import type { TradeParams, TimeLogicConfig, TrailingStoplossConfig } from "@shared/schema";
 import { buildBrokerOrderParams } from "@shared/schema";
 import type { BrokerConfig, Webhook } from "@shared/schema";
+import { UnresolvedTimeoutDisplay, type UnresolvedTimeoutInfo } from "@/components/unresolved-timeout-display";
 
 type CapitalSnapshot = {
   ucc: string;
@@ -173,6 +174,7 @@ function DailyPnlLogSheet({
       notificationStatus: string;
       notificationError?: string | null;
     }>>;
+    unresolvedTimeoutsByTradeId?: Record<string, UnresolvedTimeoutInfo>;
   }>({
     queryKey: ["/api/dashboard/live-trades", currentUserId ?? "anonymous", plan.brokerConfigId],
     queryFn: async () => {
@@ -530,6 +532,10 @@ function DailyPnlLogSheet({
                             <div><span className="text-muted-foreground">Unresolved since</span><div className="mt-0.5">{t.unresolvedSince ? new Date(t.unresolvedSince).toLocaleString() : "Timer begins when recorded"}</div></div>
                             <div className="min-w-0"><span className="text-muted-foreground">Reason · alert</span><div className="mt-0.5 break-words">{t.rejectedReason || latestEvent?.reasonCode?.replaceAll("_", " ") || "Broker outcome could not be confirmed"} · {latestEvent?.notificationStatus || "alert status unavailable"}{latestEvent?.notificationError ? `: ${latestEvent.notificationError}` : ""}</div></div>
                           </div>
+                          <UnresolvedTimeoutDisplay
+                            tradeId={t.id}
+                            timeout={recoveryContext?.unresolvedTimeoutsByTradeId?.[t.id]}
+                          />
                           <div className="mt-3 flex justify-end">
                             {canResolve ? (
                               <Button
