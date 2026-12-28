@@ -1,5 +1,5 @@
 import { randomUUID, randomBytes } from "crypto";
-import { eq, desc, and, or, inArray, lt, ne, sql, isNotNull, isNull, gt, not, like } from "drizzle-orm";
+import { eq, desc, asc, and, or, inArray, lt, lte, ne, sql, isNotNull, isNull, gt, not, like, type SQL } from "drizzle-orm";
 import { db } from "./db";
 import { KOTAK_IP_HISTORY_MARKER } from "./kotak-ip-history";
 import { 
@@ -49,6 +49,21 @@ const TRADE_FAILURE_AUDIT_ACTIONS = [
   "failure_audit_partial_unresolved",
   "failure_audit_skipped",
 ];
+const UNRESOLVED_TRADE_EPISODE_STATUSES = ["unresolved", "pending_basket"];
+type StrategyTradeUpdate = Omit<Partial<InsertStrategyTrade>, "unresolvedSince"> & {
+  unresolvedSince?: Date | null | SQL<unknown>;
+};
+
+function withTradeEpisodeTimestamp(patch: Partial<InsertStrategyTrade>): StrategyTradeUpdate {
+  if (patch.status === undefined) return patch;
+  if (UNRESOLVED_TRADE_EPISODE_STATUSES.includes(patch.status)) {
+    return {
+      ...patch,
+      unresolvedSince: sql`COALESCE(${strategyTrades.unresolvedSince}, ${patch.unresolvedSince ?? new Date()})`,
+    };
+  }
+  return { ...patch, unresolvedSince: null };
+}
 
 // Generate a short unique code for webhooks (6 alphanumeric chars)
 function generateUniqueCode(): string {
@@ -189,6 +204,12 @@ export interface IStorage {
   createStrategyTrade(trade: InsertStrategyTrade): Promise<StrategyTrade>;
   createOrGetUnresolvedStrategyTrade(trade: InsertStrategyTrade): Promise<StrategyTrade>;
   updateUnresolvedStrategyTrade(id: string, patch: Partial<InsertStrategyTrade>): Promise<StrategyTrade | undefined>;
+  timeoutUnresolvedStrategyTradeWithEvent(
+    id: string,
+    deadline: Date,
+    timedOutAt: Date,
+    event: InsertStrategyTradeReconciliationEvent,
+  ): Promise<{ trade: StrategyTrade; event: StrategyTradeReconciliationEvent } | undefined>;
   finalizeUnresolvedKotakBasket(items: Array<{
     tradeId: string;
     tradePatch: Partial<InsertStrategyTrade>;
@@ -219,6 +240,7 @@ export interface IStorage {
   getReconciliationEventByDedupKey(key: string): Promise<StrategyTradeReconciliationEvent | undefined>;
   getReconciliationEventsByProfile(brokerConfigId: string, limit?: number): Promise<StrategyTradeReconciliationEvent[]>;
   getReconciliationEventsByPlan(planId: string, limit?: number): Promise<StrategyTradeReconciliationEvent[]>;
+  getUnresolvedEpisodeStart(tradeId: string): Promise<Date | undefined>;
 
   // Strategy Daily P&L - daily P&L log entries
   getStrategyDailyPnl(planId: string): Promise<StrategyDailyPnl[]>;
@@ -1134,6 +1156,7 @@ export class DatabaseStorage implements IStorage {
           status: "closed",
           exitedAt: now,
           updatedAt: now,
+          unresolvedSince: null,
         })
         .where(and(
           eq(strategyTrades.planId, planId),
@@ -1476,9 +1499,36 @@ export class DatabaseStorage implements IStorage {
       .limit(Math.max(1, Math.min(1000, Math.floor(limit))));
   }
 
+  async getUnresolvedEpisodeStart(tradeId: string): Promise<Date | undefined> {
+    const [latestTerminalEvent] = await db.select({ createdAt: strategyTradeReconciliationEvents.createdAt })
+      .from(strategyTradeReconciliationEvents)
+      .where(and(
+        eq(strategyTradeReconciliationEvents.tradeId, tradeId),
+        ne(strategyTradeReconciliationEvents.resolution, "unresolved"),
+      ))
+      .orderBy(desc(strategyTradeReconciliationEvents.createdAt))
+      .limit(1);
+    const conditions = [
+      eq(strategyTradeReconciliationEvents.tradeId, tradeId),
+      eq(strategyTradeReconciliationEvents.resolution, "unresolved"),
+    ];
+    if (latestTerminalEvent) {
+      conditions.push(gt(strategyTradeReconciliationEvents.createdAt, latestTerminalEvent.createdAt));
+    }
+    const [firstCurrentEpisodeEvent] = await db.select({ createdAt: strategyTradeReconciliationEvents.createdAt })
+      .from(strategyTradeReconciliationEvents)
+      .where(and(...conditions))
+      .orderBy(asc(strategyTradeReconciliationEvents.createdAt))
+      .limit(1);
+    return firstCurrentEpisodeEvent?.createdAt;
+  }
+
   async createStrategyTrade(trade: InsertStrategyTrade): Promise<StrategyTrade> {
     const id = randomUUID();
-    const [result] = await db.insert(strategyTrades).values({ ...trade, id }).returning();
+    const unresolvedSince = UNRESOLVED_TRADE_EPISODE_STATUSES.includes(trade.status || "")
+      ? trade.unresolvedSince ?? new Date()
+      : null;
+    const [result] = await db.insert(strategyTrades).values({ ...trade, id, unresolvedSince }).returning();
     return result;
   }
 
@@ -1491,15 +1541,15 @@ export class DatabaseStorage implements IStorage {
       if (!plan) throw new Error("Cannot persist an unresolved trade for a missing strategy plan");
 
       if (trade.webhookDataId) {
-        const [closedForSignal] = await tx.select().from(strategyTrades)
+        const [terminalForSignal] = await tx.select().from(strategyTrades)
           .where(and(
             eq(strategyTrades.planId, trade.planId),
             eq(strategyTrades.webhookDataId, trade.webhookDataId),
             eq(strategyTrades.legIndex, trade.legIndex ?? 0),
-            eq(strategyTrades.status, "closed"),
+            inArray(strategyTrades.status, ["closed", "auto_resolved_timeout"]),
           ))
           .limit(1);
-        if (closedForSignal) return closedForSignal;
+        if (terminalForSignal) return terminalForSignal;
       }
 
       const orderLookup = trade.orderId
@@ -1507,7 +1557,7 @@ export class DatabaseStorage implements IStorage {
         : undefined;
       if (orderLookup) {
         const [closedByOrderId] = await tx.select().from(strategyTrades).where(orderLookup).limit(1);
-        if (closedByOrderId?.status === "closed") return closedByOrderId;
+        if (["closed", "auto_resolved_timeout"].includes(closedByOrderId?.status || "")) return closedByOrderId;
       }
       if (plan.deploymentStatus === "closed") {
         throw new Error("A closed strategy cannot create a new unresolved trade record.");
@@ -1527,6 +1577,7 @@ export class DatabaseStorage implements IStorage {
           const [updated] = await tx.update(strategyTrades)
             .set({
               status: "unresolved",
+              unresolvedSince: sql`COALESCE(${strategyTrades.unresolvedSince}, ${new Date()})`,
               requestedQuantity: trade.requestedQuantity,
               quantity: trade.quantity,
               price: trade.price,
@@ -1540,7 +1591,7 @@ export class DatabaseStorage implements IStorage {
       }
 
       const [inserted] = await tx.insert(strategyTrades)
-        .values({ ...trade, id: randomUUID(), status: "unresolved" })
+        .values({ ...trade, id: randomUUID(), status: "unresolved", unresolvedSince: trade.unresolvedSince ?? new Date() })
         .onConflictDoNothing()
         .returning();
       if (inserted) return inserted;
@@ -1563,6 +1614,7 @@ export class DatabaseStorage implements IStorage {
       const [updated] = await tx.update(strategyTrades)
         .set({
           status: "unresolved",
+          unresolvedSince: sql`COALESCE(${strategyTrades.unresolvedSince}, ${new Date()})`,
           requestedQuantity: trade.requestedQuantity,
           quantity: trade.quantity,
           price: trade.price,
@@ -1579,10 +1631,38 @@ export class DatabaseStorage implements IStorage {
   }
 
   async updateUnresolvedStrategyTrade(id: string, patch: Partial<InsertStrategyTrade>): Promise<StrategyTrade | undefined> {
-    const [row] = await db.update(strategyTrades).set(patch)
+    const [row] = await db.update(strategyTrades).set(withTradeEpisodeTimestamp(patch))
       .where(and(eq(strategyTrades.id, id), inArray(strategyTrades.status, ["unresolved", "pending_basket"])))
       .returning();
     return row;
+  }
+
+  async timeoutUnresolvedStrategyTradeWithEvent(
+    id: string,
+    deadline: Date,
+    timedOutAt: Date,
+    event: InsertStrategyTradeReconciliationEvent,
+  ): Promise<{ trade: StrategyTrade; event: StrategyTradeReconciliationEvent } | undefined> {
+    return db.transaction(async (tx) => {
+      const [trade] = await tx.update(strategyTrades)
+        .set({
+          status: "auto_resolved_timeout",
+          unresolvedSince: null,
+          updatedAt: timedOutAt.toISOString(),
+        })
+        .where(and(
+          eq(strategyTrades.id, id),
+          inArray(strategyTrades.status, UNRESOLVED_TRADE_EPISODE_STATUSES),
+          lte(strategyTrades.unresolvedSince, deadline),
+        ))
+        .returning();
+      if (!trade) return undefined;
+
+      const [createdEvent] = await tx.insert(strategyTradeReconciliationEvents)
+        .values({ ...event, id: randomUUID() })
+        .returning();
+      return { trade, event: createdEvent };
+    });
   }
 
   async finalizeUnresolvedKotakBasket(items: Array<{
@@ -1594,7 +1674,7 @@ export class DatabaseStorage implements IStorage {
       const finalized: StrategyTrade[] = [];
       for (const item of items) {
         const [row] = await tx.update(strategyTrades)
-          .set(item.tradePatch)
+          .set(withTradeEpisodeTimestamp(item.tradePatch))
           .where(and(
             eq(strategyTrades.id, item.tradeId),
             inArray(strategyTrades.status, ["unresolved", "pending_basket"]),
@@ -1614,7 +1694,7 @@ export class DatabaseStorage implements IStorage {
     const where = trade.status && trade.status !== "closed"
       ? and(eq(strategyTrades.id, id), ne(strategyTrades.status, "closed"))
       : eq(strategyTrades.id, id);
-    const [result] = await db.update(strategyTrades).set(trade).where(where).returning();
+    const [result] = await db.update(strategyTrades).set(withTradeEpisodeTimestamp(trade)).where(where).returning();
     return result;
   }
 
@@ -2270,7 +2350,7 @@ export class DatabaseStorage implements IStorage {
 
   async markTradeExitUnresolved(id: string, patch: Partial<InsertStrategyTrade>): Promise<StrategyTrade | undefined> {
     // HSI may confirm a real fill concurrently; never overwrite a completed close.
-    const [row] = await db.update(strategyTrades).set(patch)
+    const [row] = await db.update(strategyTrades).set(withTradeEpisodeTimestamp(patch))
       .where(and(eq(strategyTrades.id, id), inArray(strategyTrades.status, ["open", "closing", "close_failed"]))).returning();
     return row;
   }

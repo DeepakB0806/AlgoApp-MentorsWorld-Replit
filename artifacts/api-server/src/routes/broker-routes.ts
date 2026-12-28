@@ -14,7 +14,7 @@ import EL, {
   isKotakApiVersion,
   normalizeKotakApiVersion,
 } from "../kotak-api-adapter";
-import { recheckKotakUnresolvedBasket, startPersistentExit, startPersistentSquareOff } from "../te-kotak-neo-v3";
+import { startPersistentExit, startPersistentSquareOff } from "../te-kotak-neo-v3";
 import { unresolvedTradeWouldBeCleared } from "../kotak-order-reconciliation";
 import { refreshConfig as hsiRefreshConfig, stopConfig as stopHsiConfig } from "../hsi-kotak-neo";
 import { configureNativeFeed, getNativeFeedStatus, requestNativeFeedReconnect, stopNativeFeed } from "../kotak-native-feed";
@@ -81,7 +81,12 @@ function getBinanceSessionFromConfig(config: { consumerKey: string | null; consu
   };
 }
 
-export function registerBrokerRoutes(app: Express, storage: IStorage) {
+export function registerBrokerRoutes(
+  app: Express,
+  storage: IStorage,
+  dependencies: { reconcileProfile?: typeof reconcileBrokerProfile } = {},
+) {
+  const reconcileProfile = dependencies.reconcileProfile || reconcileBrokerProfile;
   app.use("/api/broker-configs", (req, res, next) => {
     if (req.method === "GET") return requireBrokerReadAccess(req, res, next);
     return requireBrokerWriteAccess(req, res, next);
@@ -1194,13 +1199,13 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
     }
   });
 
-  app.post("/api/strategy-trades/:planId/:tradeId/recheck-kotak", requireBrokerWriteAccess, async (req, res): Promise<void> => {
+  app.post("/api/strategy-trades/:planId/:tradeId/recheck-kotak", async (req, res): Promise<void> => {
     try {
       const planId = String(req.params.planId);
       const tradeId = String(req.params.tradeId);
       const trade = await storage.getStrategyTrade(tradeId);
       if (!trade || trade.planId !== planId) {
-        res.status(404).json({ error: "Unresolved Kotak trade not found" });
+        res.status(404).json({ error: "Unresolved strategy trade not found" });
         return;
       }
       if (!["unresolved", "pending_basket"].includes(trade.status)) {
@@ -1209,21 +1214,44 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
       }
       const plan = await storage.getStrategyPlan(planId);
       const brokerConfig = plan?.brokerConfigId ? await storage.getBrokerConfig(plan.brokerConfigId) : undefined;
-      if (!brokerConfig || brokerConfig.brokerName !== "kotak_neo" || normalizeKotakApiVersion(brokerConfig.apiVersion) !== "v3_current") {
-        res.status(409).json({ error: "The plan is not linked to an active Kotak Current v3 profile." });
+      if (!brokerConfig || !plan || !plan.brokerConfigId) {
+        res.status(404).json({ error: "The strategy's broker profile could not be found." });
         return;
       }
-      if (!brokerConfig.isConnected || !brokerConfig.accessToken || !brokerConfig.sessionId || !brokerConfig.baseUrl) {
-        res.status(409).json({ error: "Authenticate the Kotak Current v3 profile before rechecking." });
+      const access = await getDashboardProfiles(req, storage);
+      if (access.status !== "ok") {
+        res.status(access.status === "unauthenticated" ? 401 : 403).json({ error: "Dashboard access is not allowed." });
         return;
       }
-      const result = await recheckKotakUnresolvedBasket(storage, planId, tradeId, brokerConfig);
-      res.json(result);
+      if (brokerConfig.ownerUserId !== access.actor.id) {
+        res.status(403).json({ error: "Only the exact broker-profile owner can request a recovery check." });
+        return;
+      }
+      const result = await reconcileProfile(storage, brokerConfig, "manual_recheck", access.actor.id);
+      const status = result.skippedReason
+        ? "check_in_progress"
+        : result.checked === 0
+          ? "no_eligible_trades"
+        : result.unresolved > 0
+          ? "unresolved"
+          : result.timedOut
+            ? "auto_resolved_timeout"
+            : "resolved";
+      const message = status === "check_in_progress"
+        ? `Broker profile check was not started: ${result.skippedReason}`
+        : status === "no_eligible_trades"
+        ? "No unresolved trade remained eligible for a broker check. Refresh the strategy and dashboard views."
+        : status === "unresolved"
+        ? "Broker reports were checked, but this trade remains unresolved."
+        : status === "auto_resolved_timeout"
+          ? "The unresolved timeout elapsed; broker state remains unverified."
+          : "Broker reports were checked and no eligible unresolved trade remains.";
+      res.setHeader("Cache-Control", "private, no-store");
+      res.json({ ...result, status, message });
     } catch (error) {
       const message = error instanceof Error ? error.message : "";
-      const status = /no longer an unresolved|no unresolved entries/i.test(message) ? 409 : 500;
-      res.status(status).json({
-        error: status === 409 ? message : "Kotak recheck failed; the unresolved state was retained.",
+      res.status(500).json({
+        error: message || "Broker recovery check failed; the existing trade state was retained.",
       });
     }
   });
@@ -1604,9 +1632,30 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
       res.status(404).json({ error: "Strategy was not found for this broker profile." });
       return;
     }
-    const result = await reconcileBrokerProfile(storage, profile, "manual_recheck", access.actor.id);
+    const result = await reconcileProfile(storage, profile, "manual_recheck", access.actor.id);
+    const status = result.skippedReason
+      ? "check_in_progress"
+      : result.checked === 0
+        ? "no_eligible_trades"
+      : result.unresolved > 0
+        ? "unresolved"
+        : result.timedOut
+          ? "auto_resolved_timeout"
+          : "resolved";
     res.setHeader("Cache-Control", "private, no-store");
-    res.json(result);
+    res.json({
+      ...result,
+      status,
+      message: status === "check_in_progress"
+        ? `Broker profile check was not started: ${result.skippedReason}`
+        : status === "no_eligible_trades"
+        ? "No unresolved trade remained eligible for a broker check."
+        : status === "unresolved"
+        ? "Broker reports were checked, but one or more trades remain unresolved."
+        : status === "auto_resolved_timeout"
+          ? "The unresolved timeout elapsed; broker state remains unverified."
+          : "Broker reports were checked; refresh the strategy and dashboard views.",
+    });
   });
 
   app.post("/api/dashboard/trade-reconciliation/manual-review", async (req, res): Promise<void> => {
@@ -1671,7 +1720,7 @@ export function registerBrokerRoutes(app: Express, storage: IStorage) {
         && attempts.some((attempt) => ["SE", "SO"].includes(attempt.purpose));
       let exitRetryQueued = false;
       if (confirmedExitFailure || confirmedOpenWithRecordedExit) {
-        const freshCheck = await reconcileBrokerProfile(storage, profile, "manual_recheck", access.actor.id);
+        const freshCheck = await reconcileProfile(storage, profile, "manual_recheck", access.actor.id);
         if (freshCheck.retryEligibleTradeIds?.includes(trade.id)) {
           startPersistentExit(storage, plan.id, trade.blockType, profile);
           exitRetryQueued = true;

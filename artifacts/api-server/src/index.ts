@@ -27,7 +27,10 @@ import { setupAuth, registerAuthRoutes } from "./replit_integrations/auth";
 import { backfillLegacyBackupCodes } from "./replit_integrations/auth/mfa";
 import { loadAppManagedKeysIntoEnvironment } from "./key-settings";
 import { startTradeReconciliationMonitor } from "./trade-reconciliation";
-import { BROKER_RECONCILIATION_EVIDENCE_MAX_AGE_SETTING } from "./broker-reconciliation-settings";
+import {
+  BROKER_RECONCILIATION_EVIDENCE_MAX_AGE_SETTING,
+  BROKER_TRADE_UNRESOLVED_AUTO_RESOLVE_TIMEOUT_SETTING,
+} from "./broker-reconciliation-settings";
 
 process.on("uncaughtException", (err) => {
   console.error("UNCAUGHT EXCEPTION:", (err as any).stack || (err as any).message || err);
@@ -289,6 +292,8 @@ app.get("/api/health", (_req, res) => {
     if (!existingTradeReconciliationInterval) await storage.setSetting("broker_trade_reconciliation_interval_seconds", "60");
     const existingTradeReconciliationEvidenceMaxAge = await storage.getSetting(BROKER_RECONCILIATION_EVIDENCE_MAX_AGE_SETTING);
     if (!existingTradeReconciliationEvidenceMaxAge) await storage.setSetting(BROKER_RECONCILIATION_EVIDENCE_MAX_AGE_SETTING, "60");
+    const existingUnresolvedTimeout = await storage.getSetting(BROKER_TRADE_UNRESOLVED_AUTO_RESOLVE_TIMEOUT_SETTING);
+    if (!existingUnresolvedTimeout) await storage.setSetting(BROKER_TRADE_UNRESOLVED_AUTO_RESOLVE_TIMEOUT_SETTING, "24");
   } catch (err) {
     log(`[STARTUP] Default settings seed warning: ${err}`);
   }

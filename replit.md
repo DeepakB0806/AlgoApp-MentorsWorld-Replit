@@ -1545,3 +1545,34 @@ When changing any frontend page, card, table, text block, dialog, sheet, preview
 **Evidence:** Accepted Task #439 scope, current `replit.md`, `docs/architecture/algorithm-trading.md`, schema and reconciliation implementations, all configured regression gates, reconciliation tests, frontend typecheck/build, API bundle build, library typecheck, Development `app_settings` query, Development API startup logs, and `git diff --check`.
 **Deviations:** The clarified maximum-evidence-age control extends the originally accepted settings scope; the user approved it in chat and the task completion drift reason records it. No other deviations.
 **Unresolved blockers:** None for the approved implementation. Production schema/data changes and publishing remain for the user's release flow; authenticated browser verification remains unavailable without a disposable session state.
+
+### [MILESTONE] Add timed recovery for unresolved strategy trades — verified 2026-12-28
+
+**Task:** #442 — Resolve Uncertain Strategy Trades
+
+**What changed:** Added the SuperAdmin-configurable 24/36/48/60/72-hour unresolved timeout (24-hour default), episode-aware timestamp/backfill logic, timeout alerting, and strategy-card recovery controls. A timeout releases only the affected entry hold and stops reconciliation for that episode; it never claims the broker is flat, closes a trade, changes deployment status, or sends an order.
+
+**Key files:**
+- `artifacts/api-server/src/broker-reconciliation-settings.ts`, `src/index.ts`, and `src/routes/admin-routes.ts` — define, seed, and authorize the `app_settings` timeout setting.
+- `artifacts/api-server/src/storage.ts` — preserves unresolved episode timestamps and atomically records timeout status plus its audit event using existing schema-backed tables.
+- `artifacts/api-server/src/trade-reconciliation.ts` — checks final reports before timeout, applies evidence precedence, alerts the exact profile owner, and records a Process Flow warning linked by durable trade ID rather than a possibly-retained webhook payload.
+- `artifacts/api-server/src/routes/broker-routes.ts` — routes strategy-card Resolve through the exact-profile read-only reconciler and returns explicit outcomes.
+- `artifacts/mentors-world/src/pages/settings.tsx`, `src/components/broker-linking.tsx`, `src/components/trade-recovery-panel.tsx`, and `src/shared/schema.ts` — expose the setting, unresolved/timeout statuses, owner-only Resolve action, and delivery state.
+- `artifacts/api-server/tests/`, `artifacts/mentors-world/tests/layout-regressions.test.mjs`, and `artifacts/api-server/package.json` — cover timeout rules, evidence precedence, profile ownership, no-order behavior, settings authorization, and UI contracts.
+- `docs/architecture/algorithm-trading.md` — documents timeout semantics and recovery boundaries. No new database column was needed; the existing `app_settings`, `strategy_trades`, and reconciliation-event schema is reused.
+
+**How it works:** The timer starts at the first persisted unresolved event for the current episode and is not reset by retries. Legacy rows use the current episode event, then the trade's creation/execution timestamp, and only use first observation if those are absent. At expiry, the normal read-only reports run first; any supported evidence wins. If uncertainty remains, the row becomes `auto_resolved_timeout`, its entry hold is released, the exact profile owner is warned that exposure may remain, and that episode is excluded from later automated checks. The Strategy-card Resolve button instead requests fresh broker reports and does not submit or replay orders.
+
+**Diagnostic — if this breaks, check:**
+1. Run `pnpm --filter @workspace/api-server run test:reconciliation` (47 passing tests), `pnpm --filter @workspace/mentors-world run test:ui-layout`, frontend typecheck, and `pnpm run test:regression-gates` (all configured checks passed; optional authenticated browser tests were skipped because no disposable session state was available).
+2. `pnpm run typecheck:libs` passes. API-wide typecheck still reports repository legacy diagnostics (including existing route return-path errors); no new reconciliation/storage/settings type errors were reported.
+3. In Development Process Flow, confirm timeout warnings retain `tradeId` and do not fail when an old trade references a webhook payload that has since expired. The recent Development logs showed that foreign-key failure before the fix; the regression test now verifies the reconciliation warning omits that stale link.
+4. The API bundle rebuilt and the Development workflow restarted successfully. Startup used the saved broker profile named “Kotak Neo - Production” for read-only Scrip Master/SFeed checks; HSI disconnected, and no order was placed. No Production database write or publish occurred.
+5. The signed-in Strategy and SuperAdmin Settings screens were not visually verified because the preview rendered Sign In and no disposable authenticated browser state was available.
+
+**Architecture Audit:** PASS
+**Plan conformance:** MATCH
+**Architecture conformance:** MATCH
+**Evidence:** Accepted Task #442 requirements; current `replit.md` and `docs/architecture/algorithm-trading.md`; reviewed source/schema diff; 47 focused reconciliation tests; UI layout suite and frontend typecheck; all configured regression gates; `pnpm run typecheck:libs`; successful API build/restart; and `git diff --check`.
+**Deviations:** None. Existing schema-backed storage was reused; no Production data, broker order, protected Current v3 invariant, or publication was changed.
+**Unresolved blockers:** None for the task scope. Authenticated visual browser verification remains unavailable without a disposable session state; API-wide typecheck retains the documented legacy diagnostics.

@@ -314,6 +314,47 @@ test("generic settings endpoint cannot read managed Key Settings ciphertext", as
   assert.equal(calls.reads, 0);
 });
 
+test("unresolved trade timeout setting is SuperAdmin-only and accepts only supported hours", async () => {
+  const { app, handlers } = makeRouteApp();
+  const { storage, values, calls } = makeStorage();
+  registerAdminRoutes(app, storage as any);
+
+  const getSetting = handlers.get("get /api/settings/:key");
+  const saveSetting = handlers.get("post /api/settings/:key");
+  assert.ok(getSetting);
+  assert.ok(saveSetting);
+  const key = "broker_trade_unresolved_auto_resolve_timeout_hours";
+
+  const deniedGet = makeResponse();
+  await getSetting!({ params: { key }, teamUser: { id: "team-1", role: "team_member" } }, deniedGet);
+  assert.equal(deniedGet.statusCode, 403);
+
+  const deniedSave = makeResponse();
+  await saveSetting!(
+    { params: { key }, body: { value: "48" }, teamUser: { id: "team-1", role: "team_member" } },
+    deniedSave,
+  );
+  assert.equal(deniedSave.statusCode, 403);
+  assert.equal(calls.writes.length, 0);
+
+  const invalidSave = makeResponse();
+  await saveSetting!(
+    { params: { key }, body: { value: "12" }, teamUser: { id: "admin-1", role: "super_admin" } },
+    invalidSave,
+  );
+  assert.equal(invalidSave.statusCode, 400);
+  assert.equal(calls.writes.length, 0);
+
+  const validSave = makeResponse();
+  await saveSetting!(
+    { params: { key }, body: { value: "48" }, teamUser: { id: "admin-1", role: "super_admin" } },
+    validSave,
+  );
+  assert.equal(validSave.statusCode, 200);
+  assert.equal(values.get(key), "48");
+  assert.deepEqual(calls.writes, [{ key, value: "48" }]);
+});
+
 test("bodyless Resume Trading route precedes the generic settings POST route", async () => {
   const { app, handlers, registrations } = makeRouteApp();
   const { storage, values, calls } = makeStorage({ trading_halted: "true" });

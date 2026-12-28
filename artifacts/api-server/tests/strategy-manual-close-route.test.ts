@@ -28,6 +28,9 @@ function makeResponse() {
       this.body = body;
       return this;
     },
+    setHeader() {
+      return this;
+    },
   };
 }
 
@@ -112,4 +115,76 @@ test("confirmed strategy close delegates one local finalization and does not sub
   assert.equal((response.body as { deploymentStatus: string }).deploymentStatus, "closed");
   assert.equal(finalizeArgs.length, 1);
   assert.deepEqual(finalizeArgs[0]?.slice(0, 3), [activePlan.id, "active", "admin-1"]);
+});
+
+test("strategy Resolve delegates to exact-profile reconciliation without submitting an order", async () => {
+  const profile = {
+    id: "profile-1",
+    ownerUserId: "customer-1",
+    brokerName: "kotak_neo",
+    apiVersion: "v3_current",
+    isArchived: false,
+  };
+  const plan = { ...activePlan, brokerConfigId: profile.id };
+  const calls: unknown[][] = [];
+  let orderSubmissions = 0;
+  const storage = {
+    async getBrokerConfigsByOwnerUserId(ownerUserId: string) {
+      assert.equal(ownerUserId, "customer-1");
+      return [profile];
+    },
+    async getStrategyPlan(planId: string) {
+      assert.equal(planId, plan.id);
+      return plan;
+    },
+    async placeOrder() {
+      orderSubmissions++;
+      throw new Error("Resolve must not place orders");
+    },
+  };
+  const { app, handlers } = makeRouteApp();
+  registerBrokerRoutes(app, storage as any, {
+    reconcileProfile: async (receivedStorage: any, receivedProfile: any, trigger: any, actorUserId: any) => {
+      calls.push([receivedStorage, receivedProfile, trigger, actorUserId]);
+      return { checked: 2, resolved: 1, unresolved: 1, timedOut: 0 } as any;
+    },
+  });
+  const handler = handlers.get("post /api/dashboard/trade-reconciliation/recheck");
+  assert.ok(handler);
+  const response = makeResponse();
+  await handler!({
+    body: { brokerConfigId: profile.id, planId: plan.id },
+    teamUser: { id: "customer-1", role: "customer" },
+  }, response);
+
+  assert.equal(response.statusCode, 200);
+  assert.equal((response.body as { status: string }).status, "unresolved");
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0]?.slice(1), [profile, "manual_recheck", "customer-1"]);
+  assert.equal(orderSubmissions, 0);
+});
+
+test("strategy Resolve refuses a broker profile owned by another customer", async () => {
+  let reconciliationCalls = 0;
+  const { app, handlers } = makeRouteApp();
+  registerBrokerRoutes(app, {
+    async getBrokerConfigs() {
+      return [{ id: "profile-1", ownerUserId: "another-customer", isArchived: false }];
+    },
+  } as any, {
+    reconcileProfile: async () => {
+      reconciliationCalls++;
+      return { checked: 1, resolved: 1, unresolved: 0 };
+    },
+  });
+  const handler = handlers.get("post /api/dashboard/trade-reconciliation/recheck");
+  assert.ok(handler);
+  const response = makeResponse();
+  await handler!({
+    body: { brokerConfigId: "profile-1", planId: activePlan.id },
+    teamUser: { id: "team-1", role: "team_member" },
+  }, response);
+
+  assert.equal(response.statusCode, 403);
+  assert.equal(reconciliationCalls, 0);
 });

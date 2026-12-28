@@ -944,13 +944,20 @@ function CapitalGatingStatus() {
 
 function BrokerReconciliationSettings() {
   const { toast } = useToast();
+  const { user } = useAuth();
+  const isSuperAdmin = (user as any)?.role === "super_admin" || (user as any)?.isSuperAdmin === true;
   const [intervalSeconds, setIntervalSeconds] = useState("60");
   const [evidenceMaxAgeSeconds, setEvidenceMaxAgeSeconds] = useState("60");
+  const [unresolvedTimeoutHours, setUnresolvedTimeoutHours] = useState("24");
   const { data: setting, isLoading } = useQuery<{ key: string; value: string | null }>({
     queryKey: ["/api/settings/broker_trade_reconciliation_interval_seconds"],
   });
   const { data: evidenceMaxAgeSetting, isLoading: isEvidenceMaxAgeLoading } = useQuery<{ key: string; value: string | null }>({
     queryKey: ["/api/settings/broker_trade_reconciliation_evidence_max_age_seconds"],
+  });
+  const { data: unresolvedTimeoutSetting, isLoading: isUnresolvedTimeoutLoading } = useQuery<{ key: string; value: string | null }>({
+    queryKey: ["/api/settings/broker_trade_unresolved_auto_resolve_timeout_hours"],
+    enabled: isSuperAdmin,
   });
 
   useEffect(() => {
@@ -962,6 +969,11 @@ function BrokerReconciliationSettings() {
     if (evidenceMaxAgeSetting?.value) setEvidenceMaxAgeSeconds(evidenceMaxAgeSetting.value);
     else if (!isEvidenceMaxAgeLoading) setEvidenceMaxAgeSeconds("60");
   }, [evidenceMaxAgeSetting, isEvidenceMaxAgeLoading]);
+
+  useEffect(() => {
+    if (unresolvedTimeoutSetting?.value) setUnresolvedTimeoutHours(unresolvedTimeoutSetting.value);
+    else if (!isUnresolvedTimeoutLoading) setUnresolvedTimeoutHours("24");
+  }, [unresolvedTimeoutSetting, isUnresolvedTimeoutLoading]);
 
   const saveMutation = useMutation({
     mutationFn: async () => {
@@ -991,6 +1003,23 @@ function BrokerReconciliationSettings() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["/api/settings/broker_trade_reconciliation_evidence_max_age_seconds"] });
       toast({ title: "Saved", description: "The evidence freshness limit takes effect on the next check without a server restart." });
+    },
+    onError: (error: any) => toast({ title: "Error", description: error.message, variant: "destructive" }),
+  });
+
+  const saveUnresolvedTimeoutMutation = useMutation({
+    mutationFn: async () => {
+      if (!["24", "36", "48", "60", "72"].includes(unresolvedTimeoutHours)) {
+        throw new Error("Choose 24, 36, 48, 60, or 72 hours.");
+      }
+      const response = await apiRequest("POST", "/api/settings/broker_trade_unresolved_auto_resolve_timeout_hours", {
+        value: unresolvedTimeoutHours,
+      });
+      return response.json();
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/settings/broker_trade_unresolved_auto_resolve_timeout_hours"] });
+      toast({ title: "Saved", description: "The saved timeout is read by reconciliation without an API restart." });
     },
     onError: (error: any) => toast({ title: "Error", description: error.message, variant: "destructive" }),
   });
@@ -1025,6 +1054,39 @@ function BrokerReconciliationSettings() {
         </Button>
       </div>
       <p className="text-xs text-muted-foreground">Default 60 seconds; valid range 5–3600 seconds. Saved changes take effect on the next scheduler cycle without a restart.</p>
+
+      {isSuperAdmin && (
+        <div className="space-y-3 border-t pt-4">
+          <div>
+            <Label>Unresolved Trade Auto-Resolve Timeout</Label>
+            <p className="mt-1 text-sm text-muted-foreground">
+              If an unresolved or pending basket still has no safe conclusion when this timer expires, AlgoApp releases that episode’s entry hold and stops checking it. This is an administrative timeout, not proof the broker is flat; a real position may remain open.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-3">
+            <Select value={unresolvedTimeoutHours} onValueChange={setUnresolvedTimeoutHours}>
+              <SelectTrigger aria-label="Unresolved trade auto-resolve timeout in hours" data-testid="select-unresolved-trade-timeout" className="w-40">
+                <SelectValue placeholder="24 hours" />
+              </SelectTrigger>
+              <SelectContent>
+                {[24, 36, 48, 60, 72].map((hours) => (
+                  <SelectItem key={hours} value={String(hours)}>{hours} hours</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <Button
+              data-testid="button-save-unresolved-trade-timeout"
+              disabled={isUnresolvedTimeoutLoading || saveUnresolvedTimeoutMutation.isPending}
+              onClick={() => saveUnresolvedTimeoutMutation.mutate()}
+            >
+              {saveUnresolvedTimeoutMutation.isPending ? "Saving…" : "Save"}
+            </Button>
+          </div>
+          <p className="text-xs text-muted-foreground">
+            Default 24 hours. Retries do not reset the timer. Legacy records use the current unresolved event, then the original trade-record timestamp if no event exists. The exact profile owner receives a warning that broker state remains unverified and exposure may remain. Timed-out records preserve all recorded order and trade facts.
+          </p>
+        </div>
+      )}
 
       <div className="space-y-3 border-t pt-4">
         <div>

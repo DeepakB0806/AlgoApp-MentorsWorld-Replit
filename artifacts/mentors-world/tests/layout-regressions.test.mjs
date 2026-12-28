@@ -131,6 +131,10 @@ test("Dashboard trade recovery exposes Basket and Order Refs, scoped reports, an
   assert.match(panel, /Open this profile in Dashboard POS/);
   assert.match(panel, /Open this strategy in Process Flow/);
   assert.match(panel, /notificationStatus/);
+  assert.match(panel, /Auto-resolved by timeout — broker state unverified/);
+  assert.match(panel, /automated reconciliation stopped for this episode/i);
+  assert.match(panel, /Resolved — In Trade/);
+  assert.match(panel, /Resolved — Ready/);
   assert.match(panel, /Exit order attempts/);
   assert.match(panel, /configured cap/);
   assert.match(panel, /within the currently configured evidence freshness window in Trade Execution \(default 60 seconds\)/);
@@ -138,6 +142,31 @@ test("Dashboard trade recovery exposes Basket and Order Refs, scoped reports, an
   assert.match(dashboard, /get\("brokerConfigId"\)/);
   assert.match(brokerApi, /processFlowPlanId/);
   assert.match(brokerApi, /initialPlanId=\{initialProcessFlowPlanId\}/);
+});
+
+test("strategy trade recovery remains available without a broker Order ID or requested quantity", async () => {
+  const source = await readSource("components/broker-linking.tsx");
+  assert.match(source, /badge-unresolved-trade-\$\{plan\.id\}/);
+  assert.match(source, /button-resolve-strategy-trades-\$\{plan\.id\}/);
+  assert.match(source, /const recoveryProfileIds = \[\.\.\.new Set/);
+  assert.match(source, /linkedBroker\?\.ownerUserId === user\.id/);
+  assert.match(source, /apiRequest\("POST", "\/api\/dashboard\/trade-reconciliation\/recheck"/);
+  const sectionStart = source.indexOf("section-unresolved-trades-");
+  const sectionEnd = source.indexOf("section-auto-resolved-timeout-", sectionStart);
+  assert.ok(sectionStart >= 0 && sectionEnd > sectionStart);
+  const section = source.slice(sectionStart, sectionEnd);
+  const buttonStart = section.indexOf("data-testid={`button-resolve-trade");
+  const buttonEnd = section.indexOf("</Button>", buttonStart);
+  assert.ok(buttonStart >= 0 && buttonEnd > buttonStart);
+  const button = section.slice(buttonStart, buttonEnd);
+  assert.match(button, /onClick=\{\(\) => resolveTradeMutation\.mutate\(t\.id\)\}/);
+  assert.match(button, /"Resolve"/);
+  assert.doesNotMatch(button, /t\.orderId|requestedQuantity/);
+  assert.match(section, /latestAttempt\?\.platformOrderRef/);
+  assert.match(section, /Last broker check/);
+  assert.match(section, /latestEvent\?\.notificationStatus/);
+  assert.match(source, /\/api\/dashboard\/trade-reconciliation\/recheck/);
+  assert.match(source, /profileOwnerUserId=\{brokerConfigs\.find/);
 });
 
 test("Development Dashboard capture previews before upload and reports capture failures", async () => {
@@ -293,6 +322,10 @@ test("Trade Execution exposes the live broker reconciliation interval separately
   assert.match(source, /broker_trade_reconciliation_evidence_max_age_seconds/);
   assert.match(source, /Order Book, Trade Book, and Positions reports—and evidence entered during manual review/);
   assert.match(source, /valid range 1–3600 seconds/);
+  assert.match(source, /broker_trade_unresolved_auto_resolve_timeout_hours/);
+  assert.match(source, /Unresolved Trade Auto-Resolve Timeout/);
+  assert.match(source, /Default 24 hours/);
+  assert.match(source, /This is an administrative timeout, not proof the broker is flat/);
 });
 
 test("Broker API health cards keep separate Kotak API version visibility", async () => {

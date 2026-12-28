@@ -54,6 +54,14 @@ export interface DashboardExitRetryPolicy {
   intervalMs: number | null;
 }
 
+function displayTradeStatus(status: string): string {
+  if (["open", "partially_closed", "close_failed"].includes(status)) return "Resolved — In Trade";
+  if (["broker_flat", "rejected_order", "cancelled"].includes(status)) return "Resolved — Ready";
+  if (status === "auto_resolved_timeout") return "Auto-resolved by timeout — broker state unverified";
+  if (["unresolved", "pending_basket"].includes(status)) return "Unresolved";
+  return status.replaceAll("_", " ");
+}
+
 export function TradeRecoveryPanel({
   plan,
   trades,
@@ -84,6 +92,7 @@ export function TradeRecoveryPanel({
   const [averagePrice, setAveragePrice] = useState("");
   const [workingOrderCount, setWorkingOrderCount] = useState("0");
   const unresolvedTrades = trades.filter((trade) => ["unresolved", "pending_basket"].includes(trade.status));
+  const timedOutTrades = trades.filter((trade) => trade.status === "auto_resolved_timeout");
   const attemptsFor = (trade: StrategyTrade) => orderAttempts
     .filter((attempt) => attempt.tradeId === trade.id || (!!trade.orderId && attempt.brokerOrderId === trade.orderId))
     .sort((left, right) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime());
@@ -91,10 +100,6 @@ export function TradeRecoveryPanel({
     ? ["SE", "SO"].includes(attemptsFor(reviewTrade)[0]?.purpose ?? "") || Boolean(reviewTrade.exitAction)
     : false;
   const latestEventFor = (trade: StrategyTrade) => reconciliationEvents.find((event) => event.tradeId === trade.id);
-  const notificationIssueFor = (trade: StrategyTrade) => {
-    const event = latestEventFor(trade);
-    return event && ["failed", "pending", "sending"].includes(event.notificationStatus) ? event : undefined;
-  };
   const exitAttemptsFor = (trade: StrategyTrade) => attemptsFor(trade)
     .filter((attempt) => ["SE", "SO"].includes(attempt.purpose));
 
@@ -104,7 +109,22 @@ export function TradeRecoveryPanel({
       return response.json();
     },
     onSuccess: (result: any) => {
-      toast.success(`Broker check finished: ${result.checked ?? 0} trade record(s) checked.`);
+      const checked = Number(result.checked ?? 0);
+      const resolved = Number(result.resolved ?? 0);
+      const unresolved = Number(result.unresolved ?? 0);
+      const timedOut = Number(result.timedOut ?? 0);
+      if (result.skippedReason) {
+        toast.error(`Broker check did not run: ${result.skippedReason}`);
+      } else if (checked === 0) {
+        toast.info("No unresolved trade remained eligible for a broker check.");
+      } else if (unresolved > 0) {
+        toast.error(`Broker check finished: ${unresolved} trade record(s) remain unresolved.`);
+      } else {
+        const summary = timedOut > 0
+          ? `${timedOut} timed out with broker state unverified`
+          : `${resolved} resolved from broker reports`;
+        toast.success(`Broker check finished: ${checked} checked; ${summary}.`);
+      }
       onUpdated();
     },
     onError: (error: any) => toast.error(error.message || "Broker recheck failed."),
@@ -175,7 +195,6 @@ export function TradeRecoveryPanel({
 
       {unresolvedTrades.map((trade) => {
         const event = latestEventFor(trade);
-        const notificationIssue = notificationIssueFor(trade);
         return (
           <Alert key={trade.id} variant="destructive" data-testid={`alert-unresolved-${trade.id}`}>
             <AlertDescription className="flex flex-col gap-2">
@@ -209,10 +228,13 @@ export function TradeRecoveryPanel({
                   ? "unavailable"
                   : `${exitRetryPolicy.intervalMs} ms`}
               </span>
-              {notificationIssue && (
-                <span className="text-xs font-medium text-destructive">
-                  Owner alert email {notificationIssue.notificationStatus}
-                  {notificationIssue.notificationError ? `: ${notificationIssue.notificationError}` : ". Check the alert in this Dashboard."}
+              <span className={`text-xs font-medium ${event?.notificationStatus === "failed" ? "text-destructive" : ""}`}>
+                Owner alert email: {event?.notificationStatus || "status unavailable"}
+                {event?.notificationError ? `: ${event.notificationError}` : ""}
+              </span>
+              {event?.notificationStatus === "failed" && !event.notificationError && (
+                <span className="text-xs text-destructive">
+                  Check the alert in this Dashboard.
                 </span>
               )}
               {canManuallyRecover && (
@@ -222,6 +244,40 @@ export function TradeRecoveryPanel({
               )}
               {event?.manualEvidenceSource && (
                 <span className="text-xs">Last evidence: user-submitted from {event.manualEvidenceSource}; not a live API result.</span>
+              )}
+            </AlertDescription>
+          </Alert>
+        );
+      })}
+
+      {timedOutTrades.map((trade) => {
+        const event = latestEventFor(trade);
+        const attempt = attemptsFor(trade)[0];
+        return (
+          <Alert key={trade.id} data-testid={`alert-auto-resolved-timeout-${trade.id}`} className="border-orange-500/50 bg-orange-500/5">
+            <AlertDescription className="flex flex-col gap-2">
+              <span>
+                <strong>Auto-resolved by timeout — broker state unverified.</strong> The unresolved entry hold for <strong>{trade.tradingSymbol}</strong> was released, so future entries may proceed if the plan is active and ordinary platform gates pass. This does not confirm the broker is flat; real exposure may still remain. Automated reconciliation stopped for this episode, and no order was sent, cancelled, or replayed.
+              </span>
+              <span className="text-xs">
+                Platform order reference: {attempt?.platformOrderRef || "not recorded"} · Broker Order ID: {attempt?.brokerOrderId || trade.orderId || "not received"} · Timed out: {event ? new Date(event.verifiedAt).toLocaleString() : "event details unavailable"}
+              </span>
+              <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs font-medium">
+                <Link className="underline underline-offset-2" href={`/dashboard?brokerConfigId=${encodeURIComponent(brokerConfigId)}`}>
+                  Review this profile in Dashboard POS
+                </Link>
+                <Link className="underline underline-offset-2" href={`/broker-api?processFlowPlanId=${encodeURIComponent(plan.id)}&brokerConfigId=${encodeURIComponent(brokerConfigId)}`}>
+                  Review this strategy in Process Flow
+                </Link>
+              </div>
+              <span className={`text-xs font-medium ${event?.notificationStatus === "failed" ? "text-destructive" : ""}`}>
+                Owner alert email: {event?.notificationStatus || "status unavailable"}
+                {event?.notificationError ? `: ${event.notificationError}` : ""}
+              </span>
+              {event?.notificationStatus === "failed" && !event.notificationError && (
+                <span className="text-xs text-destructive">
+                  Check the alert in this Dashboard.
+                </span>
               )}
             </AlertDescription>
           </Alert>
@@ -255,7 +311,7 @@ export function TradeRecoveryPanel({
                     <TableCell className="text-muted-foreground">—</TableCell>
                     <TableCell className="font-mono text-xs">{trade.orderId || "—"}</TableCell>
                     <TableCell>—</TableCell>
-                    <TableCell><Badge variant={trade.status === "unresolved" ? "destructive" : "outline"}>{trade.status}</Badge></TableCell>
+                    <TableCell><Badge variant={trade.status === "unresolved" || trade.status === "pending_basket" || trade.status === "auto_resolved_timeout" ? "destructive" : trade.status === "closed" || trade.status === "broker_flat" ? "secondary" : "outline"}>{displayTradeStatus(trade.status)}</Badge></TableCell>
                     <TableCell className="text-xs">{event ? new Date(event.verifiedAt).toLocaleString() : "Not checked"}</TableCell>
                   </TableRow>
                 );
@@ -273,7 +329,7 @@ export function TradeRecoveryPanel({
                   <TableCell className="text-xs">{attempt.purpose} · #{attempt.attemptSequence} · {attempt.side}</TableCell>
                   <TableCell className="font-mono text-xs">{attempt.brokerOrderId || trade.orderId || "—"}</TableCell>
                   <TableCell className="text-xs">{attempt.brokerOrderStatus || attempt.submissionState}</TableCell>
-                  <TableCell><Badge variant={trade.status === "unresolved" ? "destructive" : "outline"}>{trade.status}</Badge></TableCell>
+                  <TableCell><Badge variant={trade.status === "unresolved" || trade.status === "pending_basket" || trade.status === "auto_resolved_timeout" ? "destructive" : trade.status === "closed" || trade.status === "broker_flat" ? "secondary" : "outline"}>{displayTradeStatus(trade.status)}</Badge></TableCell>
                   <TableCell className="text-xs">{event ? new Date(event.verifiedAt).toLocaleString() : "Not checked"}</TableCell>
                 </TableRow>
               ));

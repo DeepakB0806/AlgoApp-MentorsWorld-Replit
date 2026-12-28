@@ -44,7 +44,11 @@ import {
 } from "../kotak-market-price";
 import { startNativeFeed } from "../kotak-native-feed";
 import { sanitizeTradeFailureMessage } from "../webhook-trade-audit";
-import { parseBrokerReconciliationEvidenceMaxAgeSeconds } from "../broker-reconciliation-settings";
+import {
+  BROKER_TRADE_UNRESOLVED_AUTO_RESOLVE_TIMEOUT_SETTING,
+  parseBrokerReconciliationEvidenceMaxAgeSeconds,
+  parseBrokerTradeUnresolvedAutoResolveTimeoutHours,
+} from "../broker-reconciliation-settings";
 
 const errorRouteInput = insertErrorRoutingSchema.extend({
   errorPattern: z.string().trim().max(500),
@@ -210,6 +214,7 @@ export function registerAdminRoutes(app: Express, storage: IStorage) {
 
   app.get("/api/settings/:key", async (req, res) => {
     try {
+      if (req.params.key === BROKER_TRADE_UNRESOLVED_AUTO_RESOLVE_TIMEOUT_SETTING && !requireSuperAdmin(req, res)) return;
       if (isAppManagedKeySettingName(req.params.key)) {
         res.status(404).json({ error: "Setting not found" });
         return;
@@ -235,6 +240,7 @@ export function registerAdminRoutes(app: Express, storage: IStorage) {
 
   app.post("/api/settings/:key", async (req, res) => {
     try {
+      if (req.params.key === BROKER_TRADE_UNRESOLVED_AUTO_RESOLVE_TIMEOUT_SETTING && !requireSuperAdmin(req, res)) return;
       if (isAppManagedKeySettingName(req.params.key)) {
         res.status(404).json({ error: "Setting not found" });
         return;
@@ -270,6 +276,13 @@ export function registerAdminRoutes(app: Express, storage: IStorage) {
           res.status(400).json({ error: "Maximum broker evidence age must be a whole number from 1 to 3600 seconds." });
           return;
         }
+      }
+      if (
+        req.params.key === BROKER_TRADE_UNRESOLVED_AUTO_RESOLVE_TIMEOUT_SETTING
+        && parseBrokerTradeUnresolvedAutoResolveTimeoutHours(value) === undefined
+      ) {
+        res.status(400).json({ error: "Unresolved trade timeout must be one of 24, 36, 48, 60, or 72 hours." });
+        return;
       }
       const savedValue = quoteRetryValidation.kind === "valid"
         ? quoteRetryValidation.value

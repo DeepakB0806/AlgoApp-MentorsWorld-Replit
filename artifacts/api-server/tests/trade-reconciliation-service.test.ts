@@ -10,11 +10,15 @@ import {
   resolveBrokerTradeReconciliationIntervalSeconds,
   resolveTradeEvidence,
   runReconciliationCycle,
+  timeOutUnresolvedEpisodes,
 } from "../src/trade-reconciliation";
 import {
   parseBrokerReconciliationEvidenceMaxAgeSeconds,
   resolveBrokerReconciliationEvidenceMaxAgeSeconds,
+  parseBrokerTradeUnresolvedAutoResolveTimeoutHours,
+  resolveBrokerTradeUnresolvedAutoResolveTimeoutHours,
 } from "../src/broker-reconciliation-settings";
+import { storage as applicationStorage } from "../src/storage";
 
 const profile = { id: "profile-1", brokerName: "kotak_neo", apiVersion: "v3_current" } as any;
 profile.ownerUserId = "owner-1";
@@ -26,6 +30,16 @@ test("user-confirmed closed trades are terminal and excluded from broker reconci
   assert.equal(isTradeEligibleForReconciliation("closed"), false);
   assert.equal(isTradeEligibleForReconciliation("rolled_back"), false);
   assert.equal(isTradeEligibleForReconciliation("rejected_order"), false);
+  assert.equal(isTradeEligibleForReconciliation("auto_resolved_timeout"), false);
+});
+
+test("unresolved auto-timeout accepts only configured SuperAdmin choices and defaults to 24 hours", () => {
+  assert.deepEqual([24, 36, 48, 60, 72].map((hours) => parseBrokerTradeUnresolvedAutoResolveTimeoutHours(String(hours))), [24, 36, 48, 60, 72]);
+  assert.equal(parseBrokerTradeUnresolvedAutoResolveTimeoutHours("12"), undefined);
+  assert.equal(parseBrokerTradeUnresolvedAutoResolveTimeoutHours("24.5"), undefined);
+  assert.equal(resolveBrokerTradeUnresolvedAutoResolveTimeoutHours(undefined), 24);
+  assert.equal(resolveBrokerTradeUnresolvedAutoResolveTimeoutHours("60"), 60);
+  assert.equal(resolveBrokerTradeUnresolvedAutoResolveTimeoutHours("invalid"), 24);
 });
 
 function makeTrade(overrides: Record<string, unknown> = {}) {
@@ -127,6 +141,149 @@ function makeStorage(settings: Record<string, string> = {}) {
   } as any;
   return { storage, patches };
 }
+
+test("auto-timeout starts at the saved episode time, preserves facts, and stops future checks", async () => {
+  const episodeStart = new Date("2026-01-01T00:00:00.000Z");
+  const trade = makeTrade({
+    status: "unresolved",
+    webhookDataId: "expired-webhook-payload",
+    unresolvedSince: episodeStart,
+    quantity: 37,
+    price: 101.25,
+    pnl: 14.75,
+  });
+  const ownerlessProfile = { ...profile, id: "profile-no-owner", ownerUserId: null };
+  const events: any[] = [];
+  const pflWrites: any[] = [];
+  let planPatch: Record<string, unknown> | undefined;
+  const storage = {
+    getReconciliationEventsByPlan: async () => [],
+    getUnresolvedEpisodeStart: async () => undefined,
+    updateUnresolvedStrategyTrade: async (_id: string, patch: Record<string, unknown>) => Object.assign(trade, patch),
+    timeoutUnresolvedStrategyTradeWithEvent: async (_id: string, deadline: Date, timedOutAt: Date, event: Record<string, unknown>) => {
+      if (!["unresolved", "pending_basket"].includes(trade.status) || !trade.unresolvedSince || trade.unresolvedSince > deadline) return undefined;
+      Object.assign(trade, { status: "auto_resolved_timeout", unresolvedSince: null, updatedAt: timedOutAt.toISOString() });
+      const savedEvent = { id: `timeout-event-${events.length + 1}`, ...event, createdAt: timedOutAt };
+      events.push(savedEvent);
+      return { trade, event: savedEvent };
+    },
+    getStrategyTradesByPlan: async () => [trade],
+    updateStrategyPlan: async (_id: string, patch: Record<string, unknown>) => { planPatch = patch; },
+    updateTradeReconciliationEvent: async (id: string, patch: Record<string, unknown>) => {
+      const event = events.find((item) => item.id === id);
+      if (event) Object.assign(event, patch);
+      return event;
+    },
+  } as any;
+
+  const originalPflWriter = applicationStorage.addProcessFlowLogToDB;
+  applicationStorage.addProcessFlowLogToDB = async (entry: any) => {
+    pflWrites.push(entry);
+    return {} as any;
+  };
+  try {
+    const beforeDeadline = new Date(episodeStart.getTime() + 23 * 60 * 60 * 1000);
+    const firstCheck = await timeOutUnresolvedEpisodes(storage, ownerlessProfile, [{ plan, trades: [trade] }], [], 24, beforeDeadline);
+    assert.equal(firstCheck, 0);
+    assert.equal(trade.unresolvedSince.getTime(), episodeStart.getTime());
+
+    const exactDeadline = new Date(episodeStart.getTime() + 24 * 60 * 60 * 1000);
+    const secondCheck = await timeOutUnresolvedEpisodes(storage, ownerlessProfile, [{ plan, trades: [trade] }], [], 24, exactDeadline);
+    assert.equal(secondCheck, 1);
+    assert.equal(trade.status, "auto_resolved_timeout");
+    assert.equal(trade.unresolvedSince, null);
+    assert.equal(trade.orderId, "order-1");
+    assert.equal(trade.quantity, 37);
+    assert.equal(trade.price, 101.25);
+    assert.equal(trade.pnl, 14.75);
+    assert.equal(events[0]?.resolution, "auto_resolved_timeout");
+    assert.equal(events[0]?.notificationStatus, "failed");
+    assert.match(String(events[0]?.note), /Broker reports were not used/);
+    assert.equal(pflWrites[0]?.tradeId, trade.id);
+    assert.equal(pflWrites[0]?.webhookDataId, undefined);
+    assert.match(String(pflWrites[0]?.message), /broker exposure remains unverified/i);
+    assert.deepEqual(planPatch, { tradedStatus: "not_traded", awaitingCleanEntry: true });
+    assert.equal(isTradeEligibleForReconciliation(trade.status), false);
+    const laterCheck = await timeOutUnresolvedEpisodes(storage, ownerlessProfile, [{ plan, trades: [trade] }], [], 24, new Date(exactDeadline.getTime() + 60_000));
+    assert.equal(laterCheck, 0);
+    assert.equal(events.length, 1);
+  } finally {
+    applicationStorage.addProcessFlowLogToDB = originalPflWriter;
+  }
+});
+
+test("known open or close-failed exposure is never auto-timed-out", async () => {
+  const overdue = new Date("2026-01-01T00:00:00.000Z");
+  const knownExposure = ["open", "partially_closed", "close_failed"].map((status, index) =>
+    makeTrade({ id: `known-${index}`, status, unresolvedSince: overdue }));
+  let timeoutWrites = 0;
+  const storage = {
+    timeoutUnresolvedStrategyTradeWithEvent: async () => { timeoutWrites++; },
+  } as any;
+  const count = await timeOutUnresolvedEpisodes(
+    storage,
+    { ...profile, ownerUserId: null },
+    [{ plan, trades: knownExposure }],
+    [],
+    24,
+    new Date(overdue.getTime() + 48 * 60 * 60 * 1000),
+  );
+  assert.equal(count, 0);
+  assert.equal(timeoutWrites, 0);
+  assert.deepEqual(knownExposure.map((trade) => trade.status), ["open", "partially_closed", "close_failed"]);
+});
+
+test("legacy unresolved rows backfill the current episode event, or start the clock when no event exists", async () => {
+  const currentEpisode = new Date("2026-01-01T00:00:00.000Z");
+  const now = new Date("2026-01-02T01:00:00.000Z");
+  const oldRow = makeTrade({ unresolvedSince: null });
+  let savedTimeoutEvent: any;
+  const legacyStorage = {
+    getUnresolvedEpisodeStart: async () => currentEpisode,
+    updateUnresolvedStrategyTrade: async (_id: string, patch: Record<string, unknown>) => Object.assign(oldRow, patch),
+    timeoutUnresolvedStrategyTradeWithEvent: async (_id: string, deadline: Date, timedOutAt: Date, event: Record<string, unknown>) => {
+      assert.equal(deadline.getTime(), currentEpisode.getTime() + 24 * 60 * 60 * 1000);
+      Object.assign(oldRow, { status: "auto_resolved_timeout", unresolvedSince: null, updatedAt: timedOutAt.toISOString() });
+      savedTimeoutEvent = { id: "legacy-timeout", ...event, createdAt: timedOutAt };
+      return { trade: oldRow, event: savedTimeoutEvent };
+    },
+    getStrategyTradesByPlan: async () => [oldRow],
+    updateStrategyPlan: async () => undefined,
+  } as any;
+  const fallbackActivation = new Date("2026-01-01T00:00:00.000Z");
+  const noEventRow = makeTrade({
+    id: "legacy-no-event",
+    unresolvedSince: null,
+    createdAt: fallbackActivation.toISOString(),
+  });
+  let fallbackDeadline: Date | undefined;
+  const noEventStorage = {
+    getUnresolvedEpisodeStart: async () => undefined,
+    updateUnresolvedStrategyTrade: async (_id: string, patch: Record<string, unknown>) => Object.assign(noEventRow, patch),
+    timeoutUnresolvedStrategyTradeWithEvent: async (_id: string, deadline: Date) => {
+      fallbackDeadline = deadline;
+      return undefined;
+    },
+  } as any;
+
+  const originalPflWriter = applicationStorage.addProcessFlowLogToDB;
+  applicationStorage.addProcessFlowLogToDB = async () => undefined as any;
+  try {
+    const ownerlessProfile = { ...profile, ownerUserId: null };
+    const timedOut = await timeOutUnresolvedEpisodes(legacyStorage, ownerlessProfile, [{ plan, trades: [oldRow] }], [], 24, now);
+    assert.equal(timedOut, 1);
+    assert.equal(oldRow.status, "auto_resolved_timeout");
+    assert.match(String(savedTimeoutEvent.note), /episode began 2026-01-01T00:00:00.000Z/);
+
+    const fallbackNow = new Date(fallbackActivation.getTime() + 24 * 60 * 60 * 1000);
+    const noEventTimedOut = await timeOutUnresolvedEpisodes(noEventStorage, ownerlessProfile, [{ plan, trades: [noEventRow] }], [], 24, fallbackNow);
+    assert.equal(noEventTimedOut, 0);
+    assert.equal(noEventRow.unresolvedSince.getTime(), fallbackActivation.getTime());
+    assert.equal(fallbackDeadline?.getTime(), fallbackActivation.getTime() + 24 * 60 * 60 * 1000);
+  } finally {
+    applicationStorage.addProcessFlowLogToDB = originalPflWriter;
+  }
+});
 
 function makeManualStorage(trade: any, attempts: any[] = [], additionalPlans: any[] = [], settings: Record<string, string> = {}) {
   const patches: Array<Record<string, unknown>> = [];

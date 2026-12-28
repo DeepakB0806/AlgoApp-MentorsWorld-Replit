@@ -224,6 +224,7 @@ export const strategyTrades = pgTable("strategy_trades", {
   // Valid states: "pending" | "open" | "closed" | "close_failed"
   // Rollback states: "pending_basket" | "rolling_back" | "rolled_back" | "rollback_failed"
   status: text("status").notNull().default("pending"),
+  unresolvedSince: timestamp("unresolved_since", { withTimezone: true }),
   pnl: real("pnl").default(0),
   ltp: real("ltp").default(0),
   exitPrice: real("exit_price"),

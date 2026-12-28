@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import { useQuery, useMutation } from "@tanstack/react-query";
+import { useQuery, useQueries, useMutation } from "@tanstack/react-query";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -27,6 +27,10 @@ type CapitalSnapshot = {
   brokerName: string;
   availableCapital: number | null;
   snapshotAt: number | null;
+};
+
+type ProfileRecoveryData = {
+  tradesByPlanId?: Record<string, StrategyTrade[]>;
 };
 
 function parseJsonSafe<T>(val: string | null | undefined, fallback: T): T {
@@ -114,8 +118,25 @@ function DailyPnlTable({ entries }: { entries: StrategyDailyPnl[] }) {
   );
 }
 
-function DailyPnlLogSheet({ plan, isOpen, onOpenChange }: { plan: StrategyPlan; isOpen: boolean; onOpenChange: (open: boolean) => void }) {
+function DailyPnlLogSheet({
+  plan,
+  isOpen,
+  onOpenChange,
+  profileOwnerUserId,
+  profileName,
+  canViewRecovery,
+  currentUserId,
+}: {
+  plan: StrategyPlan;
+  isOpen: boolean;
+  onOpenChange: (open: boolean) => void;
+  profileOwnerUserId?: string | null;
+  profileName?: string | null;
+  canViewRecovery: boolean;
+  currentUserId?: string | null;
+}) {
   const { toast } = useToast();
+  const canResolve = Boolean(currentUserId && profileOwnerUserId === currentUserId);
   const [sheetExpanded, setSheetExpanded] = useState(false);
   const [searchPositions, setSearchPositions] = useState("");
   const [forceCloseTradeId, setForceCloseTradeId] = useState<string | null>(null);
@@ -135,6 +156,33 @@ function DailyPnlLogSheet({ plan, isOpen, onOpenChange }: { plan: StrategyPlan; 
     },
     enabled: isOpen,
     refetchInterval: isOpen ? 30000 : false,
+  });
+
+  const { data: recoveryContext } = useQuery<{
+    orderAttemptsByPlanId?: Record<string, Array<{
+      tradeId: string | null;
+      basketRef: string | null;
+      platformOrderRef: string;
+      brokerOrderId: string | null;
+      createdAt: string;
+    }>>;
+    reconciliationEventsByPlanId?: Record<string, Array<{
+      tradeId: string | null;
+      reasonCode: string;
+      verifiedAt: string;
+      notificationStatus: string;
+      notificationError?: string | null;
+    }>>;
+  }>({
+    queryKey: ["/api/dashboard/live-trades", currentUserId ?? "anonymous", plan.brokerConfigId],
+    queryFn: async () => {
+      const params = new URLSearchParams({ brokerConfigId: plan.brokerConfigId! });
+      const response = await fetch(`/api/dashboard/live-trades?${params.toString()}`, { credentials: "include" });
+      if (!response.ok) throw new Error("Failed to fetch strategy recovery details.");
+      return response.json();
+    },
+    enabled: isOpen && canViewRecovery && Boolean(plan.brokerConfigId),
+    refetchInterval: isOpen && canViewRecovery ? 60_000 : false,
   });
 
   const { data: allPositions = [], isLoading: positionsLoading, refetch: refetchPositions } = useQuery<Position[]>({
@@ -213,25 +261,40 @@ function DailyPnlLogSheet({ plan, isOpen, onOpenChange }: { plan: StrategyPlan; 
     },
   });
 
-  const recheckKotakMutation = useMutation({
+  const resolveTradeMutation = useMutation({
     mutationFn: async (tradeId: string) => {
-      const res = await apiRequest("POST", `/api/strategy-trades/${plan.id}/${tradeId}/recheck-kotak`);
+      if (!plan.brokerConfigId) throw new Error("This strategy has no linked broker profile.");
+      const res = await apiRequest("POST", "/api/dashboard/trade-reconciliation/recheck", {
+        brokerConfigId: plan.brokerConfigId,
+        planId: plan.id,
+      });
       if (!res.ok) {
         const err = await res.json();
-        throw new Error(err.error || "Kotak recheck failed");
+        throw new Error(err.error || "Broker recovery check failed");
       }
-      return res.json() as Promise<{ status: "resolved" | "unresolved"; message: string }>;
+      return res.json() as Promise<{ status: "resolved" | "unresolved" | "auto_resolved_timeout" | "no_eligible_trades" | "check_in_progress"; message: string }>;
     },
     onSuccess: (result) => {
       queryClient.invalidateQueries({ queryKey: ["/api/strategy-trades", plan.id] });
+      queryClient.invalidateQueries({ queryKey: ["/api/dashboard/live-trades"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/positions"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/orders"] });
       toast({
-        title: result.status === "resolved" ? "Kotak outcome confirmed" : "Still unresolved",
+        title: result.status === "resolved"
+          ? "Broker check completed"
+          : result.status === "auto_resolved_timeout"
+            ? "Timed out; broker state unverified"
+            : result.status === "no_eligible_trades"
+              ? "No unresolved trade to check"
+              : result.status === "check_in_progress"
+                ? "Broker check already running"
+              : "Still unresolved",
         description: result.message,
-        variant: result.status === "resolved" ? "default" : "destructive",
+        variant: result.status === "unresolved" || result.status === "check_in_progress" ? "destructive" : "default",
       });
     },
     onError: (err: Error) => {
-      toast({ title: "Kotak recheck failed", description: err.message, variant: "destructive" });
+      toast({ title: "Broker recovery check failed", description: err.message, variant: "destructive" });
     },
   });
 
@@ -428,51 +491,86 @@ function DailyPnlLogSheet({ plan, isOpen, onOpenChange }: { plan: StrategyPlan; 
 
           {(() => {
             const unresolvedTrades = trades.filter((t) => t.status === "unresolved" || t.status === "pending_basket");
-            if (unresolvedTrades.length === 0) return null;
+            const timedOutTrades = trades.filter((t) => t.status === "auto_resolved_timeout");
+            if (unresolvedTrades.length === 0 && timedOutTrades.length === 0) return null;
             return (
-              <div data-testid={`section-unresolved-kotak-${plan.id}`} className="rounded-md border border-amber-500/40 bg-amber-500/5 p-3">
-                <div className="mb-2 flex flex-wrap items-center gap-2">
-                  <AlertTriangle className="h-4 w-4 text-amber-500" />
-                  <p className="text-xs font-semibold uppercase tracking-wide text-amber-500">
-                    Kotak orders needing verification ({unresolvedTrades.length})
-                  </p>
-                </div>
-                <p className="mb-3 text-xs text-muted-foreground">
-                  These orders may have filled. New entries are paused for this plan until Kotak confirms their outcomes. Recheck only reads Kotak reports; it does not place, cancel, or close orders.
-                </p>
-                <div className="space-y-2">
-                  {unresolvedTrades.map((t) => (
-                    <div key={t.id} data-testid={`row-unresolved-kotak-${t.id}`} className="rounded border bg-background/60 p-3">
-                      <div className="grid grid-cols-1 gap-x-4 gap-y-2 text-xs sm:grid-cols-2 xl:grid-cols-3">
-                        <div><span className="text-muted-foreground">Symbol · side</span><div className="mt-0.5 font-medium">{t.tradingSymbol} · {t.action}</div></div>
-                        <div><span className="text-muted-foreground">Order ID</span><div className="mt-0.5 break-all font-mono">{t.orderId || "Kotak did not return one"}</div></div>
-                        <div><span className="text-muted-foreground">Requested quantity</span><div className="mt-0.5 font-mono">{t.requestedQuantity ?? "Unknown"}</div></div>
-                        <div><span className="text-muted-foreground">Confirmed fill so far</span><div className="mt-0.5 font-mono">{Number(t.quantity || 0) > 0 && Number(t.price || 0) > 0 ? `${t.quantity} @ ₹${Number(t.price).toFixed(2)}` : "Not confirmed"}</div></div>
-                        <div><span className="text-muted-foreground">Recorded at</span><div className="mt-0.5">{t.createdAt ? new Date(t.createdAt).toLocaleString() : "—"}</div></div>
-                        <div className="min-w-0"><span className="text-muted-foreground">Reason</span><div className="mt-0.5 break-words">{t.rejectedReason || "Kotak outcome could not be confirmed"}</div></div>
-                      </div>
-                      <div className="mt-3 flex justify-end">
-                        {t.orderId && Number(t.requestedQuantity) > 0 ? (
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            data-testid={`button-recheck-kotak-${t.id}`}
-                            onClick={() => recheckKotakMutation.mutate(t.id)}
-                            disabled={recheckKotakMutation.isPending}
-                          >
-                            {recheckKotakMutation.isPending && recheckKotakMutation.variables === t.id
-                              ? <><Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />Rechecking…</>
-                              : "Recheck with Kotak"}
-                          </Button>
-                        ) : (
-                          <span className="text-xs font-medium text-amber-600">
-                            Manual review required — order ID or requested quantity is unavailable
-                          </span>
-                        )}
-                      </div>
+              <div className="space-y-3">
+                {unresolvedTrades.length > 0 && (
+                  <div data-testid={`section-unresolved-trades-${plan.id}`} className="rounded-md border border-amber-500/40 bg-amber-500/5 p-3">
+                    <div className="mb-2 flex flex-wrap items-center gap-2">
+                      <AlertTriangle className="h-4 w-4 text-amber-500" />
+                      <p className="text-xs font-semibold uppercase tracking-wide text-amber-500">
+                        Unresolved trades ({unresolvedTrades.length})
+                      </p>
                     </div>
-                  ))}
-                </div>
+                    <p className="mb-3 text-xs text-muted-foreground">
+                      Broker outcome is not confirmed. New entries for this strategy and profile are paused while this trade is unresolved. Resolve runs the read-only reconciliation for this broker profile across its eligible trades, using Order Book, Trade Book, and Positions; it does not place, cancel, retry, or close an order.
+                    </p>
+                    <p className="mb-3 text-xs text-muted-foreground">
+                      Strategy: {plan.name} · Broker profile: {profileName || plan.brokerConfigId || "not linked"}
+                    </p>
+                    <div className="space-y-2">
+                      {unresolvedTrades.map((t) => (
+                        <div key={t.id} data-testid={`row-unresolved-trade-${t.id}`} className="rounded border bg-background/60 p-3">
+                          {(() => {
+                            const attempts = recoveryContext?.orderAttemptsByPlanId?.[plan.id]
+                              ?.filter((attempt) => attempt.tradeId === t.id || (!!t.orderId && attempt.brokerOrderId === t.orderId))
+                              .sort((left, right) => new Date(right.createdAt).getTime() - new Date(left.createdAt).getTime()) ?? [];
+                            const latestEvent = recoveryContext?.reconciliationEventsByPlanId?.[plan.id]
+                              ?.find((event) => event.tradeId === t.id);
+                            const latestAttempt = attempts[0];
+                            return (
+                              <>
+                          <div className="grid grid-cols-1 gap-x-4 gap-y-2 text-xs sm:grid-cols-2 xl:grid-cols-3">
+                            <div><span className="text-muted-foreground">Symbol · side</span><div className="mt-0.5 font-medium">{t.tradingSymbol} · {t.action}</div></div>
+                            <div><span className="text-muted-foreground">Basket / platform / broker order ref</span><div className="mt-0.5 break-all font-mono">{latestAttempt?.basketRef || "—"} / {latestAttempt?.platformOrderRef || "Not recorded"} / {latestAttempt?.brokerOrderId || t.orderId || "Not received"}</div></div>
+                            <div><span className="text-muted-foreground">Requested quantity</span><div className="mt-0.5 font-mono">{t.requestedQuantity ?? "Unknown"}</div></div>
+                            <div><span className="text-muted-foreground">Confirmed fill so far</span><div className="mt-0.5 font-mono">{Number(t.quantity || 0) > 0 && Number(t.price || 0) > 0 ? `${t.quantity} @ ₹${Number(t.price).toFixed(2)}` : "Not confirmed"}</div></div>
+                            <div><span className="text-muted-foreground">Last broker check</span><div className="mt-0.5">{latestEvent?.verifiedAt ? new Date(latestEvent.verifiedAt).toLocaleString() : "Not checked"}</div></div>
+                            <div><span className="text-muted-foreground">Unresolved since</span><div className="mt-0.5">{t.unresolvedSince ? new Date(t.unresolvedSince).toLocaleString() : "Timer begins when recorded"}</div></div>
+                            <div className="min-w-0"><span className="text-muted-foreground">Reason · alert</span><div className="mt-0.5 break-words">{t.rejectedReason || latestEvent?.reasonCode?.replaceAll("_", " ") || "Broker outcome could not be confirmed"} · {latestEvent?.notificationStatus || "alert status unavailable"}{latestEvent?.notificationError ? `: ${latestEvent.notificationError}` : ""}</div></div>
+                          </div>
+                          <div className="mt-3 flex justify-end">
+                            {canResolve ? (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                data-testid={`button-resolve-trade-${t.id}`}
+                                onClick={() => resolveTradeMutation.mutate(t.id)}
+                                disabled={resolveTradeMutation.isPending || !plan.brokerConfigId}
+                              >
+                                {resolveTradeMutation.isPending && resolveTradeMutation.variables === t.id
+                                  ? <><Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />Checking reports…</>
+                                  : "Resolve"}
+                              </Button>
+                            ) : (
+                              <span className="text-xs font-medium text-amber-600">
+                                Only the owner of this broker profile can run Resolve.
+                              </span>
+                            )}
+                          </div>
+                              </>
+                            );
+                          })()}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                {timedOutTrades.length > 0 && (
+                  <div data-testid={`section-auto-resolved-timeout-${plan.id}`} className="rounded-md border border-orange-500/40 bg-orange-500/5 p-3">
+                    <div className="mb-2 flex flex-wrap items-center gap-2">
+                      <AlertTriangle className="h-4 w-4 text-orange-500" />
+                      <p className="text-xs font-semibold uppercase tracking-wide text-orange-600">
+                        Auto-resolved by timeout ({timedOutTrades.length}) · broker state unverified
+                      </p>
+                    </div>
+                    <p className="text-xs text-muted-foreground">
+                      Affected contracts: {timedOutTrades.map((trade) => trade.tradingSymbol).join(", ")}.
+                      The timer released this trade’s entry hold; new entries may proceed under the normal plan and platform gates. This does not mean the broker is flat. A real position may still be open. No order was sent, cancelled, or replayed, and automated checks stop for this episode.
+                    </p>
+                  </div>
+                )}
               </div>
             );
           })()}
@@ -693,6 +791,58 @@ export function BrokerLinking() {
 
   const { user } = useAuth();
   const isSuperAdmin = (user as any)?.role === "super_admin" || (user as any)?.isSuperAdmin === true;
+  const recoveryProfileIds = [...new Set(
+    plans
+      .map((plan) => plan.brokerConfigId)
+      .filter((profileId): profileId is string => Boolean(profileId))
+      .filter((profileId) => brokerConfigs.some((broker) =>
+        broker.id === profileId
+        && (broker.ownerUserId === user?.id || isSuperAdmin || (user as any)?.role === "team_member"),
+      )),
+  )];
+  const profileRecoveryQueries = useQueries({
+    queries: recoveryProfileIds.map((profileId) => ({
+      queryKey: ["/api/dashboard/live-trades", user?.id ?? "anonymous", profileId],
+      queryFn: async (): Promise<ProfileRecoveryData> => {
+        const params = new URLSearchParams({ brokerConfigId: profileId });
+        const response = await fetch(`/api/dashboard/live-trades?${params.toString()}`, { credentials: "include" });
+        if (!response.ok) throw new Error("Failed to load strategy recovery status.");
+        return response.json();
+      },
+      enabled: Boolean(user?.id),
+      refetchInterval: 60_000,
+    })),
+  });
+  const recoveryByProfileId = new Map(
+    recoveryProfileIds.map((profileId, index) => [profileId, profileRecoveryQueries[index]?.data]),
+  );
+
+  const resolveStrategyMutation = useMutation({
+    mutationFn: async ({ planId, brokerConfigId }: { planId: string; brokerConfigId: string }) => {
+      const response = await apiRequest("POST", "/api/dashboard/trade-reconciliation/recheck", { planId, brokerConfigId });
+      if (!response.ok) {
+        const error = await response.json();
+        throw new Error(error.error || "Broker recovery check failed.");
+      }
+      return response.json() as Promise<{ status: string; message: string }>;
+    },
+    onSuccess: (result, variables) => {
+      queryClient.invalidateQueries({ queryKey: ["/api/dashboard/live-trades"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/strategy-trades", variables.planId] });
+      queryClient.invalidateQueries({ queryKey: ["/api/positions"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/orders"] });
+      toast({
+        title: result.status === "resolved" ? "Broker check completed"
+          : result.status === "auto_resolved_timeout" ? "Timed out; broker state unverified"
+            : result.status === "check_in_progress" ? "Broker check already running"
+              : result.status === "no_eligible_trades" ? "No unresolved trade to check"
+                : "Still unresolved",
+        description: result.message,
+        variant: ["unresolved", "check_in_progress"].includes(result.status) ? "destructive" : "default",
+      });
+    },
+    onError: (error: Error) => toast({ title: "Broker recovery check failed", description: error.message, variant: "destructive" }),
+  });
 
   const recalculateMarginMutation = useMutation({
     mutationFn: async (brokerConfigId: string) => {
@@ -1135,6 +1285,12 @@ export function BrokerLinking() {
             const tp = parseJsonSafe<TradeParams>(plan.tradeParams, { legs: [], uptrendLegs: [], downtrendLegs: [], neutralLegs: [] });
             const parentConfig = configs.find((c) => c.id === plan.configId);
             const linkedBroker = brokerConfigs.find((b) => b.id === plan.brokerConfigId);
+            const profileTrades = plan.brokerConfigId
+              ? recoveryByProfileId.get(plan.brokerConfigId)?.tradesByPlanId?.[plan.id] || []
+              : [];
+            const unresolvedTradeCount = profileTrades.filter((trade) => trade.status === "unresolved" || trade.status === "pending_basket").length;
+            const timedOutTradeCount = profileTrades.filter((trade) => trade.status === "auto_resolved_timeout").length;
+            const canResolveStrategy = Boolean(user?.id && linkedBroker?.ownerUserId === user.id && plan.brokerConfigId);
             const blockGroups = [
               ...(tp.uptrendLegs || []).length > 0 ? [{ label: "Uptrend", legs: tp.uptrendLegs!, color: "text-emerald-400", productMode: tp.uptrendConfig?.productMode || "MIS", priceMode: (tp.uptrendConfig?.priceMode || "LMT") as "LMT" | "MKT" }] : [],
               ...(tp.downtrendLegs || []).length > 0 ? [{ label: "Downtrend", legs: tp.downtrendLegs!, color: "text-red-400", productMode: tp.downtrendConfig?.productMode || "MIS", priceMode: (tp.downtrendConfig?.priceMode || "LMT") as "LMT" | "MKT" }] : [],
@@ -1183,6 +1339,16 @@ export function BrokerLinking() {
                     <span className="text-base font-bold leading-tight">{plan.name}</span>
                     {isDeployed && <Badge className={`text-xs ${badgeCls}`}>{depConfig.label}</Badge>}
                     {plan.brokerConfigId && <Badge variant="secondary" className="text-xs"><Link2 className="w-3 h-3 mr-1" />Linked</Badge>}
+                    {unresolvedTradeCount > 0 && (
+                      <Badge variant="destructive" data-testid={`badge-unresolved-trade-${plan.id}`}>
+                        Unresolved ({unresolvedTradeCount})
+                      </Badge>
+                    )}
+                    {timedOutTradeCount > 0 && (
+                      <Badge variant="outline" className="border-orange-500/50 text-orange-600" data-testid={`badge-auto-resolved-timeout-${plan.id}`}>
+                        Auto-resolved — broker unverified ({timedOutTradeCount})
+                      </Badge>
+                    )}
                     {plan.autoPauseReason === "insufficient_funds" && (
                       <Badge className="text-xs bg-amber-500 text-black border-transparent" data-testid={`badge-auto-paused-${plan.id}`}>
                         <AlertTriangle className="w-3 h-3 mr-1" />Auto-paused: insufficient funds
@@ -1359,6 +1525,19 @@ export function BrokerLinking() {
                         </p>
                       </div>
                       <div className="flex flex-wrap items-center gap-1.5" data-testid={`container-deployment-actions-${plan.id}`}>
+                        {unresolvedTradeCount > 0 && canResolveStrategy && (
+                          <Button
+                            size="sm"
+                            variant="destructive"
+                            onClick={() => resolveStrategyMutation.mutate({ planId: plan.id, brokerConfigId: plan.brokerConfigId! })}
+                            disabled={resolveStrategyMutation.isPending}
+                            data-testid={`button-resolve-strategy-trades-${plan.id}`}
+                          >
+                            {resolveStrategyMutation.isPending
+                              ? <><Loader2 className="w-3 h-3 mr-1 animate-spin" />Checking…</>
+                              : "Resolve"}
+                          </Button>
+                        )}
                         {plan.autoPauseReason === "insufficient_funds" ? (
                           <Button
                             size="sm"
@@ -1773,6 +1952,15 @@ export function BrokerLinking() {
             plan={selectedPlan}
             isOpen={!!pnlSheetPlanId}
             onOpenChange={(open) => { if (!open) setPnlSheetPlanId(null); }}
+            profileOwnerUserId={brokerConfigs.find((broker) => broker.id === selectedPlan.brokerConfigId)?.ownerUserId}
+            profileName={brokerConfigs.find((broker) => broker.id === selectedPlan.brokerConfigId)?.name}
+            canViewRecovery={Boolean(
+              selectedPlan.brokerConfigId
+              && (isSuperAdmin
+                || (user as any)?.role === "team_member"
+                || brokerConfigs.find((broker) => broker.id === selectedPlan.brokerConfigId)?.ownerUserId === user?.id),
+            )}
+            currentUserId={user?.id}
           />
         );
       })()}

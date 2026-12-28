@@ -13,6 +13,7 @@ import { users } from "./models/auth";
 import type { IStorage } from "./storage";
 import { addProcessFlowLog } from "./process-flow-log";
 import { sendEmail } from "./services/email";
+import { broadcastToBrokerConfig } from "./sse-hub";
 import {
   isFilledOrderStatus,
   isRejectedOrderStatus,
@@ -27,7 +28,9 @@ import {
 } from "./broker-reconciliation-adapters";
 import {
   BROKER_RECONCILIATION_EVIDENCE_MAX_AGE_SETTING,
+  BROKER_TRADE_UNRESOLVED_AUTO_RESOLVE_TIMEOUT_SETTING,
   resolveBrokerReconciliationEvidenceMaxAgeSeconds,
+  resolveBrokerTradeUnresolvedAutoResolveTimeoutHours,
 } from "./broker-reconciliation-settings";
 
 const ACTIVE_OR_UNRESOLVED_STATUSES = [
@@ -43,7 +46,7 @@ const inFlightProfiles = new Set<string>();
 let monitorTimer: ReturnType<typeof setTimeout> | undefined;
 let monitorStarted = false;
 
-type ReconcileTrigger = "scheduled" | "uncertain_order" | "signal_exit" | "square_off" | "manual_recheck" | "manual_review";
+type ReconcileTrigger = "scheduled" | "uncertain_order" | "signal_exit" | "square_off" | "manual_recheck" | "manual_review" | "timeout";
 
 export function isTradeEligibleForReconciliation(status: string): boolean {
   return ACTIVE_OR_UNRESOLVED_STATUSES.includes(status);
@@ -118,6 +121,14 @@ function messageForAlert(
   profile: BrokerConfig,
   reason: string,
 ): string {
+  if (event.resolution === "auto_resolved_timeout") {
+    return [
+      `AlgoApp auto-resolved the unresolved timeout for ${trade.tradingSymbol} under ${plan.name} on your ${profile.name || profile.brokerName} profile.`,
+      "The configured timer expired, so new entries for this strategy and profile are now allowed if the plan remains active.",
+      "Broker state is still unverified; this status does not mean the position is flat, and real broker exposure may remain.",
+      "No broker order was sent, changed, cancelled, or replayed. Check Dashboard Live Trades, Dashboard POS, and the broker's order and trade reports before taking manual action.",
+    ].join(" ");
+  }
   const brokerOrderId = event.brokerOrderId || trade.orderId;
   return [
     `AlgoApp could not confirm the final status of the order for ${trade.tradingSymbol} under ${plan.name} on ${profile.name || profile.brokerName}.`,
@@ -172,7 +183,9 @@ export async function notifyOwnerIfNeeded(
     sent = await dependencies.send({
       to: owner.email,
       toName: [owner.firstName, owner.lastName].filter(Boolean).join(" ") || owner.email,
-      subject: `Trade status needs review: ${plan.name}`,
+      subject: event.resolution === "auto_resolved_timeout"
+        ? `Trade timeout — broker state unverified: ${plan.name}`
+        : `Trade status needs review: ${plan.name}`,
       textContent: body,
       htmlContent: `<p>${body.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")}</p>`,
     });
@@ -205,7 +218,7 @@ function addPfl(
     ticker: trade.tradingSymbol,
     exchange: trade.exchange,
     orderId: trade.orderId || undefined,
-    webhookDataId: trade.webhookDataId,
+    // Trade history may outlive webhook payload retention; the trade ID is the durable link.
     tradeId: trade.id,
     failureStage: actionTaken === "error" ? "trade_reconciliation" : undefined,
   });
@@ -216,6 +229,115 @@ function pickAttempt(trade: StrategyTrade, attempts: StrategyOrderAttempt[]): St
   if (linked.length > 0) return linked.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0];
   if (trade.orderId) return attempts.find((attempt) => attempt.brokerOrderId === trade.orderId);
   return undefined;
+}
+
+function validDate(value: unknown): Date | undefined {
+  const date = value instanceof Date ? value : typeof value === "string" ? new Date(value) : undefined;
+  return date && Number.isFinite(date.getTime()) ? date : undefined;
+}
+
+async function ensureUnresolvedEpisodeStart(
+  storage: IStorage,
+  trade: StrategyTrade,
+  now: Date,
+): Promise<Date | undefined> {
+  const existing = validDate(trade.unresolvedSince);
+  if (existing) return existing;
+
+  // For legacy rows without episode events, use the trade record's activation
+  // time—not its mutable retry/update timestamp. Use "now" only when no
+  // trustworthy trade timestamp exists at all.
+  const episodeStart = validDate(await storage.getUnresolvedEpisodeStart(trade.id))
+    || validDate(trade.createdAt)
+    || validDate(trade.executedAt)
+    || now;
+  const updated = await storage.updateUnresolvedStrategyTrade(trade.id, { unresolvedSince: episodeStart });
+  if (!updated) return undefined;
+  trade.unresolvedSince = updated.unresolvedSince;
+  return validDate(updated.unresolvedSince);
+}
+
+export async function timeOutUnresolvedEpisodes(
+  storage: IStorage,
+  profile: BrokerConfig,
+  planTrades: Array<{ plan: StrategyPlan; trades: StrategyTrade[] }>,
+  attempts: StrategyOrderAttempt[],
+  timeoutHours: number,
+  now: Date,
+): Promise<number> {
+  let timedOut = 0;
+  for (const { plan, trades } of planTrades) {
+    for (const trade of trades) {
+      if (!["unresolved", "pending_basket"].includes(trade.status)) continue;
+      const episodeStart = await ensureUnresolvedEpisodeStart(storage, trade, now);
+      if (!episodeStart) continue;
+      const deadline = new Date(episodeStart.getTime() + timeoutHours * 60 * 60 * 1000);
+      if (now.getTime() < deadline.getTime()) continue;
+
+      const attempt = pickAttempt(trade, attempts);
+      const ownerAssigned = Boolean(profile.ownerUserId);
+      const eventInput: InsertStrategyTradeReconciliationEvent = {
+        tradeId: trade.id,
+        planId: plan.id,
+        strategyConfigId: plan.configId,
+        brokerConfigId: profile.id,
+        brokerName: profile.brokerName,
+        brokerApiVersion: profile.apiVersion || "unsupported",
+        reconciliationContractVersion: "timeout-no-broker-verification",
+        executionBasketId: attempt?.basketId ?? null,
+        ownerUserId: profile.ownerUserId ?? null,
+        actorUserId: null,
+        triggerSource: "timeout",
+        platformOrderRef: attempt?.platformOrderRef ?? null,
+        brokerOrderId: attempt?.brokerOrderId || trade.orderId || null,
+        resolution: "auto_resolved_timeout",
+        reasonCode: "unresolved_episode_timeout_elapsed",
+        tradingSymbol: trade.tradingSymbol,
+        exchange: trade.exchange,
+        productType: trade.productType,
+        netPositionQuantity: null,
+        matchingWorkingOrderCount: null,
+        orderReportStatus: "not_checked_timeout",
+        positionReportStatus: "not_checked_timeout",
+        manualEvidenceSource: null,
+        manualEvidenceObservedAt: null,
+        manualEvidenceSummary: null,
+        retryAttempt: 0,
+        notificationStatus: ownerAssigned ? "pending" : "failed",
+        notificationDedupKey: `trade-timeout:${profile.id}:${trade.id}:${episodeStart.toISOString()}`,
+        notificationError: ownerAssigned ? null : "No owner is assigned to this broker profile",
+        verifiedAt: now,
+        note: `Configured ${timeoutHours}-hour unresolved timeout elapsed; episode began ${episodeStart.toISOString()}. Broker reports were not used to establish flat status.`,
+      };
+      const saved = await storage.timeoutUnresolvedStrategyTradeWithEvent(
+        trade.id,
+        deadline,
+        now,
+        eventInput,
+      );
+      if (!saved) continue;
+
+      Object.assign(trade, saved.trade);
+      timedOut++;
+      await synchronizePlanTradeState(storage, plan, "flat");
+      addPfl(
+        plan,
+        profile,
+        trade,
+        "warning",
+        `[RECONCILIATION] Unresolved episode timed out after ${timeoutHours} hours. The entry hold for this episode was released; broker exposure remains unverified and may still be open. No broker order was sent.`,
+      );
+      await notifyOwnerIfNeeded(
+        storage,
+        saved.event,
+        trade,
+        plan,
+        profile,
+        "The configured unresolved timeout elapsed without broker confirmation.",
+      );
+    }
+  }
+  return timedOut;
 }
 
 function singleStrategyAttribution(
@@ -577,7 +699,7 @@ export async function reconcileBrokerProfile(
   profile: BrokerConfig,
   trigger: ReconcileTrigger = "scheduled",
   actorUserId?: string,
-): Promise<{ checked: number; resolved: number; unresolved: number; safeOpenTradeIds?: string[]; retryEligibleTradeIds?: string[]; skippedReason?: string }> {
+): Promise<{ checked: number; resolved: number; unresolved: number; timedOut?: number; safeOpenTradeIds?: string[]; retryEligibleTradeIds?: string[]; skippedReason?: string }> {
   if (inFlightProfiles.has(profile.id)) {
     return { checked: 0, resolved: 0, unresolved: 0, safeOpenTradeIds: [], retryEligibleTradeIds: [], skippedReason: "A reconciliation is already running for this profile." };
   }
@@ -598,10 +720,21 @@ export async function reconcileBrokerProfile(
       plan,
       trades: await storage.getStrategyTradesByPlan(plan.id),
     })));
+    const attempts = await storage.getOrderAttemptsByProfile(profile.id, 1000);
+    let timeoutHours = resolveBrokerTradeUnresolvedAutoResolveTimeoutHours(undefined);
+    let timeoutSettingAvailable = true;
+    try {
+      const timeoutRow = await storage.getSetting(BROKER_TRADE_UNRESOLVED_AUTO_RESOLVE_TIMEOUT_SETTING);
+      timeoutHours = resolveBrokerTradeUnresolvedAutoResolveTimeoutHours(timeoutRow?.value);
+    } catch (error) {
+      timeoutSettingAvailable = false;
+      console.error(`[TRADE-RECONCILIATION] Could not read unresolved timeout setting for profile ${profile.id}; timeout release is skipped:`, error);
+    }
     const candidates = planTrades.flatMap(({ plan, trades }) =>
       trades.filter((trade) => isTradeEligibleForReconciliation(trade.status)).map((trade) => ({ plan, trade })));
-    if (candidates.length === 0) return { checked: 0, resolved: 0, unresolved: 0, safeOpenTradeIds: [], retryEligibleTradeIds: [] };
-    const attempts = await storage.getOrderAttemptsByProfile(profile.id, 1000);
+    if (candidates.length === 0) {
+      return { checked: 0, resolved: 0, unresolved: 0, safeOpenTradeIds: [], retryEligibleTradeIds: [], timedOut: 0 };
+    }
     const adapter = resolveBrokerReconciliationAdapter(profile);
     const unavailableReason = !adapter
       ? `No explicitly supported reconciliation adapter for ${profile.brokerName}:${profile.apiVersion || "missing"}.`
@@ -617,8 +750,7 @@ export async function reconcileBrokerProfile(
         tradeBook: { availability: "unavailable", fetchedAt: new Date(), rows: [], error: unavailableReason },
         positions: { availability: "unavailable", fetchedAt: new Date(), rows: [], error: unavailableReason },
       };
-      for (const { plan, trade } of candidates) {
-        const attempt = pickAttempt(trade, attempts);
+      for (const { trade } of candidates) {
         if (
           !["unresolved", "pending_basket"].includes(trade.status)
         ) {
@@ -633,6 +765,13 @@ export async function reconcileBrokerProfile(
           trade.status = "unresolved";
           trade.updatedAt = updatedAt;
         }
+      }
+      const timedOut = timeoutSettingAvailable
+        ? await timeOutUnresolvedEpisodes(storage, profile, planTrades, attempts, timeoutHours, new Date())
+        : 0;
+      for (const { plan, trade } of candidates) {
+        if (!["unresolved", "pending_basket"].includes(trade.status)) continue;
+        const attempt = pickAttempt(trade, attempts);
         const event = await createEvent(storage, profile, plan, trade, unavailableReports, trigger, "unresolved", "adapter_or_session_unavailable", {
           actorUserId,
           executionBasketId: attempt?.basketId ?? null,
@@ -645,7 +784,16 @@ export async function reconcileBrokerProfile(
         addPfl(plan, profile, trade, "error", `[RECONCILIATION] ${unavailableReason} The trade remains in its existing lifecycle state; no broker action was submitted.`);
         await notifyOwnerIfNeeded(storage, event, trade, plan, profile, unavailableReason);
       }
-      return { checked: candidates.length, resolved: 0, unresolved: candidates.length, safeOpenTradeIds: [], retryEligibleTradeIds: [], skippedReason: unavailableReason };
+      broadcastToBrokerConfig("refresh", { t: Date.now(), brokerConfigId: profile.id }, profile.id);
+      return {
+        checked: candidates.length,
+        resolved: 0,
+        unresolved: candidates.filter(({ trade }) => ["unresolved", "pending_basket"].includes(trade.status)).length,
+        safeOpenTradeIds: [],
+        retryEligibleTradeIds: [],
+        skippedReason: unavailableReason,
+        timedOut,
+      };
     }
     if (!adapter) throw new Error("Reconciliation adapter disappeared before report fetch.");
     let reports: BrokerReconciliationReports;
@@ -745,7 +893,12 @@ export async function reconcileBrokerProfile(
         addPfl(plan, profile, trade, "info", `[RECONCILIATION] ${outcome.reason} AlgoApp Order Ref=${attempt?.platformOrderRef || "not recorded"}; broker Order ID=${attempt?.brokerOrderId || trade.orderId || "not recorded"}.`);
       }
     }
-    return { checked: candidates.length, resolved, unresolved, safeOpenTradeIds, retryEligibleTradeIds };
+    const timedOut = timeoutSettingAvailable
+      ? await timeOutUnresolvedEpisodes(storage, profile, planTrades, attempts, timeoutHours, new Date())
+      : 0;
+    unresolved = Math.max(0, unresolved - timedOut);
+    broadcastToBrokerConfig("refresh", { t: Date.now(), brokerConfigId: profile.id }, profile.id);
+    return { checked: candidates.length, resolved, unresolved, safeOpenTradeIds, retryEligibleTradeIds, timedOut };
   } finally {
     if (lockClient) {
       await lockClient.query("SELECT pg_advisory_unlock(hashtextextended($1, 0))", [`trade-reconciliation:${profile.id}`]).catch(() => undefined);
