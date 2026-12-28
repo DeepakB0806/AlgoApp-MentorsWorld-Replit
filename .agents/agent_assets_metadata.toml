@@ -63,3 +63,17 @@ mtime_ms = 1796386225478
 storage_uri = "gcs://replit-rams-assets-pike/rams/assets/repl:6c51663f-a3ae-44b5-ad50-685912196dd4/1aa19695-707e-4d6f-8ed9-cd0c2db2b105/4f08306f-f8f1-48c8-a73c-46c28f7bebf2"
 storage_version_token = "1796386236711410"
 content_type = "image/png"
+
+[[outputs]]
+id = "hwtDQLtn-LIJsJEcihigJ"
+uri = "file://generated-artifacts/strategy-trade-recovery.pdf"
+type = "pdf"
+title = "Broker-Neutral Strategy Trade Recovery Flow"
+description = "One-page flowchart covering active broker adapters, evidence-based outcomes, unresolved handling, and the configured timeout release."
+logical_id = "43101bc0-5e13-4854-ba0d-56d7492d1c55"
+content_hash = "sha256:c2ffabdca8ee42730c62fc7a534d42fa086ee5aaa563a4dbb74a7a5aba781e47"
+size = 36618
+mtime_ms = 1798447940342
+storage_uri = "gcs://replit-rams-assets-pike/rams/assets/repl:6c51663f-a3ae-44b5-ad50-685912196dd4/43101bc0-5e13-4854-ba0d-56d7492d1c55/48d2507b-7023-4ef2-8758-999c3c09ea3d"
+storage_version_token = "1798448007130888"
+content_type = "application/pdf"
